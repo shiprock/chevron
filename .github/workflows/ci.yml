@@ -169,7 +169,7 @@ jobs:
       # the FlakeHub auth handshake fails noisily and the build doesn't
       # benefit from their magic-nix-cache for a single-binary repo like
       # this. Pulls happen from cache.nixos.org as usual.
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       # `nix flake check` evaluates all flake outputs (incl. cross-system) and
       # runs the formatter check before we commit to a full build. Catches
       # eval errors and `.nix` formatting drift independent of the build.
