@@ -1615,7 +1615,12 @@ fn ctrl_c_aborts_typed_line_cleanly() {
         lines(s).iter().any(|l| l.contains("echo oops"))
     });
     t.send("\x03");
-    t.wait_for("fresh prompt after interrupt", prompt_ready);
+    // The half-typed line itself ends in a live prompt, so prompt_ready
+    // alone holds before zsh has handled the interrupt; wait for a new
+    // prompt line that no longer carries the aborted text.
+    t.wait_for("fresh prompt after interrupt", |s| {
+        prompt_ready(s) && !last_nonempty(s).contains("echo oops")
+    });
     t.run("true");
     t.wait_settled(Duration::from_millis(150));
 
