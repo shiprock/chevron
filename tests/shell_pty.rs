@@ -111,7 +111,7 @@ struct Term {
 fn lines(screen: &vt100::Screen) -> Vec<String> {
     // Read the width off the screen, not the spawn-time constant — tests
     // may have resized the terminal.
-    let (_, cols) = screen.size();
+    let cols = screen.size().1.get();
     screen
         .rows(0, cols)
         .map(|r| r.trim_end().to_string())
@@ -138,7 +138,7 @@ fn chevron_glyphs(screen: &vt100::Screen) -> usize {
 
 /// Column of the last cell on `row` holding a visible glyph.
 fn last_glyph_col(screen: &vt100::Screen, row: u16) -> Option<u16> {
-    let (_, cols) = screen.size();
+    let cols = screen.size().1.get();
     (0..cols).rev().find(|&c| {
         screen
             .cell(row, c)
@@ -447,7 +447,11 @@ impl Term {
         // Close our copy of the slave so master reads EOF once zsh exits.
         drop(pair.slave);
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 200)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            std::num::NonZeroU16::new(rows).expect("rows"),
+            std::num::NonZeroU16::new(cols).expect("cols"),
+            200,
+        )));
         let raw = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -499,11 +503,10 @@ impl Term {
     /// rendered grid, then update the kernel winsize (which raises
     /// SIGWINCH in the foreground process group).
     fn resize(&self, rows: u16, cols: u16) {
-        self.parser
-            .lock()
-            .unwrap()
-            .screen_mut()
-            .set_size(rows, cols);
+        self.parser.lock().unwrap().screen_mut().set_size(
+            std::num::NonZeroU16::new(rows).expect("rows"),
+            std::num::NonZeroU16::new(cols).expect("cols"),
+        );
         self.master
             .resize(PtySize {
                 rows,
@@ -4013,7 +4016,11 @@ impl Term {
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 200)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            std::num::NonZeroU16::new(rows).expect("rows"),
+            std::num::NonZeroU16::new(cols).expect("cols"),
+            200,
+        )));
         let raw = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let mut reader = pair.master.try_clone_reader().unwrap();

@@ -94,7 +94,7 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 fn new_ulid() -> String {
-    ulid::Ulid::new().to_string()
+    ulid::Ulid::generate().to_string()
 }
 
 fn now_ms() -> i64 {

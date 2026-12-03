@@ -39,19 +39,19 @@ git2 = { version = "0.21", default-features = false }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 # `chevron configure` wizard. Default-features pulls in the crossterm
 # backend, which is what we need for the interactive question flow.
-inquire = "0.7"
+inquire = "0.9"
 libc = "0.2"
-notify = { version = "8", optional = true }
+notify = { version = "9", optional = true }
 rusqlite = { version = "0.43", optional = true, features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 toml = "1.1"
-ulid = { version = "1", optional = true }
+ulid = { version = "3", optional = true }
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls", "json", "gzip"] }
 
 [dev-dependencies]
 assert_cmd = "2"
-criterion = { version = "0.5", default-features = false }
+criterion = { version = "0.8", default-features = false }
 insta = "1"
 portable-pty = "0.9.0"
 predicates = "3"
@@ -61,7 +61,7 @@ proptest = "1"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serial_test = "4"
 tempfile = "3"
-vt100 = "0.16.2"
+vt100 = "0.18"
 
 [[bench]]
 name = "segments"

@@ -1350,7 +1350,11 @@ mod tests {
         g.feed(b"hello\r\n\x1b[31mred\x1b[0m world");
         let out = g.render(1); // grid row k -> physical row k+1 -> vt100 row k
 
-        let mut vt = vt100::Parser::new(4, 40, 0);
+        let mut vt = vt100::Parser::new(
+            std::num::NonZeroU16::new(4).expect("rows"),
+            std::num::NonZeroU16::new(40).expect("cols"),
+            0,
+        );
         vt.process(&out);
         let screen = vt.screen();
         let text = screen.contents();
@@ -1375,7 +1379,11 @@ mod tests {
         let mut g = Grid::new(20, 1, -1);
         g.feed(b"plain text");
         let out = g.render(1);
-        let mut vt = vt100::Parser::new(1, 20, 0);
+        let mut vt = vt100::Parser::new(
+            std::num::NonZeroU16::new(1).expect("rows"),
+            std::num::NonZeroU16::new(20).expect("cols"),
+            0,
+        );
         vt.process(&out);
         let cell = vt.screen().cell(0, 0).expect("cell (0,0)");
         assert_eq!(cell.fgcolor(), vt100::Color::Default, "default fg");
@@ -1563,7 +1571,11 @@ mod tests {
     /// Render the grid and read it back through vt100 (an independent VT
     /// model). With `top = 1`, grid row `k` lands on vt100 row `k`.
     fn readback(g: &Grid, rows: u16, cols: u16) -> vt100::Parser {
-        let mut vt = vt100::Parser::new(rows, cols, 0);
+        let mut vt = vt100::Parser::new(
+            std::num::NonZeroU16::new(rows).expect("rows"),
+            std::num::NonZeroU16::new(cols).expect("cols"),
+            0,
+        );
         vt.process(&g.render(1));
         vt
     }

@@ -102,7 +102,7 @@ pub fn run(args: &[String]) -> i32 {
     // outer shell's preexec but we want `cargo build` to be searchable
     // via `chevron history cargo`. Living with the duplicate row (one
     // from the outer shell, one from chcap) is acceptable for v1.
-    let id = ulid::Ulid::new().to_string();
+    let id = ulid::Ulid::generate().to_string();
     let session_id =
         std::env::var("CHEVRON_SESSION_ID").unwrap_or_else(|_| "capture-standalone".to_string());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));

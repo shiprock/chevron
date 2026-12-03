@@ -11,9 +11,10 @@
     clippy::missing_panics_doc
 )]
 
-use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use git2::Repository;
 use std::fs;
+use std::hint::black_box;
 use tempfile::TempDir;
 
 use chevron::config::Config;
