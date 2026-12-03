@@ -4,14 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Branches
 
-- `master` is the single trunk: all work lands on it through PRs, and
-  releases are tags cut from it. `unstable` was reconciled into master on
-  2026-09-21 (decision recorded in docs/architecture.md) and is retired;
-  do not push to it or branch from it.
-- The author's dotfiles flake tracks `github:shiprock/chevron/master` (or a
-  release tag); `nix flake update chevron` + `darwin-rebuild` in
-  ~/src/dotfiles updates the day-to-day build.
-- Security fixes land once, on master, each with a tag.
+- `master` is the only trunk, since September 2026: work lands there,
+  tags are cut from it, and CI runs on every push to it. There is no
+  `unstable` any more; it was deleted once master took its place.
+- The author's dotfiles flake tracks `github:shiprock/chevron/master`,
+  so pushing master (plus `nix flake update chevron` and a switch in
+  ~/src/dotfiles) updates the day-to-day build.
+- The author is the only committer: changes can go to master directly,
+  and CI checks the push as it would a pull request.
+
 ## Build & Run
 
 ```bash
