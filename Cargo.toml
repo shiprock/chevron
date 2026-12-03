@@ -61,7 +61,7 @@ proptest = "1"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serial_test = "4"
 tempfile = "3"
-vt100 = "0.16.2"
+vt100 = "0.18.1"
 
 [[bench]]
 name = "segments"
