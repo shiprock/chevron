@@ -106,12 +106,26 @@ fn branch_info(repo: &Repository) -> (String, bool) {
                 |c| c.id().to_string()[..7].to_string(),
             )
     } else {
-        repo.head()
-            .ok()
-            .and_then(|h| h.shorthand().ok().map(str::to_string))
-            .unwrap_or_else(|| "HEAD".to_string())
+        match repo.head() {
+            Ok(h) => h.shorthand().ok().map(str::to_string),
+            // Fresh `git init`: HEAD names a branch with no commit yet.
+            Err(e) if e.code() == git2::ErrorCode::UnbornBranch => unborn_branch(repo),
+            Err(_) => None,
+        }
+        .unwrap_or_else(|| "HEAD".to_string())
     };
     (branch, detached)
+}
+
+fn unborn_branch(repo: &Repository) -> Option<String> {
+    let head = repo.find_reference("HEAD").ok()?;
+    let target = head.symbolic_target().ok().flatten()?;
+    Some(
+        target
+            .strip_prefix("refs/heads/")
+            .unwrap_or(target)
+            .to_string(),
+    )
 }
 
 fn op_state(repo: &Repository) -> Option<OpState> {
@@ -364,6 +378,14 @@ mod tests {
     use crate::segments::testutil::init_repo;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn unborn_branch_reports_its_name_not_head() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        repo.set_head("refs/heads/trunk").unwrap();
+        assert_eq!(super::branch_info(&repo), ("trunk".to_string(), false));
+    }
 
     // ── Helpers ─────────────────────────────────────────────────────────
 

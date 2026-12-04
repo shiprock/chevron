@@ -331,21 +331,29 @@ fn pty_io_loop(
             }
         }
 
-        // Forward real stdin → child PTY.
-        if fds[1].revents & libc::POLLIN != 0 {
+        // Forward real stdin → child PTY. POLLHUP counts as readable: a
+        // closed pipe reports HUP alone, and the read is what observes
+        // its EOF.
+        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
             // SAFETY: read into our local buf; buf.len() is well-defined.
             let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
-                // SAFETY: write the same bytes we just read; n bounded.
-                unsafe {
-                    libc::write(master_fd, buf.as_ptr().cast(), n as usize);
+                #[allow(clippy::cast_sign_loss)]
+                let _ = write_all(master_fd, &buf[..n as usize]);
+            } else if n == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                // EOF (or a dead fd) on stdin. Pass the EOF on, or a
+                // child reading its stdin (`cat`) waits forever; then
+                // stop polling stdin but keep going on master (child
+                // may keep producing). A negative fd is what makes
+                // poll ignore the slot — clearing `events` does not
+                // silence POLLHUP, and the loop would spin at 100% CPU.
+                if n == 0 {
+                    send_eof(master_fd);
                 }
-            } else if n == 0 {
-                // EOF on stdin — stop polling it but keep going on
-                // master (child may keep producing).
-                fds[1].events = 0;
+                fds[1].fd = -1;
             }
-            // n < 0: transient, retry on next iteration
         }
 
         // Drain master → terminal + capture file.
@@ -462,6 +470,22 @@ fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Deliver end-of-file to the child through the PTY: the line
+/// discipline turns its VEOF character into EOF on the slave's read.
+fn send_eof(master_fd: RawFd) {
+    // SAFETY: a zeroed termios is a valid out-parameter for tcgetattr,
+    // which only writes to it; master_fd is the live PTY master.
+    let veof = unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(master_fd, &raw mut t) == 0 {
+            t.c_cc[libc::VEOF]
+        } else {
+            0x04
+        }
+    };
+    let _ = write_all(master_fd, &[veof]);
 }
 
 #[cfg(test)]

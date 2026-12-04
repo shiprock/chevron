@@ -168,31 +168,17 @@ pub fn run(args: &[String]) -> i32 {
         return show_output(&db_path, id);
     }
 
-    let (sql, params) = build_query(&filters);
     let now_ms = now_unix_ms();
     let use_color = stdout_is_color_tty();
     let mut stdout = std::io::stdout().lock();
 
-    let rows = match execute(&conn, &sql, &params) {
+    let outputs_dir = paths::socket_dir().join("outputs");
+    let rows = match select_rows(&conn, &filters, &outputs_dir) {
         Ok(rows) => rows,
         Err(e) => {
             eprintln!("chevron history: query: {e}");
             return 2;
         }
-    };
-
-    // Phase 4: post-filter by output content if --grep-output set.
-    // Implemented as a post-SQL step rather than a SQL JOIN because
-    // the output lives on disk (per-id files), not in a table. We
-    // scan only candidate rows that survived the SQL filters — the
-    // bigger the cmd/cwd filter, the cheaper this gets.
-    let rows: Vec<Row> = if let Some(pat) = &filters.grep_output {
-        let outputs_dir = paths::socket_dir().join("outputs");
-        rows.into_iter()
-            .filter(|r| output_contains(&outputs_dir, &r.id, pat))
-            .collect()
-    } else {
-        rows
     };
 
     // SQL returns newest-first (ORDER BY started_at DESC). For human
@@ -479,6 +465,31 @@ fn unit_to_ms(unit: &str) -> Option<i64> {
 // ── SQL composition ─────────────────────────────────────────────────────────
 
 fn build_query(f: &Filters) -> (String, Vec<Value>) {
+    build_query_with_limit(f, i64::try_from(f.limit).unwrap_or(i64::MAX))
+}
+
+/// Run the query for `f`, newest first, capped at `f.limit` rows.
+///
+/// `--grep-output` is a post-SQL step rather than a SQL JOIN because
+/// the output lives on disk (per-id files), not in a table. The limit
+/// then counts MATCHES: the SQL runs uncapped and the scan stops once
+/// enough rows matched — capping in SQL first would search only the
+/// newest `limit` commands and silently miss every older match.
+fn select_rows(conn: &Connection, f: &Filters, outputs_dir: &Path) -> rusqlite::Result<Vec<Row>> {
+    let Some(pat) = &f.grep_output else {
+        let (sql, params) = build_query(f);
+        return execute(conn, &sql, &params);
+    };
+    let (sql, params) = build_query_with_limit(f, -1);
+    Ok(execute(conn, &sql, &params)?
+        .into_iter()
+        .filter(|r| output_contains(outputs_dir, &r.id, pat))
+        .take(f.limit)
+        .collect())
+}
+
+/// `limit` is the SQL `LIMIT` operand; negative means no cap.
+fn build_query_with_limit(f: &Filters, limit: i64) -> (String, Vec<Value>) {
     let mut where_clauses: Vec<&'static str> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
 
@@ -514,10 +525,17 @@ fn build_query(f: &Filters) -> (String, Vec<Value>) {
         params.push(Value::Integer(until));
     }
     if let Some(prefix) = &f.workspace_prefix {
-        where_clauses.push("cwd LIKE ? ESCAPE '\\'");
-        // Match exact-root and any subdir of it.
-        let escaped = like_escape(prefix);
-        params.push(Value::Text(format!("{escaped}%")));
+        // Match exact-root and any subdir of it. The subdir test
+        // compares against `root/`, not `root`, so a sibling sharing
+        // the prefix (`repo-old` next to `repo`) stays out — and uses
+        // substr rather than LIKE, which folds ASCII case.
+        where_clauses.push("(cwd = ? OR substr(cwd, 1, ?) = ?)");
+        let subdir = format!("{prefix}/");
+        params.push(Value::Text(prefix.clone()));
+        params.push(Value::Integer(
+            i64::try_from(subdir.chars().count()).unwrap_or(i64::MAX),
+        ));
+        params.push(Value::Text(subdir));
     }
     if let Some(pat) = &f.grep {
         where_clauses.push("cmd LIKE ? ESCAPE '\\'");
@@ -542,9 +560,12 @@ fn build_query(f: &Filters) -> (String, Vec<Value>) {
     }
 
     // `--unique` collapses to one row per distinct cmd, keeping the
-    // most recent occurrence. Implemented via a `started_at IN (SELECT
-    // MAX(started_at) … GROUP BY cmd)` subquery — the canonical
-    // "latest-per-group" SQLite pattern. The filter predicate appears
+    // most recent occurrence. Implemented via an `id IN (SELECT id,
+    // MAX(started_at) … GROUP BY cmd)` subquery: SQLite takes a bare
+    // column next to a lone MAX() from the row holding the maximum, so
+    // each group yields exactly one id. (Matching on started_at alone
+    // let an older occurrence through whenever its timestamp equalled
+    // some other cmd's maximum.) The filter predicate appears
     // BOTH in the outer query (so we only fetch the relevant rows) AND
     // in the subquery (so the GROUP BY only considers matching rows;
     // otherwise a popular old `cmd` not matching our filters could
@@ -566,8 +587,8 @@ fn build_query(f: &Filters) -> (String, Vec<Value>) {
             format!(" WHERE {filter_join} AND ")
         };
         format!(
-            "{base_select}{outer_prefix}started_at IN \
-             (SELECT MAX(started_at) FROM commands{inner_where} GROUP BY cmd) \
+            "{base_select}{outer_prefix}id IN (SELECT id FROM \
+             (SELECT id, MAX(started_at) FROM commands{inner_where} GROUP BY cmd)) \
              ORDER BY started_at DESC LIMIT ?"
         )
     } else {
@@ -578,10 +599,10 @@ fn build_query(f: &Filters) -> (String, Vec<Value>) {
         // Filter params appear twice (outer + subquery), then LIMIT.
         let mut doubled = params.clone();
         doubled.extend(params.iter().cloned());
-        doubled.push(Value::Integer(i64::try_from(f.limit).unwrap_or(i64::MAX)));
+        doubled.push(Value::Integer(limit));
         return (sql, doubled);
     }
-    params.push(Value::Integer(i64::try_from(f.limit).unwrap_or(i64::MAX)));
+    params.push(Value::Integer(limit));
     (sql, params)
 }
 
@@ -708,7 +729,8 @@ fn show_output(db_path: &Path, id: &str) -> i32 {
 /// color escapes around the user's literal text. Hand-rolled because
 /// pulling in a dep for this would be silly — the grammar is tiny.
 fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    // Bytes in, bytes out: the kept text may be multibyte UTF-8.
+    let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -749,10 +771,11 @@ fn strip_ansi(s: &str) -> String {
                 }
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    // Lossy: a two-byte ESC sequence can swallow a multibyte lead byte.
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ── output formatting ───────────────────────────────────────────────────────
@@ -825,20 +848,17 @@ fn format_json(row: &Row) -> String {
 
 fn format_template(row: &Row, idx: usize, tmpl: &str) -> String {
     let mut out = String::with_capacity(tmpl.len() * 2);
-    let bytes = tmpl.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{'
-            && let Some(end) = tmpl[i..].find('}')
-        {
-            let key = &tmpl[i + 1..i + end];
-            substitute_field(&mut out, row, idx, key);
-            i += end + 1;
-            continue;
-        }
-        out.push(bytes[i] as char);
-        i += 1;
+    let mut rest = tmpl;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let Some(end) = rest[open..].find('}') else {
+            rest = &rest[open..];
+            break;
+        };
+        substitute_field(&mut out, row, idx, &rest[open + 1..open + end]);
+        rest = &rest[open + end + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -987,10 +1007,20 @@ fn collapse_home(path: &str) -> String {
 
 // ── environment helpers ─────────────────────────────────────────────────────
 
+/// The cwd as the shell hooks record it: logical `$PWD` (symlinks
+/// unresolved), so `--here` inside a symlinked directory finds the
+/// commands run there. `$PWD` is only trusted while it still names
+/// the process's actual directory.
 fn current_dir_string() -> Result<String, ParseOutcome> {
-    std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .map_err(|e| ParseOutcome::Err(format!("reading current directory: {e}")))
+    let physical = std::env::current_dir()
+        .map_err(|e| ParseOutcome::Err(format!("reading current directory: {e}")))?;
+    if let Some(pwd) = std::env::var_os("PWD").map(PathBuf::from)
+        && pwd.is_absolute()
+        && pwd.canonicalize().ok() == physical.canonicalize().ok()
+    {
+        return Ok(pwd.to_string_lossy().into_owned());
+    }
+    Ok(physical.to_string_lossy().into_owned())
 }
 
 fn workspace_root_string() -> Result<String, ParseOutcome> {
@@ -1275,22 +1305,6 @@ mod tests {
         assert!(matches!(&params[0], Value::Text(s) if s == "%cargo%"));
     }
 
-    #[test]
-    fn build_query_workspace_uses_prefix_like() {
-        let f = Filters {
-            workspace_prefix: Some("/Users/mim/src/chevron".to_string()),
-            limit: 10,
-            ..Default::default()
-        };
-        let (sql, params) = build_query(&f);
-        assert!(sql.contains("cwd LIKE ? ESCAPE '\\'"));
-        assert!(
-            matches!(&params[0], Value::Text(s) if s == "/Users/mim/src/chevron%"),
-            "expected prefix pattern, got {:?}",
-            params[0]
-        );
-    }
-
     // ── end-to-end via in-memory DB ─────────────────────────────────────
 
     fn fixture_conn() -> Connection {
@@ -1412,6 +1426,95 @@ mod tests {
         // Most recent of `ls` is id "c".
         let ls_row = rows.iter().find(|r| r.cmd == "ls").unwrap();
         assert_eq!(ls_row.id, "c");
+    }
+
+    #[test]
+    fn query_workspace_excludes_siblings_sharing_the_prefix() {
+        let conn = fixture_conn();
+        insert_row(&conn, "a", "/x/repo", "root", 1_000, Some(0));
+        insert_row(&conn, "b", "/x/repo/sub", "sub", 2_000, Some(0));
+        insert_row(&conn, "c", "/x/repo-old", "sibling", 3_000, Some(0));
+        insert_row(&conn, "d", "/x/repo2/sub", "sibling-sub", 4_000, Some(0));
+        // LIKE is ASCII case-insensitive; paths are not.
+        insert_row(&conn, "e", "/x/Repo/sub", "other-case", 5_000, Some(0));
+        // A `%` or `_` in the root must match only itself.
+        insert_row(&conn, "f", "/x/re_o/sub", "wild", 6_000, Some(0));
+
+        let f = Filters {
+            workspace_prefix: Some("/x/repo".to_string()),
+            limit: 10,
+            ..Default::default()
+        };
+        let (sql, params) = build_query(&f);
+        let rows = execute(&conn, &sql, &params).unwrap();
+        let mut ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["a", "b"], "rows: {rows:?}");
+
+        // Multibyte root: the prefix length is in characters.
+        insert_row(&conn, "g", "/x/café/sub", "accent", 7_000, Some(0));
+        let f = Filters {
+            workspace_prefix: Some("/x/café".to_string()),
+            unique: true,
+            limit: 10,
+            ..Default::default()
+        };
+        let (sql, params) = build_query(&f);
+        let rows = execute(&conn, &sql, &params).unwrap();
+        assert_eq!(rows.len(), 1, "rows: {rows:?}");
+        assert_eq!(rows[0].id, "g");
+    }
+
+    #[test]
+    fn query_unique_survives_timestamp_collisions() {
+        let conn = fixture_conn();
+        // The older `dup` shares its timestamp with the newest `other`.
+        insert_row(&conn, "t1", "/t", "dup", 1_000, Some(0));
+        insert_row(&conn, "t2", "/t", "other", 1_000, Some(0));
+        insert_row(&conn, "t3", "/t", "dup", 2_000, Some(0));
+
+        let f = Filters {
+            unique: true,
+            limit: 10,
+            ..Default::default()
+        };
+        let (sql, params) = build_query(&f);
+        let rows = execute(&conn, &sql, &params).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["t3", "t2"], "rows: {rows:?}");
+    }
+
+    #[test]
+    fn grep_output_searches_past_the_limit() {
+        let conn = fixture_conn();
+        let tmp = tempfile::TempDir::new().unwrap();
+        insert_row(&conn, "old-1", "/x", "make build", 1_000, Some(0));
+        insert_row(&conn, "old-2", "/x", "make test", 2_000, Some(0));
+        for i in 0..5 {
+            insert_row(&conn, &format!("new-{i}"), "/x", "ls", 3_000 + i, Some(0));
+        }
+        std::fs::write(tmp.path().join("old-1.log"), b"needle\n").unwrap();
+        std::fs::write(tmp.path().join("old-2.log"), b"needle\n").unwrap();
+
+        // The matches are older than the newest `limit` rows.
+        let f = Filters {
+            grep_output: Some("needle".to_string()),
+            limit: 3,
+            ..Default::default()
+        };
+        let rows = select_rows(&conn, &f, tmp.path()).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["old-2", "old-1"]);
+
+        // The limit still caps the matches, newest first.
+        let f = Filters {
+            grep_output: Some("needle".to_string()),
+            limit: 1,
+            ..Default::default()
+        };
+        let rows = select_rows(&conn, &f, tmp.path()).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["old-2"]);
     }
 
     #[test]
@@ -1539,6 +1642,13 @@ mod tests {
     }
 
     #[test]
+    fn template_keeps_multibyte_literals() {
+        let row = fixture_row();
+        let out = format_template(&row, 0, "{exit} → {cmd} ✓");
+        assert_eq!(out, "0 → cargo test --features daemon ✓");
+    }
+
+    #[test]
     fn template_n_is_row_index() {
         let row = fixture_row();
         let out = format_template(&row, 3, "{n}: {cmd}");
@@ -1612,6 +1722,23 @@ mod tests {
     fn strip_ansi_passes_through_plain_text() {
         let plain = "hello world\nno escapes here\t1 + 2 = 3";
         assert_eq!(strip_ansi(plain), plain);
+    }
+
+    #[test]
+    fn strip_ansi_keeps_multibyte_text() {
+        assert_eq!(strip_ansi("\x1b[31mcafé ✓\x1b[0m ok"), "café ✓ ok");
+    }
+
+    #[test]
+    fn output_contains_matches_non_ascii_patterns() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("id-1.log"),
+            "\x1b[31mcafé\x1b[0m fermé\n".as_bytes(),
+        )
+        .unwrap();
+        assert!(output_contains(tmp.path(), "id-1", "café"));
+        assert!(output_contains(tmp.path(), "id-1", "fermé"));
     }
 
     #[test]

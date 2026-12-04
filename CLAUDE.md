@@ -146,6 +146,24 @@ verification):
   `commandline --is-valid` / empty buffer and skip when
   `--paging-mode` is active (Enter selects a completion); clear the
   armed flag on `fish_cancel`. Ported from starship/oh-my-posh.
+- Rendered prompt text never goes into PROMPT/PS1 directly when the
+  shell substitutes prompts (zsh `PROMPT_SUBST`, bash `promptvars`):
+  a directory or branch named `$(...)` would execute on every draw.
+  The prompt holds a reference to a variable carrying the text
+  (`_chevron_make_prompt`, `_chevron_bash_body`); substitution results
+  are not substituted again.
+- zsh: `$!` is NOT set by `exec {fd}< <(...)` — it still names the
+  user's last background job, which the live-subscriber teardown then
+  killed on the next `cd`. The substitution prints its own pid
+  (`$sysparams[pid]`) and `exec`s the subscriber.
+- bash: the DEBUG trap fires for every simple command, so preexec is
+  gated on a one-shot flag armed from PS0 (expanded once per accepted
+  line, in the current shell). The trap must not write to stdout (it
+  inherits a compound command's redirections — OSC 133 C lives in PS0),
+  must hand `$_` back (`_chevron_preexec "$_"` ... `: "$1"`), and is
+  installed as the script's last statement. Command text comes from
+  `history 1`, not `$BASH_COMMAND` (first simple command only, leading
+  space lost — the ignorespace opt-out could never match).
 
 ## Testing
 
@@ -172,8 +190,19 @@ verification):
 
 ## Known gaps
 
-- The PTY harness covers zsh only; bash (duration tag, OSC 133) and fish
-  (Enter-binding transient) integrations are untested end-to-end.
+- The PTY harness covers zsh only. The bash hooks have executable
+  regressions in `src/shell/live_regression_tests.rs` (a real `bash -i`
+  fed on stdin, stub `chevron` logging its argv), but nothing renders
+  bash under readline in a PTY. fish (Enter-binding transient, duration
+  tag) is untested end-to-end: no fish in the test environments, so its
+  fixes are pinned by string assertions and were verified by hand.
+- tmux titles: directory, repo and branch names are interpolated next to
+  the intentional `#[fg=...]` markup without `#` escaping, and both
+  `rename-window` and the status line re-expand the result. A name
+  containing `#[...]` or `#{...}` restyles or corrupts the title (no
+  command execution observed on tmux 3.8). Escaping needs a different
+  number of `#` layers per consumer.
+- bash: an existing DEBUG trap is replaced, not chained.
 - The *default* PTY suite sets `CHEVRON_NO_DAEMON=1` outside a git repo. The
   daemon path, git segment, and live prompt now have a separate `#[ignore]`d,
   daemon-backed e2e suite (`LiveFixture` in `tests/shell_pty.rs`): an

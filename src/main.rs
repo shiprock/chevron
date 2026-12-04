@@ -9,7 +9,11 @@ use chevron::{color, configure, doctor, health, repo_status, segments, shell};
 
 #[allow(clippy::too_many_lines)]
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    // Lossy, not `env::args()`: that panics on a non-UTF-8 argument, and
+    // the shell hooks pass `$PWD` and the raw command line as argv.
+    let args: Vec<String> = env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
 
     match args.get(1).map(String::as_str) {
         Some("path") => {

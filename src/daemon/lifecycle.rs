@@ -175,8 +175,12 @@ pub fn serve() -> io::Result<()> {
 
 /// One thread parked on the self-pipe. The first byte — signal or idle
 /// watchdog — flips the flag and wakes the blocking accept with a
-/// throwaway connection. Connect retries briefly: a trigger can land in
-/// the window before the accept loop is entered.
+/// throwaway connection. Connect retries briefly to ride out a full
+/// backlog. If the socket stays unreachable (its file was unlinked from
+/// under us) the accept loop can never be woken, and returning would
+/// leave an immortal daemon: holding the flock so nothing can respawn,
+/// deaf to SIGTERM. Exit instead; the files on disk are not ours to
+/// remove at that point.
 fn spawn_shutdown_coordinator(
     pipe_r: File,
     shutting_down: Arc<AtomicBool>,
@@ -193,12 +197,17 @@ fn spawn_shutdown_coordinator(
                 return;
             }
             shutting_down.store(true, Ordering::SeqCst);
-            for _ in 0..100 {
+            for _ in 0..20 {
                 if UnixStream::connect(&sock).is_ok() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
+            eprintln!(
+                "chevrond: socket {} unreachable; exiting without drain",
+                sock.display()
+            );
+            std::process::exit(1);
         })?;
     Ok(())
 }
@@ -296,6 +305,18 @@ pub fn pid_alive(pid: u32) -> bool {
     unsafe { libc::kill(signed, 0) == 0 }
 }
 
+/// Remove the pidfile and socket, but only while holding the daemon
+/// flock: a daemon that (re)spawned in the meantime owns those paths,
+/// and unlinking them from under it leaves it running but unreachable.
+fn remove_files_if_no_daemon() -> bool {
+    let Ok(_lock) = try_lock_exclusive(&paths::lock_path()) else {
+        return false;
+    };
+    let _ = fs::remove_file(paths::pid_path());
+    let _ = fs::remove_file(paths::socket_path());
+    true
+}
+
 /// `chevron daemon stop` — read pidfile, send SIGTERM, wait briefly.
 /// Returns a process exit code (0 success, non-zero failure).
 #[must_use]
@@ -312,9 +333,15 @@ pub fn stop() -> i32 {
         eprintln!("chevrond: pidfile contains out-of-range pid {pid}");
         return 1;
     };
+    // The flock, not the pidfile, says whether a daemon is running. A
+    // free lock means the pidfile is stale — and its pid may since have
+    // been reused by an unrelated process that must not be signalled.
+    if remove_files_if_no_daemon() {
+        eprintln!("chevrond: not running; removed stale pidfile (pid {pid})");
+        return 1;
+    }
     if !pid_alive(pid) {
-        eprintln!("chevrond: pid {pid} is not alive; removing stale pidfile");
-        let _ = fs::remove_file(&pid_path);
+        eprintln!("chevrond: pid {pid} is not alive, but the daemon lock is held");
         return 1;
     }
     // SAFETY: signed is in valid pid_t range; SIGTERM is a defined signal.
@@ -327,8 +354,9 @@ pub fn stop() -> i32 {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < deadline {
         if !pid_alive(pid) {
-            let _ = fs::remove_file(&pid_path);
-            let _ = fs::remove_file(paths::socket_path());
+            // A graceful exit already removed its files; this only
+            // sweeps up after a daemon that died without cleaning.
+            remove_files_if_no_daemon();
             return 0;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));

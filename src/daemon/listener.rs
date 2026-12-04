@@ -171,14 +171,16 @@ pub fn handle_connection(
                 // soon as the message is dispatched — durability is
                 // guaranteed only up to the actor's last commit
                 // (synchronous=NORMAL + WAL), which is fine for Phase 1.
-                let _ = state_tx.send(StateMsg::CmdStart(event));
-                if send_resp(&conn, &Response::Ack).is_err() {
+                // Never ACK an event the actor will not see (it has
+                // shut down): the client spools on anything else.
+                let queued = state_tx.send(StateMsg::CmdStart(event)).is_ok();
+                if send_resp(&conn, &lifecycle_ack(queued)).is_err() {
                     return;
                 }
             }
             Request::CmdEnd(event) => {
-                let _ = state_tx.send(StateMsg::CmdEnd(event));
-                if send_resp(&conn, &Response::Ack).is_err() {
+                let queued = state_tx.send(StateMsg::CmdEnd(event)).is_ok();
+                if send_resp(&conn, &lifecycle_ack(queued)).is_err() {
                     return;
                 }
             }
@@ -379,15 +381,26 @@ pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
         return Response::Status(Some(status));
     }
 
-    // Miss: compute, store, return.
+    // Miss: compute, store, return. Stamp the result with the compute's
+    // START: a change landing mid-compute may not be reflected in it,
+    // and the actor compares this against its invalidation times.
+    let computed_at = Instant::now();
     let status = RepoStatus::compute(&mut repo);
     let _ = state_tx.send(StateMsg::Insert {
         workdir,
         git_dir,
         status: status.clone(),
-        computed_at: Instant::now(),
+        computed_at,
     });
     Response::Status(Some(status))
+}
+
+fn lifecycle_ack(queued: bool) -> Response {
+    if queued {
+        Response::Ack
+    } else {
+        Response::Err("shutting down".to_string())
+    }
 }
 
 /// Accept loop. Blocks for the lifetime of the daemon, spawning a fresh

@@ -213,7 +213,7 @@ fn parse_u64(s: &str, ctx: &str) -> Result<u64, String> {
         .map_err(|_| format!("{ctx}: not a non-negative integer: {s}"))
 }
 
-fn normalize_units(s: &str) -> String {
+pub(super) fn normalize_units(s: &str) -> String {
     match s.to_ascii_lowercase().as_str() {
         "imperial" | "us" | "f" => "imperial".to_string(),
         _ => "metric".to_string(),

@@ -213,17 +213,18 @@ fn term_check() -> Check {
 }
 
 fn locale_check() -> Check {
-    let raw = env::var("LC_ALL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::var("LANG").ok())
+    // POSIX precedence for the character encoding: LC_ALL overrides
+    // LC_CTYPE overrides LANG; an empty value counts as unset.
+    let raw = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|name| env::var(name).ok().filter(|s| !s.is_empty()))
         .unwrap_or_default();
     if raw.is_empty() {
         return Check::warn(
             "locale",
             "locale",
             "(unset)",
-            "LANG/LC_ALL not set — non-ASCII glyphs may render incorrectly",
+            "LANG/LC_CTYPE/LC_ALL not set — non-ASCII glyphs may render incorrectly",
         );
     }
     let upper = raw.to_uppercase();
@@ -618,11 +619,11 @@ fn check_tmux(home: &str) -> Check {
 }
 
 fn friendly_path(path: &Path, home: &str) -> String {
-    let s = path.to_string_lossy();
-    if !home.is_empty() && s.starts_with(home) {
-        format!("~{}", &s[home.len()..])
-    } else {
-        s.into_owned()
+    // Component-wise: `/home/mim` must not collapse `/home/mimosa`.
+    match path.strip_prefix(home) {
+        Ok(rest) if !home.is_empty() && rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) if !home.is_empty() => format!("~/{}", rest.to_string_lossy()),
+        _ => path.to_string_lossy().into_owned(),
     }
 }
 
@@ -1064,6 +1065,16 @@ mod tests {
     fn friendly_path_collapses_home() {
         let p = PathBuf::from("/Users/mim/.zshrc");
         assert_eq!(friendly_path(&p, "/Users/mim"), "~/.zshrc");
+    }
+
+    #[test]
+    fn friendly_path_needs_a_component_boundary() {
+        let p = PathBuf::from("/Users/mimosa/starship.toml");
+        assert_eq!(
+            friendly_path(&p, "/Users/mim"),
+            "/Users/mimosa/starship.toml"
+        );
+        assert_eq!(friendly_path(Path::new("/Users/mim"), "/Users/mim"), "~");
     }
 
     #[test]

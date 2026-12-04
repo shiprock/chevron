@@ -56,16 +56,10 @@ fn read_python_version(pwd: &str) -> Option<String> {
     // pyvenv.cfg in the active venv (has "version = 3.x.y")
     if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
         let cfg_path = PathBuf::from(&venv).join("pyvenv.cfg");
-        if let Ok(contents) = std::fs::read_to_string(cfg_path) {
-            for line in contents.lines() {
-                if let Some(val) = line.strip_prefix("version") {
-                    let val = val.trim_start_matches([' ', '=']);
-                    let val = val.trim();
-                    if !val.is_empty() {
-                        return Some(val.to_string());
-                    }
-                }
-            }
+        if let Ok(contents) = std::fs::read_to_string(cfg_path)
+            && let Some(version) = parse_pyvenv_version(&contents)
+        {
+            return Some(version);
         }
     }
 
@@ -80,6 +74,31 @@ fn read_python_version(pwd: &str) -> Option<String> {
     }
 
     None
+}
+
+/// The interpreter version from `pyvenv.cfg`. The stdlib `venv` writes
+/// `version = 3.12.1`; uv writes only `version_info = 3.12.1`, and
+/// virtualenv writes `version_info = 3.12.1.final.0` ahead of `version`.
+fn parse_pyvenv_version(contents: &str) -> Option<String> {
+    let mut from_info = None;
+    for line in contents.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "version" => return Some(val.to_string()),
+            "version_info" => {
+                let parts: Vec<&str> = val.split('.').take(3).collect();
+                from_info = Some(parts.join("."));
+            }
+            _ => {}
+        }
+    }
+    from_info
 }
 
 #[cfg(test)]
@@ -104,6 +123,25 @@ mod tests {
         let pwd = tmp.path().to_string_lossy().to_string();
         assert_eq!(read_python_version(&pwd).unwrap(), "3.12.1");
         unsafe { std::env::remove_var("VIRTUAL_ENV") };
+    }
+
+    #[test]
+    fn pyvenv_version_info_is_not_mistaken_for_version() {
+        // uv: version_info only.
+        assert_eq!(
+            parse_pyvenv_version("home = /usr/bin\nversion_info = 3.12.1\n").unwrap(),
+            "3.12.1"
+        );
+        // virtualenv: version_info first, with release-level suffix.
+        assert_eq!(
+            parse_pyvenv_version("version_info = 3.11.4.final.0\nversion = 3.11.4\n").unwrap(),
+            "3.11.4"
+        );
+        assert_eq!(
+            parse_pyvenv_version("version_info = 3.11.4.final.0\n").unwrap(),
+            "3.11.4"
+        );
+        assert!(parse_pyvenv_version("home = /usr/bin\n").is_none());
     }
 
     #[test]

@@ -22,10 +22,27 @@ pub fn to_config_toml(answers: &AnswerSet) -> String {
     writeln!(out).ok();
 
     // [segments] section — only emit if the preset overrides the default order.
-    if !answers.segment_order.is_empty() {
+    // An explicit order is the whole truth for the renderer (`enabled`
+    // only filters it), so the selected languages must be named in it;
+    // with the default order, `enabled = true` below opts them in.
+    let mut order = answers.segment_order.clone();
+    if !order.is_empty() {
+        let at = order
+            .iter()
+            .position(|n| *n == "git")
+            .map_or(order.len().saturating_sub(1), |i| i + 1);
+        let langs = answers
+            .languages
+            .iter()
+            .map(|l| l.segment_name())
+            .filter(|l| !order.contains(l))
+            .collect::<Vec<_>>();
+        order.splice(at..at, langs);
+    }
+    if !order.is_empty() {
         writeln!(out, "[segments]").ok();
         write!(out, "order = [").ok();
-        for (i, name) in answers.segment_order.iter().enumerate() {
+        for (i, name) in order.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
@@ -132,6 +149,29 @@ mod tests {
         assert!(toml.contains("[segments]"));
         assert!(toml.contains("order = [\"path\", \"git\", \"character\"]"));
         assert!(toml.contains("[segment.node]") && toml.contains("enabled = false"));
+    }
+
+    /// Every language a preset selects must actually be rendered by the
+    /// config it emits — with a pinned order or the default one.
+    #[test]
+    fn selected_languages_reach_the_rendered_segment_list() {
+        for preset in Preset::all() {
+            let answers = from_preset(preset);
+            let cfg: crate::config::Config = toml::from_str(&to_config_toml(&answers)).unwrap();
+            let rendered: Vec<&str> = crate::segments::registry::build_segments(&cfg)
+                .iter()
+                .map(|s| s.name())
+                .collect();
+            for lang in Language::all() {
+                assert_eq!(
+                    rendered.contains(&lang.segment_name()),
+                    answers.languages.contains(&lang),
+                    "{}: {} in {rendered:?}",
+                    preset.name(),
+                    lang.segment_name()
+                );
+            }
+        }
     }
 
     #[test]

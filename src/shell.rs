@@ -622,11 +622,23 @@ _chevron_accept_line() {
 # `%{…%}` brackets tell zsh's prompt-width tracker that the escape bytes
 # are zero-width; without them, the cursor column drifts after each
 # prompt and line editing breaks.
+#
+# Under PROMPT_SUBST (oh-my-zsh, prezto and many dotfiles set it) zsh
+# runs parameter and command substitution over PROMPT on every draw, so
+# a directory or branch named `$(...)` embedded in the value would
+# EXECUTE. PROMPT then only references a variable holding the rendered
+# text: substitution results are not substituted again, while the `%`
+# escapes inside them still expand as usual.
 _chevron_make_prompt() {
+    local body=$1
+    if [[ -o promptsubst ]]; then
+        _chevron_prompt_body=$1
+        body='${_chevron_prompt_body}'
+    fi
     if [[ "${CHEVRON_OSC133:-1}" != "0" ]]; then
-        REPLY=$'%{\e]133;A\a%}'"$1"$' %{\e]133;B\a%}'
+        REPLY=$'%{\e]133;A\a%}'"$body"$' %{\e]133;B\a%}'
     else
-        REPLY="$1 "
+        REPLY="$body "
     fi
 }
 # zselect backs the pending-input probe in _chevron_query_row. Best
@@ -761,8 +773,14 @@ _chevron_refresh_live() {
     _chevron_stop_live
     local -a args
     [[ "$scope" != all ]] && args=(--shell-cwd "$cwd")
-    exec {_chevron_live_fd}< <(chevron subscribe "${args[@]}" 2>/dev/null)
-    _chevron_live_pid=$!
+    # `$!` is NOT set for `exec {fd}< <(...)`: it still names the user's
+    # most recent background job, which _chevron_stop_live then killed
+    # on the next cd. The substitution announces its own pid instead,
+    # and execs so that pid is the subscriber's.
+    zmodload -F zsh/system p:sysparams 2>/dev/null
+    exec {_chevron_live_fd}< <(print -r -- "${sysparams[pid]-}"; exec chevron subscribe "${args[@]}" 2>/dev/null)
+    IFS= read -r -u $_chevron_live_fd _chevron_live_pid
+    [[ "$_chevron_live_pid" == <-> ]] || unset _chevron_live_pid
     _chevron_live_cwd=$cwd
     _chevron_live_scope=$scope
     zle -F "$_chevron_live_fd" _chevron_live_callback
@@ -794,33 +812,75 @@ pub fn init_bash_with(cfg: &ShellConfig) -> String {
     format!("{}{}", shell_preamble_posix(cfg), BODY_BASH)
 }
 
-const BODY_BASH: &str = r#"_chevron_preexec() {
-    [[ -n "$_chevron_in_precmd" ]] && return
-    _chevron_cmd_start=${_chevron_cmd_start:-$EPOCHREALTIME}
-    # OSC 133 C: command output is about to start.
-    [[ "${CHEVRON_OSC133:-1}" != "0" ]] && printf '\e]133;C\a'
-    # Command lifecycle hook (chevron-1yn). $BASH_COMMAND is the literal
-    # of the next command bash is about to run via the DEBUG trap. Skip
-    # the publish when CHEVRON_HISTORY=0, when $BASH_COMMAND is empty,
-    # and when it begins with a space (the HISTCONTROL=ignorespace
-    # convention) — matching the zsh/fish opt-out shape. Bash fires the
-    # DEBUG trap once per simple command in a pipeline; we only stash
-    # an id for the first one and rely on cmd-end in precmd to close it.
-    if [[ "${CHEVRON_HISTORY:-1}" != "0" \
-        && -n "$BASH_COMMAND" \
-        && "$BASH_COMMAND" != " "* \
-        && -z "$_chevron_cmd_id" ]]; then
-        _chevron_cmd_id=$(chevron event cmd-start "$_chevron_session_id" "$PWD" "$BASH_COMMAND")
+const BODY_BASH: &str = r#"# Preexec, bash style: a DEBUG trap fires before EVERY simple command
+# the shell runs, so it is gated on a one-shot flag that PS0 arms. Bash
+# expands PS0 once per accepted command line, in the current shell,
+# just before running it — the only hook that means "the user's
+# command starts now". Ungated, the trap also fired for the rest of
+# the init script, an empty Enter's PROMPT_COMMAND, and anything
+# PROMPT_COMMAND or a key binding ran after the prompt hook: phantom
+# history rows, and idle time billed to the next command.
+#
+# $1 carries the interrupted line's `$_`; the closing `:` puts it back
+# (the trap otherwise leaves `$_` naming this function, breaking
+# `mkdir d && cd $_`).
+#
+# Nothing here may write to stdout: the trap inherits the redirections
+# of an enclosing compound command, so output lands in the user's
+# files and pipes. OSC 133 C is part of PS0 instead.
+_chevron_preexec() {
+    if [[ -n "${_chevron_armed-}" ]]; then
+        _chevron_armed=
+        # Armed but nothing ran (the line only defined a function):
+        # the first command to come along is the prompt hook itself.
+        if [[ "$BASH_COMMAND" != _chevron_precmd ]]; then
+            # Microseconds. The radix character follows the locale.
+            _chevron_cmd_start=${EPOCHREALTIME/[.,]/}
+            [[ "${CHEVRON_HISTORY:-1}" != "0" ]] && _chevron_publish_start
+        fi
+    fi
+    : "$1"
+}
+# Command lifecycle hook (chevron-1yn). The command text is the line as
+# typed, from bash's own history: $BASH_COMMAND holds only the first
+# simple command and has lost any leading space, which is the opt-out
+# marker (the HISTCONTROL=ignorespace convention, honored here whether
+# or not HISTCONTROL is set).
+_chevron_publish_start() {
+    local cur text
+    cur=$(HISTTIMEFORMAT= builtin history 1)
+    # `  123  text` / `  123* text`: drop the number column only.
+    text=${cur#"${cur%%[![:space:]]*}"}
+    text=${text#*[0-9][* ] }
+    if [[ "$cur" == "${_chevron_hist_seen-}" ]]; then
+        # The line was not saved, so `history 1` is still the previous
+        # entry. Either the line repeats it (ignoredups: record it) or
+        # the user kept it out of history (leading space, HISTIGNORE:
+        # stay out too). When HISTCONTROL allows both readings, only a
+        # line whose first command matches the entry counts as a repeat.
+        local dups= hidden=${HISTIGNORE-}
+        case ":${HISTCONTROL-}:" in
+            *:ignoreboth:*) dups=1 hidden=1 ;;
+            *:ignorespace:*) hidden=1 ;;&
+            *:ignoredups:*|*:erasedups:*) dups=1 ;;
+        esac
+        if [[ -z "$dups" ]] || [[ -n "$hidden" && "$text" != "$BASH_COMMAND"* ]]; then
+            text=
+        fi
+    fi
+    _chevron_hist_seen=$cur
+    if [[ -n "$text" && "$text" != " "* ]]; then
+        _chevron_cmd_id=$(chevron event cmd-start "${_chevron_session_id-}" "$PWD" "$text")
     fi
 }
 _chevron_precmd() {
     local exit_status=$?
-    _chevron_in_precmd=1
     # OSC 133 D: previous command finished with $exit_status.
     [[ "${CHEVRON_OSC133:-1}" != "0" ]] && printf '\e]133;D;%d\a' $exit_status
     local duration_ms=0
-    if [[ -n "$_chevron_cmd_start" ]]; then
-        duration_ms=$(LC_ALL=C awk "BEGIN { printf \"%d\", ($EPOCHREALTIME - $_chevron_cmd_start) * 1000 }")
+    if [[ -n "${_chevron_cmd_start-}" ]]; then
+        local _chevron_now=${EPOCHREALTIME/[.,]/}
+        duration_ms=$(( (_chevron_now - _chevron_cmd_start) / 1000 ))
         unset _chevron_cmd_start
     fi
     # Command lifecycle finish event (chevron-1yn). Bash counterpart of
@@ -828,7 +888,7 @@ _chevron_precmd() {
     # already computed above. _chevron_cmd_id is left unset by preexec
     # when CHEVRON_HISTORY=0 or for ignorespace'd commands, so this
     # silently skips in those cases.
-    if [[ -n "$_chevron_cmd_id" ]]; then
+    if [[ -n "${_chevron_cmd_id-}" ]]; then
         chevron event cmd-end "$_chevron_cmd_id" "$exit_status" "$duration_ms"
         unset _chevron_cmd_id
     fi
@@ -849,7 +909,7 @@ _chevron_precmd() {
     fi
     local job_count=$(( $(jobs -p 2>/dev/null | wc -l) ))
     local chevron_output
-    chevron_output="$(CHEVRON_SHELL=bash chevron prompt 20 $exit_status $duration_ms $job_count)"
+    chevron_output="$(CHEVRON_SHELL=bash chevron prompt 20 "$exit_status" "$duration_ms" "$job_count")"
     # Wrap PS1 in OSC 133 A/B markers when enabled. The `\[…\]` brackets
     # tell bash's prompt-width tracker that the escape bytes are
     # zero-width; without them, line editing miscounts columns.
@@ -866,23 +926,42 @@ _chevron_precmd() {
     else
         PS1="$_chevron_ps1_body "
     fi
-    if [[ -n "$TMUX" && "$chevron_output" == *$'\n'* ]]; then
+    if [[ -n "${TMUX-}" && "$chevron_output" == *$'\n'* ]]; then
         local tmux_title="${chevron_output#*$'\n'}"
         local priority=$(tmux show-options -w -v @priority_title 2>/dev/null)
         if [[ -z "$priority" ]]; then
             tmux set-option -p @custom_title "" \; set-option -p @dir_title "$tmux_title" \; rename-window "$tmux_title"
         fi
     fi
-    unset _chevron_in_precmd
+    # PS0: arm preexec (an arithmetic side effect in the subscript of a
+    # never-set array expands to nothing), then OSC 133 C — command
+    # output is about to start. Bash prints PS0 to the terminal, never
+    # into the command's redirections.
+    PS0=$_chevron_user_ps0'${_chevron_arm[$((_chevron_armed=1,0))]-}'
+    [[ "${CHEVRON_OSC133:-1}" != "0" ]] && PS0+='\e]133;C\a'
+    # Without promptvars PS0's expansion never runs; arm here instead
+    # (preexec then fires for the first command after the prompt).
+    shopt -q promptvars || _chevron_armed=1
 }
-trap '_chevron_preexec' DEBUG
-PROMPT_COMMAND=_chevron_precmd
+# Run first, to see the command's `$?`; hooks installed earlier
+# (direnv, `history -a`) keep running after it.
+_chevron_user_ps0=${PS0-}
+_chevron_user_ps0=${_chevron_user_ps0%%'${_chevron_arm['*}
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    [[ " ${PROMPT_COMMAND[*]} " == *" _chevron_precmd "* ]] \
+        || PROMPT_COMMAND=(_chevron_precmd "${PROMPT_COMMAND[@]}")
+elif [[ "${PROMPT_COMMAND-}" != *_chevron_precmd* ]]; then
+    PROMPT_COMMAND="_chevron_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+fi
+_chevron_hist_seen=$(HISTTIMEFORMAT= builtin history 1)
 # Session id for the command-lifecycle hooks (chevron-1yn). One per
 # shell process; stays unset when CHEVRON_HISTORY=0 so the trap/PROMPT_COMMAND
 # bookkeeping short-circuits without forking.
-if [[ "${CHEVRON_HISTORY:-1}" != "0" && -z "$_chevron_session_id" ]]; then
+if [[ "${CHEVRON_HISTORY:-1}" != "0" && -z "${_chevron_session_id-}" ]]; then
     _chevron_session_id=$(chevron event new-session 2>/dev/null)
 fi
+# Last: every statement after the trap is one it would fire for.
+trap '_chevron_preexec "$_"' DEBUG
 "#;
 
 /// Fish init using `ShellConfig::default()`.
@@ -920,7 +999,10 @@ const BODY_FISH: &str = r#"function fish_prompt
 
     set -l exit_status $status
     set -g _chevron_last_exit $exit_status
-    set -l duration_ms $CMD_DURATION
+    # Not $CMD_DURATION directly: fish keeps the last command's value
+    # across empty Enters, which re-showed a stale duration segment.
+    set -l duration_ms $_chevron_duration
+    test -z "$duration_ms"; and set duration_ms 0
     set -l job_count (count (jobs -p 2>/dev/null))
     set -l chevron_output (CHEVRON_SHELL=fish command chevron prompt 20 $exit_status $duration_ms $job_count)
     set -l lines (string split \n -- $chevron_output)
@@ -932,6 +1014,18 @@ const BODY_FISH: &str = r#"function fish_prompt
         if test -z "$priority"
             tmux set-option -p @custom_title "" \; set-option -p @dir_title "$lines[2]" \; rename-window "$lines[2]"
         end
+    end
+end
+
+# Once per new prompt (the fish_prompt EVENT does not fire on repaints):
+# the duration belongs to the prompt right after a command ran, and is
+# zero for a prompt that follows an empty Enter.
+function _chevron_new_prompt --on-event fish_prompt
+    if set -q _chevron_cmd_ran
+        set -e _chevron_cmd_ran
+        set -g _chevron_duration $CMD_DURATION
+    else
+        set -g _chevron_duration 0
     end
 end
 
@@ -955,6 +1049,7 @@ end
 function _chevron_postexec --on-event fish_postexec
     # Capture $status FIRST — every later command resets it.
     set -l exit_status $status
+    set -g _chevron_cmd_ran 1
     # Belt-and-suspenders flag clear: fish_prompt normally consumes it
     # at the repaint, but an execute that skipped the repaint must not
     # leave it armed for the next prompt.
@@ -972,13 +1067,15 @@ function _chevron_postexec --on-event fish_postexec
     set -l threshold $CHEVRON_TRANSIENT_DURATION_MS
     test -z "$threshold"; and set threshold 2000
     test $CMD_DURATION -lt $threshold; and return
+    # floor(): `math` divides in floating point, and printf %d rejects
+    # a fractional operand ("value not completely converted").
     if test $CMD_DURATION -ge 60000
-        set -l mins (math "$CMD_DURATION / 60000")
-        set -l rem (math "($CMD_DURATION % 60000) / 1000")
+        set -l mins (math "floor($CMD_DURATION / 60000)")
+        set -l rem (math "floor(($CMD_DURATION % 60000) / 1000)")
         printf '\033[2m %dm %ds\033[0m\n' $mins $rem
     else
-        set -l secs (math "$CMD_DURATION / 1000")
-        set -l frac (math "($CMD_DURATION % 1000) / 100")
+        set -l secs (math "floor($CMD_DURATION / 1000)")
+        set -l frac (math "floor(($CMD_DURATION % 1000) / 100)")
         printf '\033[2m %d.%ds\033[0m\n' $secs $frac
     end
 end
@@ -1182,7 +1279,7 @@ mod tests {
     fn init_bash_with_uses_posix_preamble() {
         let out = init_bash_with(&ShellConfig::default());
         assert!(out.contains("export CHEVRON_OSC133=\"${CHEVRON_OSC133-1}\""));
-        assert!(out.contains("PROMPT_COMMAND=_chevron_precmd"));
+        assert!(out.contains("PROMPT_COMMAND=\"_chevron_precmd"));
     }
 
     #[test]
@@ -2042,12 +2139,13 @@ mod tests {
     fn bash_contains_prompt_command() {
         let out = init_bash();
         assert!(
-            out.contains("PROMPT_COMMAND=_chevron_precmd"),
+            out.contains("PROMPT_COMMAND=\"_chevron_precmd"),
             "expected PROMPT_COMMAND"
         );
         assert!(
-            out.contains("trap '_chevron_preexec' DEBUG"),
-            "expected DEBUG trap"
+            out.trim_end()
+                .ends_with(r#"trap '_chevron_preexec "$_"' DEBUG"#),
+            "the DEBUG trap must be the script's last statement"
         );
         assert!(
             out.contains("CHEVRON_SHELL=bash"),
@@ -2062,11 +2160,11 @@ mod tests {
     }
 
     #[test]
-    fn bash_guards_against_precmd_reentry() {
+    fn bash_preexec_is_armed_from_ps0() {
         let out = init_bash();
         assert!(
-            out.contains("_chevron_in_precmd"),
-            "expected reentry guard in bash init"
+            out.contains(r"'${_chevron_arm[$((_chevron_armed=1,0))]-}'"),
+            "PS0 should arm the one-shot preexec flag"
         );
     }
 
@@ -2142,8 +2240,8 @@ mod tests {
     fn bash_emits_osc133_markers_by_default() {
         let out = init_bash();
         assert!(
-            out.contains(r"printf '\e]133;C\a'"),
-            "preexec should emit OSC 133 C"
+            out.contains(r"PS0+='\e]133;C\a'"),
+            "PS0 should emit OSC 133 C"
         );
         assert!(
             out.contains(r"printf '\e]133;D;%d\a'"),
@@ -2374,30 +2472,18 @@ mod tests {
         );
     }
 
+    /// fish is not available to the test suite; these pin the two fixes
+    /// that were verified by hand against fish 4.9 in a PTY.
     #[test]
-    fn bash_lifecycle_uses_bash_command_for_cmd_text() {
-        // The DEBUG trap fires before the command runs; bash exposes the
-        // literal line as $BASH_COMMAND. Confirm the preexec branch uses
-        // that rather than something stale or invented.
-        let out = init_bash();
-        assert!(
-            out.contains(
-                r#"chevron event cmd-start "$_chevron_session_id" "$PWD" "$BASH_COMMAND""#
-            ),
-            "preexec should pass $BASH_COMMAND as the cmd argument"
-        );
-    }
-
-    #[test]
-    fn bash_lifecycle_skips_when_already_capturing() {
-        // Bash fires DEBUG per simple command in a pipeline; we should
-        // only stash an id on the first one (so cmd-end in precmd has a
-        // single id to close).
-        let out = init_bash();
-        assert!(
-            out.contains(r#"-z "$_chevron_cmd_id""#),
-            "preexec should guard against re-publishing within a single PROMPT_COMMAND cycle"
-        );
+    fn fish_duration_math_is_integral_and_not_stale() {
+        let out = init_fish();
+        // `math` divides in floating point and printf %d rejects the
+        // fraction ("value not completely converted").
+        assert_eq!(out.matches("(math \"floor(").count(), 4, "every %d operand");
+        // $CMD_DURATION survives empty Enters; the prompt must not read
+        // it directly.
+        assert!(out.contains("set -l duration_ms $_chevron_duration"));
+        assert!(out.contains("function _chevron_new_prompt --on-event fish_prompt"));
     }
 
     #[test]
@@ -2447,7 +2533,8 @@ mod tests {
     fn zsh_live_subscriber_spawns_chevron_subscribe() {
         let out = init_zsh();
         assert!(
-            out.contains("exec {_chevron_live_fd}< <(chevron subscribe"),
+            out.contains("exec {_chevron_live_fd}< <(")
+                && out.contains(r#"exec chevron subscribe "${args[@]}""#),
             "live mode should spawn `chevron subscribe` via process substitution"
         );
         assert!(

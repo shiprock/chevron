@@ -74,18 +74,40 @@ pub fn run(argv: &[String]) {
 }
 
 fn run_inner(opts: &Options) -> Result<(), String> {
-    // 1. Resolve location. This may itself hit the network (IP geolocation).
-    let loc = location::resolve(opts)?;
-
     let cache_path = cache::default_path();
-    let provider_name = opts.provider.as_str();
-    let key = cache::Key::new(provider_name, loc.lat, loc.lon, &opts.units);
-
-    // 2. Cache lookup. If fresh, write rendered line and return.
     let now = now_secs();
     let ttl = opts.cache_ttl_secs();
-    if let Some(entry) = cache::read(&cache_path)
-        && let Some(hit) = entry.lookup(&key)
+    let cached = cache::read(&cache_path).unwrap_or_default();
+
+    // 1. Resolve location. Explicit coordinates are free; anything else
+    //    may run a command or hit the network (IP geolocation), so the
+    //    remembered location answers while it is fresh.
+    let loc = if opts.lat.is_some() && opts.lon.is_some() {
+        location::resolve(opts)?
+    } else {
+        let (loc, resolved_at) = auto_location(cached.location.as_ref(), now, ttl, || {
+            location::resolve(opts)
+        })?;
+        if resolved_at == now {
+            // Best-effort: remember it for the next invocations.
+            let mut entry = cache::read(&cache_path).unwrap_or_default();
+            entry.location = Some(cache::CachedLocation {
+                resolved_at,
+                lat: loc.lat,
+                lon: loc.lon,
+                city: loc.city.clone(),
+                country: loc.country.clone(),
+            });
+            let _ = cache::write(&cache_path, &entry);
+        }
+        loc
+    };
+
+    let provider_name = opts.provider.as_str();
+    let key = cache::Key::new(provider_name, loc.lat, loc.lon, opts);
+
+    // 2. Cache lookup. If fresh, write rendered line and return.
+    if let Some(hit) = cached.lookup(&key)
         && !hit.is_stale(now, ttl)
     {
         print!("{}", hit.rendered);
@@ -124,6 +146,41 @@ fn run_inner(opts: &Options) -> Result<(), String> {
     }
 }
 
+/// The location for a run without explicit coordinates, plus when it
+/// was resolved. A remembered location younger than `ttl` is reused
+/// without calling `resolve` — the status bar runs this every second,
+/// and `resolve` may cost a network round trip. When resolution fails
+/// (offline), the remembered location, however old, still locates the
+/// stale cached render.
+fn auto_location(
+    cached: Option<&cache::CachedLocation>,
+    now: u64,
+    ttl: u64,
+    resolve: impl FnOnce() -> Result<location::Location, String>,
+) -> Result<(location::Location, u64), String> {
+    let remembered = |c: &cache::CachedLocation| {
+        let loc = location::Location {
+            lat: c.lat,
+            lon: c.lon,
+            city: c.city.clone(),
+            country: c.country.clone(),
+        };
+        (loc, c.resolved_at)
+    };
+    if let Some(c) = cached
+        && now.saturating_sub(c.resolved_at) < ttl
+    {
+        return Ok(remembered(c));
+    }
+    match resolve() {
+        Ok(loc) => Ok((loc, now)),
+        Err(e) => {
+            debug(&format!("location: {e}"));
+            cached.map(remembered).ok_or(e)
+        }
+    }
+}
+
 /// Merge CLI opts with TOML config. CLI values already contain env overrides
 /// via [`args::parse`]; TOML is the bottom layer below those.
 fn merge_options(cli: &Options, toml_cfg: &WeatherConfig) -> Options {
@@ -150,7 +207,7 @@ fn merge_options(cli: &Options, toml_cfg: &WeatherConfig) -> Options {
     if out.units_was_defaulted
         && let Some(u) = &toml_cfg.units
     {
-        out.units.clone_from(u);
+        out.units = args::normalize_units(u);
         out.units_was_defaulted = false;
     }
     if out.cache_ttl_was_defaulted
@@ -211,6 +268,68 @@ mod tests {
         };
         let merged = merge_options(&cli, &cfg);
         assert_eq!(merged.units, "imperial");
+    }
+
+    #[test]
+    fn merge_normalizes_toml_units_like_cli_and_env() {
+        for spelled in ["F", "us", "Imperial"] {
+            let cfg = WeatherConfig {
+                units: Some(spelled.into()),
+                ..WeatherConfig::default()
+            };
+            assert_eq!(merge_options(&Options::default(), &cfg).units, "imperial");
+        }
+    }
+
+    fn remembered(resolved_at: u64) -> cache::CachedLocation {
+        cache::CachedLocation {
+            resolved_at,
+            lat: 47.25,
+            lon: -122.44,
+            city: Some("Tacoma".into()),
+            country: Some("US".into()),
+        }
+    }
+
+    fn elsewhere() -> location::Location {
+        location::Location {
+            lat: 1.0,
+            lon: 2.0,
+            city: None,
+            country: None,
+        }
+    }
+
+    #[test]
+    fn fresh_remembered_location_skips_resolution() {
+        let c = remembered(1_000);
+        let (loc, at) = auto_location(Some(&c), 1_059, 60, || {
+            panic!("a fresh remembered location must not re-resolve")
+        })
+        .unwrap();
+        assert!((loc.lat - 47.25).abs() < 1e-9);
+        assert_eq!(loc.city.as_deref(), Some("Tacoma"));
+        assert_eq!(at, 1_000);
+    }
+
+    #[test]
+    fn stale_or_missing_location_is_resolved_anew() {
+        let c = remembered(1_000);
+        let (loc, at) = auto_location(Some(&c), 1_060, 60, || Ok(elsewhere())).unwrap();
+        assert!((loc.lat - 1.0).abs() < 1e-9);
+        assert_eq!(at, 1_060);
+        let (loc, at) = auto_location(None, 5, 60, || Ok(elsewhere())).unwrap();
+        assert!((loc.lon - 2.0).abs() < 1e-9);
+        assert_eq!(at, 5);
+    }
+
+    #[test]
+    fn failed_resolution_falls_back_to_the_stale_location() {
+        let c = remembered(1_000);
+        let (loc, at) = auto_location(Some(&c), 9_999, 60, || Err("offline".into())).unwrap();
+        assert!((loc.lon + 122.44).abs() < 1e-9);
+        assert_eq!(at, 1_000);
+        assert!(auto_location(None, 9_999, 60, || Err("offline".into())).is_err());
     }
 
     #[test]

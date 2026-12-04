@@ -70,25 +70,12 @@ fn read_rust_toolchain(pwd: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Extract channel from a `rust-toolchain.toml` file without a TOML parser.
-/// Looks for `channel = "..."` under `[toolchain]`.
+/// Extract `channel` from the `[toolchain]` table of a
+/// `rust-toolchain.toml` file.
 fn parse_toolchain_toml(contents: &str) -> Option<String> {
-    let mut in_toolchain_section = false;
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_toolchain_section = trimmed == "[toolchain]";
-            continue;
-        }
-        if in_toolchain_section && let Some(val) = trimmed.strip_prefix("channel") {
-            let val = val.trim_start_matches([' ', '=']);
-            let val = val.trim().trim_matches('"').trim_matches('\'');
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
+    let table: toml::Table = toml::from_str(contents).ok()?;
+    let channel = table.get("toolchain")?.get("channel")?.as_str()?;
+    (!channel.is_empty()).then(|| channel.to_string())
 }
 
 #[cfg(test)]
@@ -116,6 +103,16 @@ mod tests {
     fn parse_toolchain_toml_ignores_other_sections() {
         let contents = "[other]\nchannel = \"wrong\"\n\n[toolchain]\nchannel = \"nightly\"\n";
         assert_eq!(parse_toolchain_toml(contents).unwrap(), "nightly");
+    }
+
+    #[test]
+    fn parse_toolchain_toml_ignores_comments_and_lookalike_keys() {
+        let contents = "[toolchain]\nchannels = \"wrong\"\n\
+                        channel = \"nightly-2026-01-01\" # pinned for foo\n";
+        assert_eq!(
+            parse_toolchain_toml(contents).unwrap(),
+            "nightly-2026-01-01"
+        );
     }
 
     #[test]

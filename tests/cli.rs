@@ -687,6 +687,70 @@ fn weather_location_cmd_failure_is_error_silent() {
         .success();
 }
 
+/// A fresh cache answers without re-resolving the location: the status
+/// bar runs this every second, and resolution may cost a network round
+/// trip (IP geolocation) or a command spawn.
+#[cfg(feature = "weather")]
+#[test]
+fn weather_fresh_cache_does_not_re_resolve_location() {
+    let tmp = TempDir::new().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cache_dir = tmp.path().join("chevron");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(
+        cache_dir.join("weather.json"),
+        format!(
+            r#"{{"hits":{{"openmeteo:47.25:-122.44:metric:city=true,icon=true,nerd=false":
+                {{"fetched_at":{now},"rendered":"Tacoma, US 12C-CACHED"}}}},
+               "location":{{"resolved_at":{now},"lat":47.25,"lon":-122.44,
+                            "city":"Tacoma","country":"US"}}}}"#
+        ),
+    )
+    .unwrap();
+    let marker = tmp.path().join("resolved");
+    let out = cmd()
+        .args(["weather", "--location-cmd"])
+        .arg(format!(": > '{}'; echo '47.25|-122.44'", marker.display()))
+        .env("XDG_CACHE_HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("HOME", tmp.path())
+        .env_remove("CHEVRON_WEATHER_LAT")
+        .env_remove("CHEVRON_WEATHER_LON")
+        .env_remove("CHEVRON_WEATHER_LOCATION_CMD")
+        .env_remove("CHEVRON_WEATHER_PROVIDER")
+        .env_remove("CHEVRON_WEATHER_UNITS")
+        .env_remove("CHEVRON_WEATHER_CACHE_TTL")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Tacoma, US 12C-CACHED"
+    );
+    assert!(!marker.exists(), "location command ran despite fresh cache");
+}
+
+/// The shell hooks pass `$PWD` and the raw command line as argv;
+/// neither is guaranteed UTF-8, and `env::args()` panics on it.
+#[test]
+fn non_utf8_arguments_do_not_panic() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = TempDir::new().unwrap();
+    let out = cmd()
+        .args(["event", "cmd-start", "SESS", "/tmp"])
+        .arg(std::ffi::OsStr::from_bytes(b"echo \xff\xfe"))
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .env("CHEVRON_NO_DAEMON", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(101), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+}
+
 // ── event (chevron-1yn Phase 1) ──────────────────────────────────────────────
 
 #[test]
@@ -1017,6 +1081,91 @@ fn daemon_sigterm_shuts_down_cleanly_and_removes_files() {
     );
 }
 
+/// `daemon stop` used to unlink the pidfile and socket once the pid it
+/// signalled was gone — without checking that they were still that
+/// daemon's. A daemon respawned by a prompt in that window lost its
+/// socket: alive, holding the lock (so nothing could respawn),
+/// unreachable. Stand-in for the old daemon: a `sleep` whose pid we
+/// write into the pidfile of a live one.
+#[test]
+fn daemon_stop_leaves_a_successor_daemons_files_alone() {
+    let daemon = DaemonGuard::start();
+    let pid_path = daemon.socket_dir().join("chevrond.pid");
+    let sock_path = daemon.socket_dir().join("chevrond.sock");
+    let real_pid = std::fs::read_to_string(&pid_path).unwrap();
+
+    let mut old = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    std::fs::write(&pid_path, format!("{}\n", old.id())).unwrap();
+    // Reap concurrently: a zombie still answers kill(pid, 0).
+    let reaper = std::thread::spawn(move || old.wait());
+
+    let out = daemon.cmd().args(["daemon", "stop"]).output().unwrap();
+    reaper.join().unwrap().unwrap();
+    assert!(out.status.success(), "stop: {out:?}");
+    assert!(sock_path.exists(), "live daemon's socket was unlinked");
+    assert!(pid_path.exists(), "live daemon's pidfile was unlinked");
+    daemon.cmd().args(["daemon", "version"]).assert().success();
+
+    // Hand the pidfile back so the guard's drop stops the real daemon.
+    std::fs::write(&pid_path, real_pid).unwrap();
+}
+
+/// With no daemon holding the lock, the pidfile is stale and its pid
+/// may belong to anything by now: `daemon stop` must not signal it.
+#[test]
+fn daemon_stop_does_not_signal_the_pid_of_a_stale_pidfile() {
+    let dir = TempDir::new().unwrap();
+    let pid_path = dir.path().join("chevrond.pid");
+    let mut bystander = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    std::fs::write(&pid_path, format!("{}\n", bystander.id())).unwrap();
+
+    let out = cmd()
+        .args(["daemon", "stop"])
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .output()
+        .unwrap();
+    let survived = bystander.try_wait().unwrap().is_none();
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    assert!(survived, "daemon stop killed an unrelated process");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!pid_path.exists(), "stale pidfile should be removed");
+}
+
+/// A daemon whose socket file was unlinked cannot wake its accept loop
+/// with the usual throwaway connection; SIGTERM must still end it
+/// rather than leave an unreachable process holding the lock forever.
+#[test]
+fn daemon_sigterm_exits_even_when_its_socket_was_unlinked() {
+    let mut daemon = DaemonGuard::start();
+    let pid = std::fs::read_to_string(daemon.socket_dir().join("chevrond.pid"))
+        .unwrap()
+        .trim()
+        .to_string();
+    std::fs::remove_file(daemon.socket_dir().join("chevrond.sock")).unwrap();
+
+    std::process::Command::new("kill")
+        .arg(&pid)
+        .status()
+        .expect("spawn kill");
+
+    let child = daemon.child.as_mut().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("daemon still alive 5s after SIGTERM with its socket unlinked");
+}
+
 /// With an idle timeout configured and no client activity, the daemon
 /// retires itself and cleans up — orphaned daemons no longer accumulate
 /// (one from a deleted checkout was found 35 days old).
@@ -1227,6 +1376,47 @@ fn history_no_db_exits_quietly() {
         stderr.contains("no commands.db"),
         "stderr should explain missing db: {stderr}"
     );
+}
+
+/// The shell hooks record logical `$PWD`; `--here` must query the same
+/// spelling, not the symlink-resolved directory.
+#[test]
+fn history_here_uses_logical_pwd_through_a_symlink() {
+    let dir = TempDir::new().unwrap();
+    seed_commands_db(dir.path());
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("commands.db")).unwrap();
+    conn.execute(
+        "INSERT INTO commands (id, session_id, hostname, cwd, cmd, started_at) \
+         VALUES ('sym', 'sess-test', 'host-test', ?1, 'via-symlink', 1716350005000)",
+        rusqlite::params![link.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let out = cmd()
+        .args(["history", "--here", "--format", "cmds"])
+        .current_dir(&link)
+        .env("PWD", &link)
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "exit: {:?}", out.status);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "via-symlink\n");
+
+    // A stale $PWD (pointing elsewhere) is ignored.
+    let out = cmd()
+        .args(["history", "--here", "--format", "cmds"])
+        .current_dir(&real)
+        .env("PWD", "/repo")
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "exit: {:?}", out.status);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }
 
 #[test]
@@ -2213,4 +2403,64 @@ fn doctor_reports_sourced_live_settings_without_starting_daemon() {
         !home.join("daemon").exists(),
         "self-test must not auto-start a daemon"
     );
+}
+
+/// `LC_CTYPE` alone selects the character encoding; doctor must not call
+/// the locale unset just because `LANG` and `LC_ALL` are.
+#[test]
+fn doctor_locale_check_honors_lc_ctype() {
+    let home = TempDir::new().unwrap();
+    let out = cmd()
+        .args(["doctor", "--check", "locale"])
+        .env("HOME", home.path())
+        .env("LC_CTYPE", "en_US.UTF-8")
+        .env_remove("LC_ALL")
+        .env_remove("LANG")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "exit: {:?}\n{stdout}", out.status);
+    assert!(stdout.contains("en_US.UTF-8"), "stdout: {stdout}");
+}
+
+/// Piped stdin that reaches EOF must be passed on to the child: `cat`
+/// under capture used to wait forever for an EOF that never came (and
+/// the closed pipe's POLLHUP spun the poll loop at 100% CPU meanwhile).
+#[test]
+fn capture_forwards_stdin_eof_to_the_child() {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+    let dir = TempDir::new().unwrap();
+    let mut child = cmd()
+        .args(["capture", "cat"])
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .env("CHEVRON_NO_DAEMON", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"x\n").unwrap(); // dropped: EOF
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`capture cat` never saw EOF on its stdin");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "capture cat: {status:?}");
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    assert!(stdout.contains('x'), "stdout: {stdout:?}");
 }

@@ -14,6 +14,26 @@ pub struct PromptContext {
     pub config: Config,
 }
 
+/// `$HOME` in the spelling that prefixes `pwd`. `pwd` is the physical
+/// cwd, so a `$HOME` with a trailing slash or one that is itself a
+/// symlink (NFS/autofs homes) would never match it and `~` would never
+/// collapse; resolve it only when the literal value doesn't match.
+fn effective_home(home: &str, pwd: &str) -> String {
+    let trimmed = match home.trim_end_matches('/') {
+        "" => home,
+        t => t,
+    };
+    if std::path::Path::new(pwd).starts_with(trimmed) {
+        return trimmed.to_string();
+    }
+    match std::fs::canonicalize(trimmed) {
+        Ok(real) if std::path::Path::new(pwd).starts_with(&real) => {
+            real.to_string_lossy().into_owned()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
 impl PromptContext {
     #[must_use]
     pub fn gather(
@@ -22,10 +42,13 @@ impl PromptContext {
         duration_ms: u64,
         job_count: u32,
     ) -> Self {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let pwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
+        // A deleted cwd has no physical path; the shell's `$PWD` still
+        // names where the user is (an empty pwd would render as `/`).
+        let pwd = std::env::current_dir().map_or_else(
+            |_| std::env::var("PWD").unwrap_or_default(),
+            |p| p.to_string_lossy().to_string(),
+        );
+        let home = effective_home(&std::env::var("HOME").unwrap_or_default(), &pwd);
         let in_tmux = std::env::var("TMUX").is_ok();
         Self {
             home,
@@ -92,6 +115,30 @@ mod tests {
     use crate::segments::testutil::init_repo;
     use serial_test::serial;
     use tempfile::TempDir;
+
+    #[test]
+    fn effective_home_matches_the_physical_cwd_spelling() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let real = base.join("home");
+        let link = base.join("homelink");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real_s = real.to_str().unwrap();
+        let pwd = real.join("src");
+        let pwd = pwd.to_str().unwrap();
+
+        assert_eq!(super::effective_home(real_s, pwd), real_s);
+        assert_eq!(super::effective_home(&format!("{real_s}/"), pwd), real_s);
+        assert_eq!(super::effective_home(link.to_str().unwrap(), pwd), real_s);
+        // Outside home: the literal value stands.
+        assert_eq!(
+            super::effective_home(link.to_str().unwrap(), "/etc"),
+            link.to_str().unwrap()
+        );
+        assert_eq!(super::effective_home("/", "/etc"), "/");
+        assert_eq!(super::effective_home("", "/etc"), "");
+    }
 
     #[test]
     #[serial]

@@ -127,7 +127,9 @@ pub enum StateMsg {
         reply: Sender<Option<RepoStatus>>,
     },
     /// Store a freshly-computed status and (idempotently) register a
-    /// filesystem watch on the repo's gitdir.
+    /// filesystem watch on the repo's gitdir. `computed_at` is when the
+    /// compute STARTED: the status reflects the repo no later than
+    /// that, and the actor drops it if an invalidation came after.
     Insert {
         workdir: PathBuf,
         git_dir: PathBuf,
@@ -172,6 +174,9 @@ struct State {
     watches: HashMap<PathBuf, PathBuf>,
     /// `workdir → last query time`. Drives LRU eviction.
     last_query: HashMap<PathBuf, Instant>,
+    /// `workdir → last FS-event invalidation`. A status whose compute
+    /// started before this is already outdated when it arrives.
+    last_invalidated: HashMap<PathBuf, Instant>,
     watcher: Option<RecommendedWatcher>,
     /// `SQLite` handle for the commands log (chevron-1yn Phase 1).
     /// Owned by the state thread so writes serialise naturally and we
@@ -202,6 +207,7 @@ impl State {
             cache: HashMap::new(),
             watches: HashMap::new(),
             last_query: HashMap::new(),
+            last_invalidated: HashMap::new(),
             watcher,
             db,
             subscribers: HashMap::new(),
@@ -223,13 +229,26 @@ impl State {
     fn insert(&mut self, workdir: &Path, git_dir: &Path, status: RepoStatus, computed_at: Instant) {
         self.last_query
             .insert(workdir.to_path_buf(), Instant::now());
-        self.cache.insert(
-            workdir.to_path_buf(),
-            CacheEntry {
-                status,
-                computed_at,
-            },
-        );
+        // Computes run off-thread, so results arrive out of order with
+        // FS events and with each other. Keep only a result that is
+        // newer than both the last invalidation and the cached entry.
+        let outdated = self
+            .last_invalidated
+            .get(workdir)
+            .is_some_and(|inv| *inv >= computed_at)
+            || self
+                .cache
+                .get(workdir)
+                .is_some_and(|e| e.computed_at > computed_at);
+        if !outdated {
+            self.cache.insert(
+                workdir.to_path_buf(),
+                CacheEntry {
+                    status,
+                    computed_at,
+                },
+            );
+        }
         if !self.watches.contains_key(git_dir) {
             if self.watches.len() >= MAX_WATCHES {
                 self.evict_lru();
@@ -262,6 +281,7 @@ impl State {
         }
         let now = Instant::now();
         for workdir in affected {
+            self.last_invalidated.insert(workdir.clone(), now);
             self.broadcast_git_paced(workdir, now);
         }
     }
@@ -352,6 +372,7 @@ impl State {
         }
         self.cache.remove(&stale_workdir);
         self.last_query.remove(&stale_workdir);
+        self.last_invalidated.remove(&stale_workdir);
     }
 
     fn record_cmd_start(&self, e: &CmdStartEvent) {
@@ -416,6 +437,20 @@ impl State {
             })
             .ok()
             .map(PathBuf::from)
+    }
+
+    /// Connection handlers ACK a lifecycle event once it is queued for
+    /// the actor; one that raced in behind `Shutdown` is already
+    /// promised to its client, so persist it rather than drop it with
+    /// the channel.
+    fn persist_queued_lifecycle(&self, rx: &Receiver<StateMsg>) {
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                StateMsg::CmdStart(e) => self.record_cmd_start(&e),
+                StateMsg::CmdEnd(e) => self.record_cmd_end(&e),
+                _ => {}
+            }
+        }
     }
 
     fn add_subscriber(&mut self, subscriber: Subscriber) -> u64 {
@@ -606,7 +641,11 @@ fn run_inner(
                 // shell-prompt subscriber only cares about the signal
                 // itself anyway.
                 state.record_cmd_end(&e);
-                let cwd = state.cmd_cwd(&e.id);
+                // The row holds the shell's logical `$PWD`; subscriber
+                // filters are canonical (like git events' workdirs), so
+                // resolve symlinks or a shell under a symlinked path
+                // never hears about its own directory's commands.
+                let cwd = state.cmd_cwd(&e.id).map(|p| p.canonicalize().unwrap_or(p));
                 state.broadcast(&EventPayload {
                     topic: "cmd".to_string(),
                     cwd,
@@ -624,7 +663,10 @@ fn run_inner(
             StateMsg::Unsubscribe(id) => {
                 state.subscribers.remove(&id);
             }
-            StateMsg::Shutdown => break,
+            StateMsg::Shutdown => {
+                state.persist_queued_lifecycle(&rx);
+                break;
+            }
         }
     }
 }
@@ -1516,6 +1558,44 @@ mod tests {
         );
     }
 
+    /// A status computed off-thread can reach the actor after the FS
+    /// event that outdated it. Caching it served the pre-change status
+    /// for a full TTL after subscribers had been told of the change.
+    #[test]
+    fn insert_computed_before_an_invalidation_is_not_cached() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workdir = tmp.path().join("repo");
+        let git_dir = workdir.join(".git");
+        let mut state = State::new(None, open_memory_db().unwrap());
+        state.insert(&workdir, &git_dir, fixture("master"), Instant::now());
+
+        let compute_started = Instant::now();
+        state.invalidate_for_event_paths(&[git_dir.join("index")]);
+        state.insert(&workdir, &git_dir, fixture("stale"), compute_started);
+        assert!(
+            state.get(&workdir, test_ttl()).is_none(),
+            "a result computed before the invalidation must not be cached"
+        );
+
+        // A compute started after the invalidation is current.
+        state.insert(&workdir, &git_dir, fixture("fresh"), Instant::now());
+        assert_eq!(state.get(&workdir, test_ttl()).unwrap().branch, "fresh");
+    }
+
+    /// Two concurrent handlers: the slower one started first and must
+    /// not overwrite the newer result that already landed.
+    #[test]
+    fn insert_does_not_replace_a_newer_entry() {
+        let workdir = PathBuf::from("/r");
+        let git_dir = PathBuf::from("/r/.git");
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let older = Instant::now();
+        let newer = older + Duration::from_millis(5);
+        state.insert(&workdir, &git_dir, fixture("newer"), newer);
+        state.insert(&workdir, &git_dir, fixture("older"), older);
+        assert_eq!(state.get(&workdir, test_ttl()).unwrap().branch, "newer");
+    }
+
     #[test]
     fn deferred_broadcast_survives_continuous_queries() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1578,6 +1658,52 @@ mod tests {
         );
         tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn cmd_event_cwd_is_canonical_for_symlinked_shell_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().canonicalize().unwrap().join("real");
+        let link = tmp.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let (tx, handle) = spawn_no_watcher(test_ttl(), open_memory_db().unwrap()).unwrap();
+        let (events, _id) = subscribe(&tx);
+        tx.send(StateMsg::CmdStart(CmdStartEvent {
+            cwd: link,
+            ..fixture_cmd_start("sym-1")
+        }))
+        .unwrap();
+        tx.send(StateMsg::CmdEnd(fixture_cmd_end("sym-1"))).unwrap();
+        let event = events.recv_timeout(Duration::from_secs(1)).unwrap();
+        tx.send(StateMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+        assert_eq!(event.cwd, Some(real));
+    }
+
+    #[test]
+    fn lifecycle_events_queued_behind_shutdown_are_still_persisted() {
+        let state = State::new(None, open_memory_db().unwrap());
+        let (tx, rx) = mpsc::channel();
+        tx.send(StateMsg::CmdStart(fixture_cmd_start("late-1")))
+            .unwrap();
+        tx.send(StateMsg::Unsubscribe(7)).unwrap();
+        tx.send(StateMsg::CmdEnd(fixture_cmd_end("late-1")))
+            .unwrap();
+        state.persist_queued_lifecycle(&rx);
+        let finished: Option<i64> = state
+            .db
+            .query_row(
+                "SELECT finished_at FROM commands WHERE id = 'late-1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("cmd-start queued behind Shutdown was dropped");
+        assert!(
+            finished.is_some(),
+            "cmd-end queued behind Shutdown was dropped"
+        );
     }
 
     #[test]

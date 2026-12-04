@@ -2,8 +2,11 @@
 //!
 //! The cache file is JSON at `$XDG_CACHE_HOME/chevron/weather.json`, falling back
 //! to `~/.cache/chevron/weather.json`. We store one entry per cache key — a tuple
-//! of (provider, rounded lat, rounded lon, units) — so callers who switch
-//! between e.g. metric and imperial during a debug session don't thrash.
+//! of (provider, rounded lat, rounded lon, units, render flags) — so callers who
+//! switch between e.g. metric and imperial during a debug session don't thrash,
+//! and two status bars with different render flags don't serve each other's line.
+//! The file also remembers the last auto-resolved location, so a fresh cache
+//! answers without re-running IP geolocation or the location command.
 //!
 //! Why JSON rather than atime on the file: we want to cache the rendered line
 //! itself, so a tmux status bar hit is a single read-and-print with no render
@@ -14,16 +17,23 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::Options;
+
 /// Cache key: stringified so it's a valid JSON object key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Key(String);
 
 impl Key {
     #[must_use]
-    pub fn new(provider: &str, lat: f64, lon: f64, units: &str) -> Self {
+    pub fn new(provider: &str, lat: f64, lon: f64, opts: &Options) -> Self {
         // Round to 2 decimal places to collapse neighboring requests and
         // avoid cache thrash on sub-100m jitter from IP geolocation.
-        Self(format!("{provider}:{lat:.2}:{lon:.2}:{units}"))
+        // The cached value is the RENDERED line, so everything that
+        // shapes the render belongs in the key.
+        Self(format!(
+            "{provider}:{lat:.2}:{lon:.2}:{}:city={},icon={},nerd={}",
+            opts.units, opts.show_city, opts.show_icon, opts.use_nerd_font
+        ))
     }
 
     #[must_use]
@@ -55,11 +65,25 @@ impl Hit {
     }
 }
 
+/// The last auto-resolved (location command or IP geolocation) position.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedLocation {
+    pub resolved_at: u64,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+}
+
 /// On-disk cache file contents. Keyed by [`Key::as_str`].
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Entry {
     #[serde(default)]
     pub hits: HashMap<String, Hit>,
+    #[serde(default)]
+    pub location: Option<CachedLocation>,
 }
 
 impl Entry {
@@ -118,25 +142,55 @@ mod tests {
     use serial_test::serial;
     use tempfile::TempDir;
 
+    fn key(provider: &str, lat: f64, lon: f64, units: &str) -> Key {
+        let opts = Options {
+            units: units.into(),
+            ..Options::default()
+        };
+        Key::new(provider, lat, lon, &opts)
+    }
+
+    #[test]
+    fn key_differs_by_render_flags() {
+        let base = Options::default();
+        let a = Key::new("openmeteo", 1.0, 2.0, &base);
+        for other in [
+            Options {
+                show_city: !base.show_city,
+                ..Options::default()
+            },
+            Options {
+                show_icon: !base.show_icon,
+                ..Options::default()
+            },
+            Options {
+                use_nerd_font: !base.use_nerd_font,
+                ..Options::default()
+            },
+        ] {
+            assert_ne!(a, Key::new("openmeteo", 1.0, 2.0, &other));
+        }
+    }
+
     #[test]
     fn key_rounds_to_2dp() {
-        let a = Key::new("openmeteo", 47.1234, -122.5678, "metric");
-        let b = Key::new("openmeteo", 47.1249, -122.5699, "metric");
+        let a = key("openmeteo", 47.1234, -122.5678, "metric");
+        let b = key("openmeteo", 47.1249, -122.5699, "metric");
         // Both round to 47.12, -122.57.
         assert_eq!(a, b);
     }
 
     #[test]
     fn key_differs_by_provider() {
-        let a = Key::new("openmeteo", 1.0, 2.0, "metric");
-        let b = Key::new("openweather", 1.0, 2.0, "metric");
+        let a = key("openmeteo", 1.0, 2.0, "metric");
+        let b = key("openweather", 1.0, 2.0, "metric");
         assert_ne!(a, b);
     }
 
     #[test]
     fn key_differs_by_units() {
-        let a = Key::new("openmeteo", 1.0, 2.0, "metric");
-        let b = Key::new("openmeteo", 1.0, 2.0, "imperial");
+        let a = key("openmeteo", 1.0, 2.0, "metric");
+        let b = key("openmeteo", 1.0, 2.0, "imperial");
         assert_ne!(a, b);
     }
 
@@ -163,14 +217,14 @@ mod tests {
 
         let mut entry = Entry::default();
         entry.insert(
-            Key::new("openmeteo", 47.13, -122.16, "imperial"),
+            key("openmeteo", 47.13, -122.16, "imperial"),
             Hit::new(1_700_000_000, "Seattle 54F".into()),
         );
 
         write(&path, &entry).unwrap();
 
         let loaded = read(&path).unwrap();
-        let key = Key::new("openmeteo", 47.13, -122.16, "imperial");
+        let key = key("openmeteo", 47.13, -122.16, "imperial");
         let hit = loaded.lookup(&key).unwrap();
         assert_eq!(hit.rendered, "Seattle 54F");
         assert_eq!(hit.fetched_at, 1_700_000_000);
@@ -194,7 +248,7 @@ mod tests {
     #[test]
     fn entry_lookup_miss_is_none() {
         let entry = Entry::default();
-        let key = Key::new("openmeteo", 47.13, -122.16, "imperial");
+        let key = key("openmeteo", 47.13, -122.16, "imperial");
         assert!(entry.lookup(&key).is_none());
     }
 

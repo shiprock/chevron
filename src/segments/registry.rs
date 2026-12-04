@@ -258,10 +258,25 @@ pub fn default_segments() -> Vec<&'static dyn Segment> {
 #[must_use]
 pub fn build_segments(config: &Config) -> Vec<&'static dyn Segment> {
     if config.segments.order.is_empty() {
-        return default_segments()
-            .into_iter()
-            .filter(|s| config.segment_enabled(s.name()))
-            .collect();
+        // The language detectors are opt-in: absent from the default
+        // order, they join it (after git) only when the config says
+        // `enabled = true` outright — which is what `chevron
+        // configure` writes for the languages picked in the wizard.
+        let opted_in = |name: &str| config.segment.get(name).and_then(|s| s.enabled) == Some(true);
+        let mut segments: Vec<&'static dyn Segment> = Vec::new();
+        for seg in default_segments() {
+            if config.segment_enabled(seg.name()) {
+                segments.push(seg);
+            }
+            if seg.name() == "git" {
+                segments.extend(
+                    [&NODE as &dyn Segment, &PYTHON, &RUST_TOOLCHAIN]
+                        .into_iter()
+                        .filter(|lang| opted_in(lang.name())),
+                );
+            }
+        }
+        return segments;
     }
 
     config
@@ -307,6 +322,31 @@ mod tests {
         let names: Vec<&str> = segs.iter().map(|s| s.name()).collect();
         let defaults: Vec<&str> = default_segments().iter().map(|s| s.name()).collect();
         assert_eq!(names, defaults);
+    }
+
+    #[test]
+    fn explicitly_enabled_languages_join_the_default_order() {
+        let toml = r"
+[segment.node]
+enabled = true
+
+[segment.python]
+enabled = false
+
+[segment.rust_toolchain]
+enabled = true
+
+[segment.git]
+enabled = false
+";
+        let cfg: Config = toml::from_str(toml).unwrap();
+        let names: Vec<&str> = build_segments(&cfg).iter().map(|s| s.name()).collect();
+        let at = names.iter().position(|n| *n == "path").unwrap();
+        assert_eq!(
+            names[at..at + 4],
+            ["path", "node", "rust_toolchain", "status"]
+        );
+        assert!(!names.contains(&"python"));
     }
 
     #[test]
