@@ -19,7 +19,7 @@
 //! eliminate the cold path, so we don't optimise this here.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use git2::Repository;
 
 use super::proto::{self, EventPayload, Request, Response};
-use super::state::{SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber};
+use super::state::{Intake, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber};
 use crate::segments::git::RepoStatus;
 
 /// Per-message timeout on each connection. Generous because clients are
@@ -50,10 +50,9 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_mins(1);
 /// well past any sane filesystem path length.
 const MAX_LINE_BYTES: usize = 8 * 1024;
 
-/// Shared observability the accept loop and handlers feed for the
-/// lifecycle layer: the shutdown flag breaks the accept loop after its
-/// wake-up connection, activity stamps feed the idle watchdog, and the
-/// live relay count keeps the daemon up while shells hold subscriber
+/// What the accept loop shares with the lifecycle layer: the wake
+/// descriptor ends the loop, activity stamps feed the idle watchdog, and
+/// the live relay count keeps the daemon up while shells hold subscriber
 /// connections.
 pub struct ServeHooks {
     pub shutting_down: Arc<AtomicBool>,
@@ -62,6 +61,11 @@ pub struct ServeHooks {
     pub started: Instant,
     /// Live subscriber-relay connections (see [`RelayGuard`]).
     pub relay_count: Arc<AtomicUsize>,
+    /// Read end of the lifecycle layer's shutdown pipe: [`serve_loop`]
+    /// returns once it is readable. `None` for a loop nothing stops.
+    pub wake: Option<OwnedFd>,
+    /// Closed by the lifecycle layer before it stops the actor.
+    pub intake: Arc<Intake>,
 }
 
 impl ServeHooks {
@@ -74,6 +78,8 @@ impl ServeHooks {
             last_activity_ms: Arc::new(AtomicU64::new(0)),
             started: Instant::now(),
             relay_count: Arc::new(AtomicUsize::new(0)),
+            wake: None,
+            intake: Arc::default(),
         }
     }
 }
@@ -108,6 +114,7 @@ pub fn handle_connection(
     conn: UnixStream,
     state_tx: &Sender<StateMsg>,
     relay_count: &Arc<AtomicUsize>,
+    intake: &Intake,
 ) {
     let _ = conn.set_read_timeout(Some(CONN_TIMEOUT));
     let _ = conn.set_write_timeout(Some(CONN_TIMEOUT));
@@ -171,15 +178,15 @@ pub fn handle_connection(
                 // soon as the message is dispatched — durability is
                 // guaranteed only up to the actor's last commit
                 // (synchronous=NORMAL + WAL), which is fine for Phase 1.
-                // Never ACK an event the actor will not see (it has
-                // shut down): the client spools on anything else.
-                let queued = state_tx.send(StateMsg::CmdStart(event)).is_ok();
+                // Never ACK an event the actor will not see (it is
+                // shutting down): the client spools on anything else.
+                let queued = intake.send(state_tx, StateMsg::CmdStart(event));
                 if send_resp(&conn, &lifecycle_ack(queued)).is_err() {
                     return;
                 }
             }
             Request::CmdEnd(event) => {
-                let queued = state_tx.send(StateMsg::CmdEnd(event)).is_ok();
+                let queued = intake.send(state_tx, StateMsg::CmdEnd(event));
                 if send_resp(&conn, &lifecycle_ack(queued)).is_err() {
                     return;
                 }
@@ -404,33 +411,78 @@ fn lifecycle_ack(queued: bool) -> Response {
 }
 
 /// Accept loop. Blocks for the lifetime of the daemon, spawning a fresh
-/// thread per connection. Returns when the shutdown flag is raised (the
-/// coordinator wakes the blocking accept with a throwaway connection),
-/// the listener is closed, or accept fails fatally.
+/// thread per connection. Returns when `hooks.wake` becomes readable or
+/// polling fails.
+///
+/// The wake is a descriptor, not a connection to the socket: the path
+/// may by then be unlinked, or name ANOTHER daemon's socket. Waking by
+/// connecting to it reached that other daemon instead — and this one
+/// stayed parked in `accept` for good, deaf to SIGTERM, its idle
+/// watchdog already gone.
 pub fn serve_loop(listener: &UnixListener, state_tx: &Sender<StateMsg>, hooks: &ServeHooks) {
-    for conn in listener.incoming() {
-        if hooks.shutting_down.load(Ordering::SeqCst) {
+    // Nonblocking, so a connection that went away between `poll` and
+    // `accept` cannot park the loop out of the wake descriptor's reach.
+    if let Err(e) = listener.set_nonblocking(true) {
+        eprintln!("chevrond: listener: {e}");
+        return;
+    }
+    let mut fds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        // A negative descriptor is skipped by poll(2).
+        libc::pollfd {
+            fd: hooks.wake.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: `fds` is a live array of two pollfd for the duration
+        // of the call; both descriptors outlive the loop.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("chevrond: poll: {e}");
             return;
         }
-        hooks.last_activity_ms.store(
-            u64::try_from(hooks.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            Ordering::SeqCst,
-        );
-        match conn {
-            Ok(conn) => {
+        if fds[1].revents != 0 || hooks.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        match listener.accept() {
+            Ok((conn, _)) => {
+                hooks.last_activity_ms.store(
+                    u64::try_from(hooks.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    Ordering::SeqCst,
+                );
+                // BSDs hand the listener's O_NONBLOCK to the accepted
+                // socket; the handlers rely on blocking reads.
+                if let Err(e) = conn.set_nonblocking(false) {
+                    eprintln!("chevrond: accepted socket: {e}");
+                    continue;
+                }
                 let tx = state_tx.clone();
                 let relay_count = Arc::clone(&hooks.relay_count);
+                let intake = Arc::clone(&hooks.intake);
                 let spawn_result = std::thread::Builder::new()
                     .name("chevrond-conn".into())
-                    .spawn(move || handle_connection(conn, &tx, &relay_count));
+                    .spawn(move || handle_connection(conn, &tx, &relay_count, &intake));
                 if let Err(e) = spawn_result {
                     eprintln!("chevrond: failed to spawn handler thread: {e}");
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => {
-                // Transient accept errors are logged but not fatal; the
-                // listener itself is still healthy.
+                // Not fatal — but an error that persists (descriptor
+                // exhaustion) leaves the listener readable, and the
+                // loop would otherwise spin on it.
                 eprintln!("chevrond: accept error: {e}");
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
@@ -451,7 +503,9 @@ mod tests {
         let (state_tx, _state_join) = state::spawn(state::TTL, db).unwrap();
         let tx_for_handler = state_tx.clone();
         let relay_count = Arc::new(AtomicUsize::new(0));
-        let join = std::thread::spawn(move || handle_connection(b, &tx_for_handler, &relay_count));
+        let join = std::thread::spawn(move || {
+            handle_connection(b, &tx_for_handler, &relay_count, &Intake::default());
+        });
         (Client::new(a), state_tx, join)
     }
 

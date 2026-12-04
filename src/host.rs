@@ -26,15 +26,18 @@
 //! the SIGWINCH self-pipe, `write_all` — live in [`crate::pty`], shared
 //! with `chevron capture`.
 
+use std::cell::RefCell;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::pty::{
-    MASTER_FD_FOR_WINCH, TermiosGuard, WINCH_PIPE_WRITE, get_winsize, install_sigwinch_handler,
-    is_tty, openpty_pair, pipe_cloexec_nonblocking, set_winsize, write_all,
+    MASTER_FD_FOR_WINCH, PendingInput, TermiosGuard, WINCH_PIPE_WRITE, get_winsize,
+    install_sigwinch_handler, is_tty, openpty_pair, pipe_cloexec_nonblocking, set_nonblocking,
+    set_winsize, write_all,
 };
 
 use alacritty_terminal::event::{Event as AcEvent, EventListener};
@@ -263,7 +266,13 @@ fn host_io_loop(
     } else {
         rows
     };
-    let mut grid = status.then(|| Grid::new(cols, grid_rows, master_fd));
+    // Never a blocking write towards the child (see `PendingInput`):
+    // what the terminal types and what the grid answers on its behalf
+    // queue up here, in order.
+    set_nonblocking(master_fd)?;
+    let input = Rc::new(RefCell::new(PendingInput::default()));
+    let mut stdin_fd = libc::STDIN_FILENO;
+    let mut grid = status.then(|| Grid::new(cols, grid_rows, master_fd, &input));
     // Screen row where the current prompt started (grid cursor at the OSC 133 A
     // marker) — the observational debug overlay; compose drives the transient
     // off `Transient` instead.
@@ -294,6 +303,11 @@ fn host_io_loop(
     ];
 
     loop {
+        // Input waiting for room in the PTY: ask when there is some, and
+        // leave the rest in the terminal's own queue until then.
+        let waiting = !input.borrow().is_empty();
+        fds[0].events = libc::POLLIN | if waiting { libc::POLLOUT } else { 0 };
+        fds[1].fd = if waiting { -1 } else { stdin_fd };
         // SAFETY: poll over three valid pollfds.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
         if rc < 0 {
@@ -342,11 +356,14 @@ fn host_io_loop(
             // SAFETY: read into our stack buffer; len is well-defined.
             let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
-                let _ = write_all(master_fd, &buf[..n as usize]);
+                input.borrow_mut().push(master_fd, &buf[..n as usize]);
             } else if n == 0 {
                 // EOF on real stdin: stop polling it, keep draining master.
-                fds[1].events = 0;
+                stdin_fd = -1;
             }
+        }
+        if fds[0].revents & libc::POLLOUT != 0 {
+            input.borrow_mut().flush(master_fd);
         }
 
         // Child PTY → real stdout.
@@ -425,7 +442,12 @@ fn host_io_loop(
                     // !status: pure passthrough.
                     let _ = write_all(libc::STDOUT_FILENO, chunk);
                 }
-            } else {
+            } else if n == 0
+                || !matches!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                )
+            {
                 // EOF/EIO: child exited and the slave closed.
                 break;
             }
@@ -840,6 +862,7 @@ impl Drop for StatusGuard {
 /// No-op event sink for the embedded Term (we only read its grid).
 struct Sink {
     master_fd: RawFd,
+    input: Rc<RefCell<PendingInput>>,
 }
 impl EventListener for Sink {
     fn send_event(&self, event: AcEvent) {
@@ -848,8 +871,11 @@ impl EventListener for Sink {
         // DSR-driven transient prompt works against OUR grid, no real-terminal
         // round-trip. (This is also why compose felt slow: the shell timed out
         // ~300ms per DSR query chevron never answered.)
+        // Behind whatever the terminal typed that is still waiting.
         if let AcEvent::PtyWrite(data) = event {
-            let _ = write_all(self.master_fd, data.as_bytes());
+            self.input
+                .borrow_mut()
+                .push(self.master_fd, data.as_bytes());
         }
     }
 }
@@ -880,13 +906,17 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(cols: u16, rows: u16, master_fd: RawFd) -> Self {
+    fn new(cols: u16, rows: u16, master_fd: RawFd, input: &Rc<RefCell<PendingInput>>) -> Self {
         let size = GridSize {
             cols: cols as usize,
             lines: rows as usize,
         };
+        let sink = Sink {
+            master_fd,
+            input: Rc::clone(input),
+        };
         Self {
-            term: Term::new(AcConfig::default(), &size, Sink { master_fd }),
+            term: Term::new(AcConfig::default(), &size, sink),
             parser: Processor::new(),
         }
     }
@@ -1300,7 +1330,7 @@ mod tests {
 
     #[test]
     fn grid_tracks_cursor_and_alt_screen() {
-        let mut g = Grid::new(80, 24, -1);
+        let mut g = Grid::new(80, 24, -1, &Rc::default());
         g.feed(b"hello");
         assert_eq!(g.cursor(), (0, 5), "5 printed cells -> col 5, row 0");
         g.feed(b"\r\n");
@@ -1318,7 +1348,7 @@ mod tests {
 
     #[test]
     fn render_positions_rows_and_reproduces_text() {
-        let mut g = Grid::new(20, 3, -1);
+        let mut g = Grid::new(20, 3, -1, &Rc::default());
         g.feed(b"hi");
         let out = g.render(5); // content starts at physical row 5
         let s = String::from_utf8_lossy(&out);
@@ -1329,7 +1359,7 @@ mod tests {
 
     #[test]
     fn render_emits_sgr_for_a_colored_cell() {
-        let mut g = Grid::new(20, 1, -1);
+        let mut g = Grid::new(20, 1, -1, &Rc::default());
         g.feed(b"\x1b[31mR"); // red foreground R
         let out = g.render(1);
         let s = String::from_utf8_lossy(&out);
@@ -1346,7 +1376,7 @@ mod tests {
         // Render the alacritty grid, feed the bytes into vt100 (an independent
         // VT model), and assert vt100 reproduces the same text AND colors.
         // Two emulators agreeing is a strong renderer-correctness check.
-        let mut g = Grid::new(40, 4, -1);
+        let mut g = Grid::new(40, 4, -1, &Rc::default());
         g.feed(b"hello\r\n\x1b[31mred\x1b[0m world");
         let out = g.render(1); // grid row k -> physical row k+1 -> vt100 row k
 
@@ -1376,7 +1406,7 @@ mod tests {
         // The "all red" bug: NamedColor::Background (256+) truncated by `as u8`
         // into the color range, painting default cells. Plain text must stay
         // default fg AND bg.
-        let mut g = Grid::new(20, 1, -1);
+        let mut g = Grid::new(20, 1, -1, &Rc::default());
         g.feed(b"plain text");
         let out = g.render(1);
         let mut vt = vt100::Parser::new(
@@ -1604,7 +1634,7 @@ mod tests {
     #[test]
     fn capture_command_joins_soft_wrapped_rows() {
         // "P " prompt, then a 14-char command wrapping a 10-col grid.
-        let mut g = Grid::new(10, 4, -1);
+        let mut g = Grid::new(10, 4, -1, &Rc::default());
         g.feed(b"P abcdefghijklmn");
         // Command input starts at row 0, col 2; its last row is 1.
         assert_eq!(
@@ -1616,14 +1646,14 @@ mod tests {
     #[test]
     fn capture_command_rejects_hard_newline_multiline() {
         // A hard line break before the last row is PS2/multi-line input.
-        let mut g = Grid::new(40, 4, -1);
+        let mut g = Grid::new(40, 4, -1, &Rc::default());
         g.feed(b"P line one\r\nline two");
         assert_eq!(g.capture_command(0, 2, 1), None);
     }
 
     #[test]
     fn transient_collapses_prompt_and_command() {
-        let mut g = Grid::new(40, 6, -1);
+        let mut g = Grid::new(40, 6, -1, &Rc::default());
         let mut tr = Transient::default();
         let mut osc = OscScanner::default();
         // A prompt "myprompt ", command "ls -la", accepted (CRLF), then C.
@@ -1641,7 +1671,7 @@ mod tests {
     #[test]
     fn transient_recolors_glyph_green_on_success_red_on_failure() {
         for (code, want) in [(0, vt100::Color::Idx(2)), (2, vt100::Color::Idx(1))] {
-            let mut g = Grid::new(40, 6, -1);
+            let mut g = Grid::new(40, 6, -1, &Rc::default());
             let mut tr = Transient::default();
             let mut osc = OscScanner::default();
             let stream = [
@@ -1670,7 +1700,7 @@ mod tests {
         // THE scroll-skip fix, as a test: the DSR transient saves an absolute
         // row that output scrolls away, so its recolor lands on stale content.
         // chevron tracks the glyph as a grid row, so the recolor follows it.
-        let mut g = Grid::new(40, 6, -1);
+        let mut g = Grid::new(40, 6, -1, &Rc::default());
         let mut tr = Transient::default();
         let mut osc = OscScanner::default();
 
@@ -1708,7 +1738,7 @@ mod tests {
     fn transient_skips_multiline_input() {
         // Multi-line (PS2) input collapses ambiguously; like the shell
         // transient, chevron leaves it uncollapsed.
-        let mut g = Grid::new(40, 6, -1);
+        let mut g = Grid::new(40, 6, -1, &Rc::default());
         let mut tr = Transient::default();
         let mut osc = OscScanner::default();
         let stream = [
@@ -1739,7 +1769,7 @@ mod tests {
         // A command with no output: C and D arrive in one chunk, so the glyph
         // is already exit-colored the first time the frame is rendered — no
         // neutral-then-color repaint.
-        let mut g = Grid::new(40, 6, -1);
+        let mut g = Grid::new(40, 6, -1, &Rc::default());
         let mut tr = Transient::default();
         let mut osc = OscScanner::default();
         let stream = [OSC_A, b"P ", OSC_B, b"true\r\n", OSC_C, &osc_d(0)].concat();

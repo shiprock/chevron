@@ -24,14 +24,20 @@ fn main() {
             let max_dir_size = args.get(2).and_then(|s| s.parse::<usize>().ok());
             // render_aware discovers any git repo so the path collapses
             // to a repo-relative form when applicable (chevron-ir6).
+            let segment = segments::path::render_aware(&home, &pwd, max_dir_size);
+            print!("{}", color::printable_styled(&segment));
+        }
+        Some("git") => {
+            let segment = segments::git::render(Path::new("."));
+            print!("{}", color::printable_styled(&segment));
+        }
+        Some("nix-shell") => {
             print!(
                 "{}",
-                segments::path::render_aware(&home, &pwd, max_dir_size)
+                color::printable_styled(&segments::nix_shell::render())
             );
         }
-        Some("git") => print!("{}", segments::git::render(Path::new("."))),
-        Some("nix-shell") => print!("{}", segments::nix_shell::render()),
-        Some("aws") => print!("{}", segments::aws::render()),
+        Some("aws") => print!("{}", color::printable_styled(&segments::aws::render())),
         Some("prompt") => {
             let max_dir_size = args.get(2).and_then(|s| s.parse().ok());
             let exit_status = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -58,7 +64,8 @@ fn main() {
             let pwd = env::current_dir()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
-            println!("{}", segments::tmux_title::render(&home, &pwd));
+            let title = segments::tmux_title::render(&home, &pwd);
+            println!("{}", color::printable(&title));
         }
         Some("init") => {
             // `--instant-prompt` short-circuits config loading — the snippet

@@ -55,6 +55,7 @@
 //! `{started_at}`, `{session}`, `{host}` substitutions plus `{n}` for
 //! the row counter. Atuin compat.
 
+use std::borrow::Cow;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -62,6 +63,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 
+use crate::color;
 use crate::daemon::paths;
 
 /// Hard ceiling on `--limit` so a typo'd `--limit 100000000` doesn't
@@ -139,7 +141,16 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    let db_path = paths::socket_dir().join("commands.db");
+    // Until a daemon that knows the state directory has started (and
+    // imported it), the history is still the one a daemon from before
+    // keeps in the runtime directory.
+    let mut db_path = paths::db_path();
+    if !db_path.exists() {
+        let legacy = paths::socket_dir().join(paths::DB_FILE);
+        if legacy.exists() {
+            db_path = legacy;
+        }
+    }
     if !db_path.exists() {
         eprintln!(
             "chevron history: no commands.db at {} — chevrond hasn't recorded anything yet",
@@ -165,14 +176,15 @@ pub fn run(args: &[String]) -> i32 {
     // normal listing. Dump the captured bytes (ANSI intact) for the
     // given command id directly to stdout.
     if let Some(id) = &filters.show_output {
-        return show_output(&db_path, id);
+        return show_output(id);
     }
 
     let now_ms = now_unix_ms();
     let use_color = stdout_is_color_tty();
+    let terminal = std::io::stdout().is_terminal();
     let mut stdout = std::io::stdout().lock();
 
-    let outputs_dir = paths::socket_dir().join("outputs");
+    let outputs_dir = paths::outputs_dir();
     let rows = match select_rows(&conn, &filters, &outputs_dir) {
         Ok(rows) => rows,
         Err(e) => {
@@ -195,7 +207,7 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     for (idx, row) in ordered.iter().enumerate() {
-        let line = format_row(row, idx, &filters.format, use_color, now_ms);
+        let line = format_row(row, idx, &filters.format, use_color, terminal, now_ms);
         if writeln!(stdout, "{line}").is_err() {
             // EPIPE — downstream closed (e.g. `| head`); exit cleanly.
             return 0;
@@ -699,12 +711,8 @@ fn output_contains(outputs_dir: &Path, id: &str, pattern: &str) -> bool {
 /// `chevron history --show-output <id>`: dump the captured bytes
 /// (ANSI intact) to stdout. Returns 0 on success, 1 if no row or no
 /// capture, 2 on I/O error.
-fn show_output(db_path: &Path, id: &str) -> i32 {
-    let Some(outputs_dir) = db_path.parent().map(|p| p.join("outputs")) else {
-        eprintln!("chevron history: --show-output: can't resolve outputs dir");
-        return 2;
-    };
-    let path = output_path_for(&outputs_dir, id);
+fn show_output(id: &str) -> i32 {
+    let path = output_path_for(&paths::outputs_dir(), id);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -780,20 +788,29 @@ fn strip_ansi(s: &str) -> String {
 
 // ── output formatting ───────────────────────────────────────────────────────
 
-fn format_row(row: &Row, idx: usize, fmt: &Format, color: bool, now_ms: i64) -> String {
+fn format_row(
+    row: &Row,
+    idx: usize,
+    fmt: &Format,
+    color: bool,
+    terminal: bool,
+    now_ms: i64,
+) -> String {
     match fmt {
         Format::Human => format_human(row, color, now_ms),
         Format::Json => format_json(row),
-        Format::Cmds => format_cmds(row),
-        Format::Ids => row.id.clone(),
-        Format::Template(t) => format_template(row, idx, t),
+        Format::Cmds => shown(&format_cmds(row), terminal).into_owned(),
+        Format::Ids => shown(&row.id, terminal).into_owned(),
+        Format::Template(t) => format_template(row, idx, t, terminal),
     }
 }
 
 fn format_human(row: &Row, color: bool, now_ms: i64) -> String {
     let rel = relative_time(now_ms - row.started_at);
-    let cwd = collapse_home(&row.cwd);
-    let cmd_first_line = row.cmd.lines().next().unwrap_or("");
+    // For a reader, never for a program: control characters are always
+    // spelled out (see `shown`).
+    let cwd = color::printable(&collapse_home(&row.cwd));
+    let cmd_first_line = color::printable(row.cmd.lines().next().unwrap_or(""));
     let trailer = match row.exit_status {
         None => String::new(),
         Some(0) => match row.duration_ms {
@@ -816,6 +833,21 @@ fn format_human(row: &Row, color: bool, now_ms: i64) -> String {
     } else {
         format!("{rel:>9}  {cwd}  {cmd_first_line}{trailer}")
     }
+}
+
+/// A stored value as it may be written out. What was recorded is not
+/// chevron's text — a command line as it was pasted, whatever a client
+/// of the socket sent — and written raw to a terminal its `ESC ] 0 ;`
+/// retitled the window, its carriage return painted another command
+/// over the one that ran. On a terminal every control character is
+/// spelled out (line breaks stay); piped, the output stays byte-exact,
+/// because there it is somebody's input.
+fn shown(value: &str, terminal: bool) -> Cow<'_, str> {
+    if !terminal {
+        return Cow::Borrowed(value);
+    }
+    let lines: Vec<String> = value.split('\n').map(color::printable).collect();
+    Cow::Owned(lines.join("\n"))
 }
 
 fn format_cmds(row: &Row) -> String {
@@ -846,7 +878,7 @@ fn format_json(row: &Row) -> String {
     out
 }
 
-fn format_template(row: &Row, idx: usize, tmpl: &str) -> String {
+fn format_template(row: &Row, idx: usize, tmpl: &str, terminal: bool) -> String {
     let mut out = String::with_capacity(tmpl.len() * 2);
     let mut rest = tmpl;
     while let Some(open) = rest.find('{') {
@@ -855,21 +887,21 @@ fn format_template(row: &Row, idx: usize, tmpl: &str) -> String {
             rest = &rest[open..];
             break;
         };
-        substitute_field(&mut out, row, idx, &rest[open + 1..open + end]);
+        substitute_field(&mut out, row, idx, &rest[open + 1..open + end], terminal);
         rest = &rest[open + end + 1..];
     }
     out.push_str(rest);
     out
 }
 
-fn substitute_field(out: &mut String, row: &Row, idx: usize, key: &str) {
+fn substitute_field(out: &mut String, row: &Row, idx: usize, key: &str, terminal: bool) {
     use std::fmt::Write;
     match key {
-        "id" => out.push_str(&row.id),
-        "session" => out.push_str(&row.session_id),
-        "host" => out.push_str(&row.hostname),
-        "cwd" => out.push_str(&row.cwd),
-        "cmd" => out.push_str(&row.cmd),
+        "id" => out.push_str(&shown(&row.id, terminal)),
+        "session" => out.push_str(&shown(&row.session_id, terminal)),
+        "host" => out.push_str(&shown(&row.hostname, terminal)),
+        "cwd" => out.push_str(&shown(&row.cwd, terminal)),
+        "cmd" => out.push_str(&shown(&row.cmd, terminal)),
         "started_at" => {
             let _ = write!(out, "{}", row.started_at);
         }
@@ -939,7 +971,8 @@ fn json_escape_into(out: &mut String, s: &str) {
             '\t' => out.push_str("\\t"),
             '\x08' => out.push_str("\\b"),
             '\x0c' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
+            // DEL and C1 too: a terminal acts on those as well.
+            c if c.is_control() => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -1627,31 +1660,94 @@ mod tests {
         assert!(out.contains(r#""exit_status":null"#));
     }
 
+    /// A row whose text fields carry a title change, a carriage
+    /// return, an 8-bit CSI and a DEL.
+    fn hostile_row() -> Row {
+        Row {
+            cwd: "/tmp/a\x1b]0;PWNED\x07b".into(),
+            cmd: "echo real\rrm -rf x\u{9b}2J\x7f\n  second line".into(),
+            ..fixture_row()
+        }
+    }
+
+    /// Control characters in `out`, leaving out `allowed`.
+    fn controls(out: &str, allowed: &[char]) -> Vec<char> {
+        out.chars()
+            .filter(|c| c.is_control() && !allowed.contains(c))
+            .collect()
+    }
+
+    #[test]
+    fn human_format_spells_out_control_characters() {
+        let row = hostile_row();
+        let now = row.started_at + 60_000;
+        let plain = format_human(&row, false, now);
+        assert_eq!(controls(&plain, &[]), [], "{plain:?}");
+        assert!(plain.contains("/tmp/a\\u{1b}]0;PWNED\\u{7}b"), "{plain:?}");
+        assert!(
+            plain.contains("echo real\\rrm -rf x\\u{9b}2J\\u{7f}"),
+            "{plain:?}"
+        );
+        // With colour, the only escapes are the ones chevron wrote.
+        let coloured = format_human(&row, true, now);
+        assert_eq!(crate::color::printable_styled(&coloured), coloured);
+    }
+
+    #[test]
+    fn terminal_output_spells_out_control_characters_piped_output_is_exact() {
+        let row = hostile_row();
+        // The template's own tab and the command's line break stay.
+        let shown = format_template(&row, 0, "{cwd}\t{cmd}", true);
+        assert_eq!(controls(&shown, &['\t', '\n']), [], "{shown:?}");
+        assert_eq!(shown.matches('\t').count(), 1);
+        assert!(shown.ends_with("\\u{7f}\n  second line"), "{shown:?}");
+        let piped = format_template(&row, 0, "{cwd}\t{cmd}", false);
+        assert_eq!(piped, format!("{}\t{}", row.cwd, row.cmd));
+
+        for fmt in [Format::Cmds, Format::Ids] {
+            let row = Row {
+                id: "01ID\x1b[2J".into(),
+                ..hostile_row()
+            };
+            let shown = format_row(&row, 0, &fmt, false, true, 0);
+            assert_eq!(controls(&shown, &[]), [], "{shown:?}");
+            let piped = format_row(&row, 0, &fmt, false, false, 0);
+            assert!(piped.contains('\x1b') || piped.contains('\r'), "{piped:?}");
+        }
+    }
+
+    #[test]
+    fn json_escapes_every_control_character() {
+        let out = format_json(&hostile_row());
+        assert_eq!(controls(&out, &[]), [], "{out:?}");
+        assert!(out.contains("x\\u009b2J\\u007f\\n"), "{out:?}");
+    }
+
     #[test]
     fn template_substitutes_known_fields() {
         let row = fixture_row();
-        let out = format_template(&row, 0, "{cmd} -- {exit}");
+        let out = format_template(&row, 0, "{cmd} -- {exit}", false);
         assert_eq!(out, "cargo test --features daemon -- 0");
     }
 
     #[test]
     fn template_unknown_placeholder_passes_through() {
         let row = fixture_row();
-        let out = format_template(&row, 0, "{nope}");
+        let out = format_template(&row, 0, "{nope}", false);
         assert_eq!(out, "{nope}");
     }
 
     #[test]
     fn template_keeps_multibyte_literals() {
         let row = fixture_row();
-        let out = format_template(&row, 0, "{exit} → {cmd} ✓");
+        let out = format_template(&row, 0, "{exit} → {cmd} ✓", false);
         assert_eq!(out, "0 → cargo test --features daemon ✓");
     }
 
     #[test]
     fn template_n_is_row_index() {
         let row = fixture_row();
-        let out = format_template(&row, 3, "{n}: {cmd}");
+        let out = format_template(&row, 3, "{n}: {cmd}", false);
         assert_eq!(out, "3: cargo test --features daemon");
     }
 

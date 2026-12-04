@@ -48,7 +48,15 @@ const INSTANT_PROMPT_ZSH: &str = r"# chevron instant prompt — intentionally em
 ";
 
 #[allow(clippy::too_many_lines)]
-const BODY_ZSH: &str = r#"_chevron_preexec() {
+const BODY_ZSH: &str = r#"# Every function zsh can enter directly (hook, widget, `zle -F` handler)
+# starts by pinning two options for its own dynamic extent: the hooks
+# read state that is legitimately unset between cycles, which under the
+# user's `setopt nounset` aborted precmd with "parameter not set" before
+# it rendered anything, and they keep that state in globals assigned
+# from inside functions, which under `warn_create_global` printed a
+# warning per variable per prompt.
+_chevron_preexec() {
+    setopt localoptions unset nowarncreateglobal
     _chevron_cmd_title="$1"
     # OSC 133 C: command output is about to start. Modern terminals
     # (Ghostty, WezTerm, iTerm2, Kitty, VS Code, Windows Terminal) use
@@ -257,6 +265,7 @@ _chevron_drain_reports() {
 }
 _chevron_precmd() {
     local exit_status=$?
+    setopt localoptions unset nowarncreateglobal
     # End timestamp FIRST, before the instant-prompt takeover and the
     # sweep/rewrite machinery below spend their own time — the duration
     # tag measures the command only.
@@ -546,6 +555,7 @@ _chevron_async_callback() {
     # `!= cont` test always passes. Probed empirically (chevron-ffu.2.1):
     # CONTEXT=[] PREBUFFER=[unset] %_=[quote ...] during a PS2 edit.
     local _chevron_cb_parser_ctx="${(%):-%_}"
+    setopt localoptions unset nowarncreateglobal
     local fd=$1
     local generation=${_chevron_async_generations[$fd]}
     local request=${_chevron_async_requests[$fd]}
@@ -593,6 +603,16 @@ _chevron_async_callback() {
 # (single chevron) so scrollback stays clean and copy-paste captures only
 # the command, not the prompt chrome. Disable with CHEVRON_TRANSIENT=0.
 _chevron_accept_line() {
+    setopt localoptions unset nowarncreateglobal
+    # Re-entered through a wrapper cycle: a plugin that wraps accept-line
+    # after us and is sourced again (zsh-syntax-highlighting on `source
+    # ~/.zshrc`) ends up both above and below this widget in the chain.
+    # The collapse painted on the way in; accept, and end the loop.
+    if [[ -n "$_chevron_in_accept" ]]; then
+        zle .accept-line
+        return
+    fi
+    local _chevron_in_accept=1
     # Record that the collapse really painted — preexec's row save (and
     # with it the precmd rewrite) is gated on this, because execution
     # paths that bypass this widget leave the full prompt on screen.
@@ -610,8 +630,8 @@ _chevron_accept_line() {
     # cursor position and DECRC would later restore to the wrong line.
     # Chain through any prior accept-line override (zsh-autosuggest, etc.)
     # if one exists; otherwise fall back to the built-in.
-    if [[ -n "$_chevron_orig_accept_line" ]]; then
-        zle "$_chevron_orig_accept_line"
+    if (( ${+widgets[_chevron_orig_accept_line]} )); then
+        zle _chevron_orig_accept_line
     else
         zle .accept-line
     fi
@@ -657,16 +677,26 @@ add-zsh-hook preexec _chevron_preexec
 if [[ "${CHEVRON_TRANSIENT:-1}" != "0" ]]; then
     # Preserve any existing override (load order matters — initialise
     # chevron after other prompt tools for best compatibility).
-    if [[ "${widgets[accept-line]}" == user:* ]]; then
-        _chevron_orig_accept_line="${widgets[accept-line]#user:}"
-    fi
+    # `widgets[accept-line]` names the override's FUNCTION, while `zle
+    # <name>` runs a WIDGET: chaining by the function's name printed "No
+    # such widget" on every Enter and never accepted the line, for any
+    # plugin that wraps accept-line (zsh-autosuggestions,
+    # zsh-syntax-highlighting) and for this script sourced twice. So
+    # bind that function to a widget of our own and chain to that. Found
+    # ourselves already installed (sourced again): keep the chain
+    # captured the first time.
+    case "${widgets[accept-line]}" in
+        user:_chevron_accept_line) ;;
+        user:*) zle -N _chevron_orig_accept_line "${widgets[accept-line]#user:}" ;;
+        *) zle -D _chevron_orig_accept_line 2>/dev/null ;;
+    esac
     zle -N accept-line _chevron_accept_line
 fi
 # Session id for the command-lifecycle hooks (chevron-1yn). Minted once
 # at init so every command from this shell shares it; sub-shells get
 # their own. Stays unset when CHEVRON_HISTORY=0 so the preexec/precmd
 # bookkeeping short-circuits without forking.
-if [[ "${CHEVRON_HISTORY:-1}" != "0" && -z "$_chevron_session_id" ]]; then
+if [[ "${CHEVRON_HISTORY:-1}" != "0" && -z "${_chevron_session_id-}" ]]; then
     _chevron_session_id=$(chevron event new-session 2>/dev/null)
 fi
 # Live subscriber callback (chevron-1yn.3 Phase 3). Fires from zle
@@ -676,6 +706,7 @@ fi
 # bursts, and kicks the existing async render path so the prompt
 # redraws with fresh state.
 _chevron_live_callback() {
+    setopt localoptions unset nowarncreateglobal
     local fd=$1
     local line
     # The helper reconnects across daemon restarts. If it exits, close
@@ -683,7 +714,10 @@ _chevron_live_callback() {
     if ! IFS= read -r line <&$fd; then
         zle -F "$fd" 2>/dev/null
         { exec {fd}<&- } 2>/dev/null
-        unset _chevron_live_fd
+        # EOF means the subscriber is gone, and with it our claim on its
+        # pid: left set, the next teardown would `kill` whatever process
+        # the kernel has since handed that number to.
+        unset _chevron_live_fd _chevron_live_pid
         return
     fi
     # The subscriber filters PINGs out, so we should only see EVENT
@@ -722,6 +756,7 @@ _chevron_live_callback() {
     _chevron_live_render
 }
 _chevron_live_flush() {
+    setopt localoptions unset nowarncreateglobal
     local fd=$1 token
     [[ "$fd" == "${_chevron_live_timer_fd:-}" ]] || return
     IFS= read -r token <&$fd
@@ -745,6 +780,7 @@ _chevron_live_render() {
 # Re-subscribe only when the physical directory or scope changes. Filtering
 # in the daemon prevents unrelated events from waking this shell at all.
 _chevron_stop_live() {
+    setopt localoptions unset nowarncreateglobal
     # Cancel a queued redraw on cd, disable, or shell exit.
     if [[ -n "${_chevron_live_timer_fd:-}" ]]; then
         zle -F "$_chevron_live_timer_fd" 2>/dev/null
@@ -763,6 +799,7 @@ _chevron_stop_live() {
     fi
 }
 _chevron_refresh_live() {
+    setopt localoptions unset nowarncreateglobal
     local scope=${CHEVRON_LIVE_SCOPE:-cwd}
     local cwd=${PWD:A}
     if [[ "${CHEVRON_LIVE:-0}" == 0 ]]; then
@@ -828,18 +865,76 @@ const BODY_BASH: &str = r#"# Preexec, bash style: a DEBUG trap fires before EVER
 # Nothing here may write to stdout: the trap inherits the redirections
 # of an enclosing compound command, so output lands in the user's
 # files and pipes. OSC 133 C is part of PS0 instead.
+#
+# This whole script has to PARSE under bash 3.2 (still /bin/bash on
+# macOS): a single construct from a later bash (`;;&`, `${v,,}`) is a
+# syntax error that aborts the eval and leaves the user without a
+# prompt. Newer features are used only where 3.2 never evaluates them.
 _chevron_preexec() {
     if [[ -n "${_chevron_armed-}" ]]; then
+        local _chevron_by=$_chevron_armed
         _chevron_armed=
-        # Armed but nothing ran (the line only defined a function):
-        # the first command to come along is the prompt hook itself.
         if [[ "$BASH_COMMAND" != _chevron_precmd ]]; then
-            # Microseconds. The radix character follows the locale.
-            _chevron_cmd_start=${EPOCHREALTIME/[.,]/}
             [[ "${CHEVRON_HISTORY:-1}" != "0" ]] && _chevron_publish_start
+            # Clock LAST: the publish above forks, and that is not the
+            # user's command. Microseconds; the radix follows the locale.
+            # (Two steps: before bash 5 the variable does not exist, and
+            # only the `-` form is exempt from `set -u`.)
+            _chevron_cmd_start=${EPOCHREALTIME-}
+            _chevron_cmd_start=${_chevron_cmd_start/[.,]/}
+        elif [[ "$_chevron_by" == 1 ]]; then
+            # PS0 armed, yet the first command to come along is the
+            # prompt hook: the line ran without one DEBUG-visible command
+            # of this shell. A subshell `( ... )` does that — the trap is
+            # not inherited — and so does a function definition. The line
+            # still ran: record it now (start and end arrive together),
+            # timed from PS0's own stamp to this moment — again, not to
+            # whenever the publish has finished forking.
+            local _chevron_end=${EPOCHREALTIME-}
+            [[ "${CHEVRON_HISTORY:-1}" != "0" ]] && _chevron_publish_start
+            if [[ -n "${_chevron_ps0_us-}" ]]; then
+                _chevron_cmd_start=$_chevron_ps0_us
+                _chevron_cmd_end=$_chevron_end
+            fi
         fi
     fi
     : "$1"
+}
+# True when history entry $1 is the line bash is running right now —
+# asked only when the line was not saved and HISTCONTROL/HISTIGNORE
+# leave two readings: it repeats the previous entry (ignoredups), or
+# the user kept it out of history (leading space). All there is to go
+# on is $BASH_COMMAND: the line's first simple command, as bash prints
+# it — aliases expanded, whitespace normalized, and nothing at all for
+# the reserved words in front of it. A bare prefix test against the
+# typed text therefore dropped every repeated alias (`ll`), `if`/`while`
+# line and oddly spaced command from the history.
+_chevron_is_repeat() {
+    local line=$1 first=$BASH_COMMAND word def delim='[[:space:];|&<>()]' n=0
+    if [[ "$first" == _chevron_precmd ]]; then
+        # No command of this shell ran (see _chevron_preexec).
+        [[ "$line" == "("* || "$line" == "function "* || "$line" == *"()"* ]]
+        return
+    fi
+    while [[ "$line" == "if "* || "$line" == "while "* || "$line" == "until "* \
+          || "$line" == "time "* || "$line" == "! "* || "$line" == "{ "* ]]; do
+        line=${line#* }
+        line=${line#"${line%%[![:space:]]*}"}
+    done
+    # Expand aliases the way bash did. `alias NAME` prints the value in
+    # the shell's own reusable quoting, which is what makes the eval
+    # safe (and, unlike BASH_ALIASES, it exists in bash 3.2).
+    while (( n++ < 8 )); do
+        word=${line%%$delim*}
+        [[ -n "$word" ]] && def=$(alias -- "$word" 2>/dev/null) || break
+        eval "def=${def#*=}"
+        line=$def${line#"$word"}
+        # `alias ls='ls -F'`: bash expands a name once, not forever.
+        [[ "${line%%$delim*}" == "$word" ]] && break
+    done
+    line=${line//[[:space:]]/}
+    first=${first//[[:space:]]/}
+    [[ "$line" == "$first"* ]]
 }
 # Command lifecycle hook (chevron-1yn). The command text is the line as
 # typed, from bash's own history: $BASH_COMMAND holds only the first
@@ -847,28 +942,32 @@ _chevron_preexec() {
 # marker (the HISTCONTROL=ignorespace convention, honored here whether
 # or not HISTCONTROL is set).
 _chevron_publish_start() {
-    local cur text
+    # `set +o history`: there is no typed line to read, and the user
+    # asked for no record.
+    [[ -o history ]] || return 0
+    local cur num text
     cur=$(HISTTIMEFORMAT= builtin history 1)
-    # `  123  text` / `  123* text`: drop the number column only.
+    # `  123  text` / `  123* text`: split the number column off.
     text=${cur#"${cur%%[![:space:]]*}"}
+    num=${text%%[!0-9]*}
     text=${text#*[0-9][* ] }
-    if [[ "$cur" == "${_chevron_hist_seen-}" ]]; then
-        # The line was not saved, so `history 1` is still the previous
+    # Saved lines get the number the prompt announced (`\!`, captured
+    # while PS1 expanded — after every PROMPT_COMMAND hook, so a
+    # `history -n` or `-c; -r` in there cannot skew it, and after bash
+    # loaded HISTFILE, which it does only once the rc files are done).
+    if [[ -z "$num" || -z "${_chevron_hist_next-}" ]] || (( num < _chevron_hist_next )); then
+        # The line was not saved, so `history 1` is still an earlier
         # entry. Either the line repeats it (ignoredups: record it) or
         # the user kept it out of history (leading space, HISTIGNORE:
         # stay out too). When HISTCONTROL allows both readings, only a
-        # line whose first command matches the entry counts as a repeat.
+        # line that is running the entry's first command is a repeat.
         local dups= hidden=${HISTIGNORE-}
-        case ":${HISTCONTROL-}:" in
-            *:ignoreboth:*) dups=1 hidden=1 ;;
-            *:ignorespace:*) hidden=1 ;;&
-            *:ignoredups:*|*:erasedups:*) dups=1 ;;
-        esac
-        if [[ -z "$dups" ]] || [[ -n "$hidden" && "$text" != "$BASH_COMMAND"* ]]; then
+        case ":${HISTCONTROL-}:" in *:ignoreboth:*|*:ignorespace:*) hidden=1 ;; esac
+        case ":${HISTCONTROL-}:" in *:ignoreboth:*|*:ignoredups:*|*:erasedups:*) dups=1 ;; esac
+        if [[ -z "$dups" ]] || { [[ -n "$hidden" ]] && ! _chevron_is_repeat "$text"; }; then
             text=
         fi
     fi
-    _chevron_hist_seen=$cur
     if [[ -n "$text" && "$text" != " "* ]]; then
         _chevron_cmd_id=$(chevron event cmd-start "${_chevron_session_id-}" "$PWD" "$text")
     fi
@@ -879,9 +978,10 @@ _chevron_precmd() {
     [[ "${CHEVRON_OSC133:-1}" != "0" ]] && printf '\e]133;D;%d\a' $exit_status
     local duration_ms=0
     if [[ -n "${_chevron_cmd_start-}" ]]; then
-        local _chevron_now=${EPOCHREALTIME/[.,]/}
+        local _chevron_now=${_chevron_cmd_end:-${EPOCHREALTIME-}}
+        _chevron_now=${_chevron_now/[.,]/}
         duration_ms=$(( (_chevron_now - _chevron_cmd_start) / 1000 ))
-        unset _chevron_cmd_start
+        unset _chevron_cmd_start _chevron_cmd_end
     fi
     # Command lifecycle finish event (chevron-1yn). Bash counterpart of
     # the zsh precmd cmd-end emission — exit_status and duration_ms are
@@ -907,7 +1007,17 @@ _chevron_precmd() {
             printf '\033[2m %d.%ds\033[0m\n' "$_chevron_secs" "$_chevron_frac"
         fi
     fi
-    local job_count=$(( $(jobs -p 2>/dev/null | wc -l) ))
+    # Running and stopped jobs only: bash 3.2 keeps a foreground child
+    # that has already exited (the cmd-end publish just above) in the
+    # table, and a bare `jobs -p` counted it — a phantom job in the
+    # prompt after every command. One pid per line; counted without
+    # word splitting, which would hang on the user's IFS.
+    local _chevron_jobs job_count=0
+    _chevron_jobs=$(jobs -rp 2>/dev/null; jobs -sp 2>/dev/null)
+    if [[ -n "$_chevron_jobs" ]]; then
+        _chevron_jobs=${_chevron_jobs//[!$'\n']/}
+        job_count=$(( ${#_chevron_jobs} + 1 ))
+    fi
     local chevron_output
     chevron_output="$(CHEVRON_SHELL=bash chevron prompt 20 "$exit_status" "$duration_ms" "$job_count")"
     # Wrap PS1 in OSC 133 A/B markers when enabled. The `\[…\]` brackets
@@ -916,10 +1026,19 @@ _chevron_precmd() {
     # Expand this variable once at display time. Bash does not recursively
     # evaluate command substitutions or prompt backslash escapes in its value.
     _chevron_bash_body="${chevron_output%%$'\n'*}"
-    local _chevron_ps1_body='${_chevron_bash_body}'
+    # In front of the body, invisibly: note the history number the next
+    # saved line will get (bash decodes `\!` before it expands the
+    # arithmetic). _chevron_publish_start reads it.
+    local _chevron_ps1_body='${_chevron_arm[$((_chevron_hist_next=\!,0))]-}${_chevron_bash_body}'
     if ! shopt -q promptvars; then
         # With expansion disabled, only Bash's prompt backslash decoder runs.
         _chevron_ps1_body=${_chevron_bash_body//\\/\\\\}
+        # ...and PS1 cannot take that note: derive the number here.
+        local _chevron_last
+        _chevron_last=$(HISTTIMEFORMAT= builtin history 1)
+        _chevron_last=${_chevron_last#"${_chevron_last%%[![:space:]]*}"}
+        _chevron_last=${_chevron_last%%[!0-9]*}
+        _chevron_hist_next=$(( ${_chevron_last:-0} + 1 ))
     fi
     if [[ "${CHEVRON_OSC133:-1}" != "0" ]]; then
         PS1=$'\\[\e]133;A\a\\]'"$_chevron_ps1_body"$' \\[\e]133;B\a\\]'
@@ -933,27 +1052,51 @@ _chevron_precmd() {
             tmux set-option -p @custom_title "" \; set-option -p @dir_title "$tmux_title" \; rename-window "$tmux_title"
         fi
     fi
-    # PS0: arm preexec (an arithmetic side effect in the subscript of a
-    # never-set array expands to nothing), then OSC 133 C — command
-    # output is about to start. Bash prints PS0 to the terminal, never
-    # into the command's redirections.
-    PS0=$_chevron_user_ps0'${_chevron_arm[$((_chevron_armed=1,0))]-}'
+    # PS0: arm preexec and stamp the moment the line was accepted (an
+    # arithmetic side effect in the subscript of a never-set array
+    # expands to nothing), then OSC 133 C — command output is about to
+    # start. Bash prints PS0 to the terminal, never into the command's
+    # redirections. No stamp where there is no clock (bash before 5).
+    local _chevron_stamp=
+    [[ -n "${EPOCHREALTIME-}" ]] && _chevron_stamp=',_chevron_ps0_us=${EPOCHREALTIME/[.,]/}'
+    PS0=$_chevron_user_ps0'${_chevron_arm[$((_chevron_armed=1'$_chevron_stamp',0))]-}'
     [[ "${CHEVRON_OSC133:-1}" != "0" ]] && PS0+='\e]133;C\a'
-    # Without promptvars PS0's expansion never runs; arm here instead
-    # (preexec then fires for the first command after the prompt).
-    shopt -q promptvars || _chevron_armed=1
+}
+# Where PS0 cannot arm preexec — bash before 4.4 has none, and without
+# promptvars its expansion never runs — the LAST statement of
+# PROMPT_COMMAND does: armed any earlier, the hooks after ours
+# (`history -a`, direnv) took the arm for themselves and no command of
+# the user's was ever recorded or timed. What this path cannot see:
+# OSC 133 C, and lines that are only a subshell.
+_chevron_late_arm() {
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )) \
+        || ! shopt -q promptvars; then
+        _chevron_armed=2
+    fi
 }
 # Run first, to see the command's `$?`; hooks installed earlier
-# (direnv, `history -a`) keep running after it.
+# (direnv, `history -a`) keep running after it. An array keeps its
+# other elements, and the hook joins element 0: bash before 5.1 runs
+# only that one.
 _chevron_user_ps0=${PS0-}
 _chevron_user_ps0=${_chevron_user_ps0%%'${_chevron_arm['*}
-if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
-    [[ " ${PROMPT_COMMAND[*]} " == *" _chevron_precmd "* ]] \
-        || PROMPT_COMMAND=(_chevron_precmd "${PROMPT_COMMAND[@]}")
-elif [[ "${PROMPT_COMMAND-}" != *_chevron_precmd* ]]; then
-    PROMPT_COMMAND="_chevron_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+if [[ "${PROMPT_COMMAND[*]-}" != *_chevron_precmd* ]]; then
+    if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+        PROMPT_COMMAND[0]="_chevron_precmd${PROMPT_COMMAND[0]:+;${PROMPT_COMMAND[0]}}"
+    else
+        PROMPT_COMMAND="_chevron_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+    fi
 fi
-_chevron_hist_seen=$(HISTTIMEFORMAT= builtin history 1)
+# A newline joins the late arm on — the existing value may end in `;`.
+# Bash 5.1 runs every element of an array; before that, only element 0.
+if [[ "${PROMPT_COMMAND[*]-}" != *_chevron_late_arm* ]]; then
+    if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]] \
+        && (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+        PROMPT_COMMAND[${#PROMPT_COMMAND[@]}]=_chevron_late_arm
+    else
+        PROMPT_COMMAND=$PROMPT_COMMAND$'\n'_chevron_late_arm
+    fi
+fi
 # Session id for the command-lifecycle hooks (chevron-1yn). One per
 # shell process; stays unset when CHEVRON_HISTORY=0 so the trap/PROMPT_COMMAND
 # bookkeeping short-circuits without forking.
@@ -977,7 +1120,23 @@ pub fn init_fish_with(cfg: &ShellConfig) -> String {
     format!("{}{}", shell_preamble_fish(cfg), BODY_FISH)
 }
 
-const BODY_FISH: &str = r#"function fish_prompt
+const BODY_FISH: &str = r#"# One OSC 133 semantic-prompt marker — unless the user opted out, or
+# fish marks prompts itself (the mark-prompt feature, on since fish
+# 4.0; `status test-feature` answers 2 for a name it does not know).
+# Printed on top of fish's own, every marker reached the terminal
+# twice, and a second D reads as a second command ending.
+function _chevron_mark
+    test "$CHEVRON_OSC133" != "0"
+    and not status test-feature mark-prompt 2>/dev/null
+    and printf '\e]133;%s\a' $argv[1]
+end
+
+function fish_prompt
+    # $status FIRST: every statement resets it — an `if` whose condition
+    # is false included. Read below the transient branch, it was 0 for
+    # every prompt: no error colour, no exit code, whatever the command
+    # had returned.
+    set -l exit_status $status
     # Transient branch: short prompt fired when the user hits Enter.
     # _chevron_transient_enter sets the flag and forces a repaint
     # before executing the command. We unset the flag here so the next
@@ -991,13 +1150,12 @@ const BODY_FISH: &str = r#"function fish_prompt
     # neutral chevron over a coloured guess that might lie.
     if set -q _chevron_transient_show
         set -e _chevron_transient_show
-        test "$CHEVRON_OSC133" != "0"; and printf '\e]133;A\a'
+        _chevron_mark A
         echo -n '❯ '
-        test "$CHEVRON_OSC133" != "0"; and printf '\e]133;B\a'
+        _chevron_mark B
         return
     end
 
-    set -l exit_status $status
     set -g _chevron_last_exit $exit_status
     # Not $CMD_DURATION directly: fish keeps the last command's value
     # across empty Enters, which re-showed a stale duration segment.
@@ -1006,9 +1164,9 @@ const BODY_FISH: &str = r#"function fish_prompt
     set -l job_count (count (jobs -p 2>/dev/null))
     set -l chevron_output (CHEVRON_SHELL=fish command chevron prompt 20 $exit_status $duration_ms $job_count)
     set -l lines (string split \n -- $chevron_output)
-    test "$CHEVRON_OSC133" != "0"; and printf '\e]133;A\a'
+    _chevron_mark A
     echo -n "$lines[1] "
-    test "$CHEVRON_OSC133" != "0"; and printf '\e]133;B\a'
+    _chevron_mark B
     if set -q TMUX; and test (count $lines) -gt 1
         set -l priority (tmux show-options -w -v @priority_title 2>/dev/null)
         if test -z "$priority"
@@ -1032,7 +1190,7 @@ end
 # Pre-execution: emit OSC 133 C so the terminal knows command output is
 # about to start.
 function _chevron_preexec --on-event fish_preexec
-    test "$CHEVRON_OSC133" != "0"; and printf '\e]133;C\a'
+    _chevron_mark C
     # Command lifecycle hook (chevron-1yn). fish_preexec passes the
     # literal command line as $argv[1]. Skip when CHEVRON_HISTORY=0,
     # empty cmd, or leading-space (ignorespace convention).
@@ -1055,7 +1213,7 @@ function _chevron_postexec --on-event fish_postexec
     # leave it armed for the next prompt.
     set -e _chevron_transient_show
     # OSC 133 D: previous command finished.
-    test "$CHEVRON_OSC133" != "0"; and printf '\e]133;D;%d\a' $exit_status
+    _chevron_mark "D;$exit_status"
     # Command lifecycle finish event (chevron-1yn). Mirrors fish_preexec:
     # only emit if cmd-start stashed an id (history enabled, non-empty,
     # non-ignorespace command). $CMD_DURATION is in ms already.
@@ -2163,9 +2321,12 @@ mod tests {
     fn bash_preexec_is_armed_from_ps0() {
         let out = init_bash();
         assert!(
-            out.contains(r"'${_chevron_arm[$((_chevron_armed=1,0))]-}'"),
+            out.contains(r"PS0=$_chevron_user_ps0'${_chevron_arm[$((_chevron_armed=1'"),
             "PS0 should arm the one-shot preexec flag"
         );
+        // ...and where PS0 cannot (bash < 4.4, promptvars off), the tail
+        // of PROMPT_COMMAND does.
+        assert!(out.contains("PROMPT_COMMAND=$PROMPT_COMMAND$'\\n'_chevron_late_arm"));
     }
 
     #[test]
@@ -2276,17 +2437,15 @@ mod tests {
             "fish needs a fish_preexec handler to emit OSC 133 C"
         );
         assert!(
-            out.contains(r"printf '\e]133;C\a'"),
-            "preexec should printf OSC 133 C"
+            out.contains(r"printf '\e]133;%s\a' $argv[1]"),
+            "one helper prints every marker"
         );
-        assert!(
-            out.contains(r"printf '\e]133;D;%d\a'"),
-            "postexec should printf OSC 133 D with exit status"
-        );
-        assert!(
-            out.contains(r"printf '\e]133;A\a'") && out.contains(r"printf '\e]133;B\a'"),
-            "fish_prompt should print A and B around the visible prompt"
-        );
+        for marker in ["A", "B", "C", r#""D;$exit_status""#] {
+            assert!(
+                out.contains(&format!("_chevron_mark {marker}\n")),
+                "missing OSC 133 {marker}"
+            );
+        }
     }
 
     #[test]
@@ -2295,6 +2454,19 @@ mod tests {
         assert!(
             out.contains(r#"test "$CHEVRON_OSC133" != "0""#),
             "fish should gate OSC 133 emission on CHEVRON_OSC133"
+        );
+    }
+
+    #[test]
+    fn fish_leaves_osc133_to_a_fish_that_marks_prompts_itself() {
+        // fish 4 emits A/B/C/D natively; ours on top doubled each one.
+        // Every marker goes through the one gated helper.
+        let out = init_fish();
+        assert!(out.contains("and not status test-feature mark-prompt 2>/dev/null\n"));
+        assert_eq!(
+            out.matches("]133;").count(),
+            1,
+            "a marker bypasses the gate"
         );
     }
 
@@ -2351,6 +2523,23 @@ mod tests {
             out.contains("commandline -f repaint") && out.contains("commandline -f execute"),
             "transient wrapper should repaint then execute"
         );
+    }
+
+    #[test]
+    fn fish_prompt_reads_status_first() {
+        // Any statement ahead of it resets `$status` — an `if` with a
+        // false condition included, which is how every fish prompt came
+        // to render as exit 0. Executable counterpart (needs fish):
+        // live_regression_tests::fish_prompt_reports_the_last_exit_status.
+        let out = init_fish();
+        let body = &out[out.find("function fish_prompt\n").unwrap()..];
+        let first = body
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .unwrap();
+        assert_eq!(first, "set -l exit_status $status");
     }
 
     #[test]

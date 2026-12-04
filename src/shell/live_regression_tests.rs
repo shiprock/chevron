@@ -171,7 +171,10 @@ print STOPPED
 fn regression_bash_prompt_text_is_literal() {
     use std::io::Write;
     use std::process::Stdio;
-    for promptvars in ["-s", "-u"] {
+    for (bash, promptvars) in bashes()
+        .iter()
+        .flat_map(|(bash, _)| [(bash, "-s"), (bash, "-u")])
+    {
         let tmp = tempfile::tempdir().unwrap();
         let rc = tmp.path().join("bashrc");
         std::fs::write(
@@ -183,7 +186,7 @@ fn regression_bash_prompt_text_is_literal() {
         )
         .unwrap();
         let literal = "$(touch MARKER) `touch BACKTICK` $HOME \\u";
-        let mut child = Command::new("bash")
+        let mut child = Command::new(bash)
             .args(["--noprofile", "--rcfile"])
             .arg(&rc)
             .arg("-i")
@@ -200,7 +203,7 @@ fn regression_bash_prompt_text_is_literal() {
             .unwrap();
         child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
         let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
+        assert!(output.status.success(), "{bash} promptvars {promptvars}");
         assert!(
             !tmp.path().join("MARKER").exists(),
             "prompt executed command substitution"
@@ -276,10 +279,51 @@ done
     assert_eq!(zsh(&script, tmp.path()), format!("{shown}{shown}"));
 }
 
+/// (major, minor) of a bash binary.
+type BashVersion = (u32, u32);
+
+/// PS0 — the hook that arms preexec at the moment a line is accepted.
+const BASH_PS0: BashVersion = (4, 4);
+/// `EPOCHREALTIME` — the only clock the hooks can read without forking.
+const BASH_CLOCK: BashVersion = (5, 0);
+
+/// Every distinct bash this machine offers: the one on PATH, and the
+/// system one. macOS still ships 3.2 as /bin/bash — what `bash` means
+/// on CI's macOS runners — and an init script that had only ever met a
+/// current bash locally shipped a syntax error there.
+fn bashes() -> Vec<(String, BashVersion)> {
+    let mut found: Vec<(String, BashVersion)> = Vec::new();
+    for bash in ["bash", "/bin/bash"] {
+        let Ok(output) = Command::new(bash)
+            .args(["-c", "echo \"${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}\""])
+            .output()
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut parts = text.split_whitespace().map(|n| n.parse().unwrap());
+        let version = (parts.next().unwrap(), parts.next().unwrap());
+        if found.iter().all(|(_, seen)| *seen != version) {
+            found.push((bash.to_string(), version));
+        }
+    }
+    assert!(!found.is_empty(), "regression requires bash");
+    found
+}
+
 /// Drive an interactive bash through the generated init script with a
 /// stub `chevron` that logs its argv to `$LOG`, feeding `input` on
 /// stdin. Returns (stdout, stderr, log); log fields end in `\x1f`.
-fn bash_session(rc_before: &str, input: &str, env: &[(&str, &str)]) -> (String, String, String) {
+///
+/// The stub forks for `cmd-end`, as the real binary is a process of
+/// its own: bash 3.2 then has a dead child in its job table while the
+/// prompt hook counts jobs.
+fn bash_session(
+    bash: &str,
+    rc_before: &str,
+    input: &str,
+    env: &[(&str, &str)],
+) -> (String, String, String) {
     use std::io::Write;
     use std::process::Stdio;
     let tmp = tempfile::tempdir().unwrap();
@@ -290,12 +334,13 @@ fn bash_session(rc_before: &str, input: &str, env: &[(&str, &str)]) -> (String, 
         format!(
             "HISTFILE=\nset -o history\n{rc_before}\n\
              chevron() {{ printf '%s\\037' \"$@\" >> \"$LOG\"; printf '\\n' >> \"$LOG\"; \
-             [[ $1 == event && $2 != cmd-end ]] && printf 'ID%s' \"$RANDOM\"; return 0; }}\n{}",
+             [[ $1 == event && $2 != cmd-end ]] && printf 'ID%s' \"$RANDOM\"; \
+             [[ $2 == cmd-end ]] && /bin/sh -c :; return 0; }}\n{}",
             super::init_bash()
         ),
     )
     .unwrap();
-    let mut cmd = Command::new("bash");
+    let mut cmd = Command::new(bash);
     cmd.args(["--noprofile", "--rcfile"])
         .arg(&rc)
         .arg("-i")
@@ -332,33 +377,55 @@ fn logged<'a>(log: &'a str, prefix: &str) -> Vec<&'a str> {
     log.lines().filter(|l| l.starts_with(prefix)).collect()
 }
 
+/// Command text of every `cmd-start` the hooks published, in order.
+fn started(log: &str) -> Vec<&str> {
+    logged(log, "event\x1fcmd-start\x1f")
+        .iter()
+        .map(|l| l.split('\x1f').nth(4).unwrap())
+        .collect()
+}
+
+/// One field of every `chevron prompt 20 <exit> <duration> <jobs>` call.
+fn prompt_field(log: &str, index: usize) -> Vec<u64> {
+    logged(log, "prompt\x1f")
+        .iter()
+        .map(|l| l.split('\x1f').nth(index).unwrap().parse().unwrap())
+        .collect()
+}
+
 /// The DEBUG trap inherits a compound command's redirections; printing
 /// OSC 133 C from it wrote the marker into the user's files and pipes.
 #[test]
 fn bash_osc133_never_lands_in_redirected_output() {
-    let (stdout, _, _) = bash_session(
-        "",
-        "for i in 1 2; do echo $i; done > out.txt\n\
-         { echo a; echo b; } | cat > out2.txt\n\
-         v=$(for i in 1 2; do echo $i; done)\n\
-         printf 'v=%q\\n' \"$v\"\ncat -v out.txt out2.txt\nexit\n",
-        &[],
-    );
-    assert!(stdout.contains("v=$'1\\n2'\n"), "stdout: {stdout:?}");
-    assert!(stdout.contains("1\n2\na\nb\n"), "stdout: {stdout:?}");
+    for (bash, _) in bashes() {
+        let (stdout, _, _) = bash_session(
+            &bash,
+            "",
+            "for i in 1 2; do echo $i; done > out.txt\n\
+             { echo a; echo b; } | cat > out2.txt\n\
+             v=$(for i in 1 2; do echo $i; done)\n\
+             printf 'v=%q\\n' \"$v\"\ncat -v out.txt out2.txt\nexit\n",
+            &[],
+        );
+        assert!(stdout.contains("v=$'1\\n2'\n"), "{bash}: {stdout:?}");
+        assert!(stdout.contains("1\n2\na\nb\n"), "{bash}: {stdout:?}");
+    }
 }
 
 /// The trap ran as a command of its own, leaving `$_` naming it.
 #[test]
 fn bash_preexec_preserves_dollar_underscore() {
-    let (stdout, stderr, _) = bash_session(
-        "",
-        "mkdir -p some/dir && cd $_ && echo \"in=${PWD##*/}\"\n\
-         echo foo bar\necho \"last=$_\"\nexit\n",
-        &[],
-    );
-    assert!(stdout.contains("in=dir\n"), "stdout: {stdout:?} {stderr:?}");
-    assert!(stdout.contains("last=bar\n"), "stdout: {stdout:?}");
+    for (bash, _) in bashes() {
+        let (stdout, stderr, _) = bash_session(
+            &bash,
+            "",
+            "mkdir -p some/dir && cd $_ && echo \"in=${PWD##*/}\"\n\
+             echo foo bar\necho \"last=$_\"\nexit\n",
+            &[],
+        );
+        assert!(stdout.contains("in=dir\n"), "{bash}: {stdout:?} {stderr:?}");
+        assert!(stdout.contains("last=bar\n"), "{bash}: {stdout:?}");
+    }
 }
 
 /// Preexec must fire once per accepted line and for nothing else: not
@@ -368,38 +435,36 @@ fn bash_preexec_preserves_dollar_underscore() {
 /// record `history -a` in place of what the user ran).
 #[test]
 fn bash_preexec_fires_only_for_the_users_command_line() {
-    let (stdout, _, log) = bash_session(
-        "PROMPT_COMMAND='history -a'",
-        "\n\nsleep 1.2; true\necho one | cat\nexit\n",
-        &[],
-    );
-    let starts: Vec<String> = logged(&log, "event\x1fcmd-start\x1f")
-        .iter()
-        .map(|l| l.split('\x1f').nth(4).unwrap().to_string())
-        .collect();
-    assert_eq!(
-        starts,
-        ["sleep 1.2; true", "echo one | cat", "exit"],
-        "log:\n{log}"
-    );
-    // One duration tag, for the slow line; the `echo` after it is fast
-    // even though bash sat at the prompt in between.
-    assert_eq!(
-        stdout.matches("\x1b[2m 1.").count(),
-        1,
-        "stdout: {stdout:?}"
-    );
-    let durations: Vec<u64> = logged(&log, "prompt\x1f")
-        .iter()
-        .map(|l| l.split('\x1f').nth(3).unwrap().parse().unwrap())
-        .collect();
-    assert_eq!(
-        durations.iter().filter(|d| **d >= 1000).count(),
-        1,
-        "{durations:?}"
-    );
-    // The earlier PROMPT_COMMAND still runs.
-    assert!(stdout.is_empty() || !stdout.contains("command not found"));
+    for (bash, version) in bashes() {
+        let (stdout, _, log) = bash_session(
+            &bash,
+            "PROMPT_COMMAND='history -a'",
+            "\n\nsleep 1.2; true\necho one | cat\nexit\n",
+            &[],
+        );
+        assert_eq!(
+            started(&log),
+            ["sleep 1.2; true", "echo one | cat", "exit"],
+            "{bash}:\n{log}"
+        );
+        // One duration tag, for the slow line; the `echo` after it is
+        // fast even though bash sat at the prompt in between. No clock,
+        // no durations at all.
+        let slow = usize::from(version >= BASH_CLOCK);
+        assert_eq!(
+            stdout.matches("\x1b[2m 1.").count(),
+            slow,
+            "{bash}: {stdout:?}"
+        );
+        let durations = prompt_field(&log, 3);
+        assert_eq!(
+            durations.iter().filter(|d| **d >= 1000).count(),
+            slow,
+            "{bash}: {durations:?}"
+        );
+        // The earlier PROMPT_COMMAND still runs.
+        assert!(!stdout.contains("command not found"), "{bash}: {stdout:?}");
+    }
 }
 
 /// A leading space opts a command out of history (the ignorespace
@@ -407,20 +472,24 @@ fn bash_preexec_fires_only_for_the_users_command_line() {
 /// check could not see it.
 #[test]
 fn bash_leading_space_commands_are_not_recorded() {
-    for histcontrol in ["", "ignorespace", "ignoreboth"] {
+    for (bash, histcontrol) in bashes()
+        .iter()
+        .flat_map(|(bash, _)| ["", "ignorespace", "ignoreboth"].map(|h| (bash, h)))
+    {
         let (_, _, log) = bash_session(
+            bash,
             "",
             "echo public\n echo secret\necho public\nexit\n",
             &[("HISTCONTROL", histcontrol)],
         );
-        assert!(!log.contains("secret"), "HISTCONTROL={histcontrol}\n{log}");
+        assert!(
+            !log.contains("secret"),
+            "{bash} HISTCONTROL={histcontrol}\n{log}"
+        );
         assert_eq!(
-            logged(&log, "event\x1fcmd-start\x1f")
-                .iter()
-                .filter(|l| l.contains("\x1fecho public\x1f"))
-                .count(),
-            2,
-            "HISTCONTROL={histcontrol}: a repeated command is still recorded\n{log}"
+            started(&log),
+            ["echo public", "echo public", "exit"],
+            "{bash} HISTCONTROL={histcontrol}: a repeated command is still recorded\n{log}"
         );
     }
 }
@@ -430,15 +499,20 @@ fn bash_leading_space_commands_are_not_recorded() {
 /// `set -u` must not trip on the hooks' own state variables either.
 #[test]
 fn bash_hooks_survive_comma_locales_and_nounset() {
-    let (_, stderr, log) = bash_session(
-        "set -u",
-        "true\nexit\n",
-        &[("LC_ALL", "de_DE.UTF-8"), ("LC_NUMERIC", "de_DE.UTF-8")],
-    );
-    assert!(!stderr.contains("awk"), "stderr: {stderr}");
-    assert!(!stderr.contains("unbound variable"), "stderr: {stderr}");
-    for line in logged(&log, "prompt\x1f") {
-        assert_eq!(line.split('\x1f').count(), 6, "prompt argv shifted: {line}");
+    for (bash, _) in bashes() {
+        let (_, stderr, log) = bash_session(
+            &bash,
+            "set -u",
+            "true\n(true)\nexit\n",
+            &[("LC_ALL", "de_DE.UTF-8"), ("LC_NUMERIC", "de_DE.UTF-8")],
+        );
+        assert!(!stderr.contains("awk"), "{bash}: {stderr}");
+        assert!(!stderr.contains("unbound variable"), "{bash}: {stderr}");
+        let prompts = logged(&log, "prompt\x1f");
+        assert!(!prompts.is_empty(), "{bash}: {log}");
+        for line in prompts {
+            assert_eq!(line.split('\x1f').count(), 6, "prompt argv shifted: {line}");
+        }
     }
 }
 
@@ -446,12 +520,244 @@ fn bash_hooks_survive_comma_locales_and_nounset() {
 /// running, for both the string and the bash 5.1 array form.
 #[test]
 fn bash_keeps_an_existing_prompt_command() {
-    for before in [
-        "PROMPT_COMMAND='echo kept-hook'",
-        "PROMPT_COMMAND=('echo kept-hook')",
-    ] {
-        let (stdout, _, log) = bash_session(before, "exit\n", &[]);
-        assert!(stdout.contains("kept-hook"), "{before}: {stdout:?}");
-        assert!(!logged(&log, "prompt\x1f").is_empty(), "{before}: {log}");
+    for (bash, before) in bashes().iter().flat_map(|(bash, _)| {
+        [
+            "PROMPT_COMMAND='echo kept-hook'",
+            "PROMPT_COMMAND='echo kept-hook;'",
+            "PROMPT_COMMAND=('echo kept-hook')",
+            "PROMPT_COMMAND=('echo kept-hook' 'echo second-hook')",
+        ]
+        .map(|before| (bash, before))
+    }) {
+        let (stdout, stderr, log) = bash_session(bash, before, "echo typed\nexit\n", &[]);
+        assert!(stdout.contains("kept-hook"), "{bash} {before}: {stdout:?}");
+        assert!(
+            !stderr.contains("syntax error"),
+            "{bash} {before}: {stderr}"
+        );
+        assert!(
+            !logged(&log, "prompt\x1f").is_empty(),
+            "{bash} {before}: {log}"
+        );
+        // The hooks are not mistaken for the user's command.
+        assert_eq!(started(&log), ["echo typed", "exit"], "{bash} {before}");
     }
+}
+
+/// One construct from a newer bash (`;;&`) made the whole init a syntax
+/// error under bash 3.2: no hooks, no prompt, an error at every login.
+#[test]
+fn bash_init_runs_under_every_available_bash() {
+    for (bash, version) in bashes() {
+        let (stdout, stderr, log) = bash_session(&bash, "", "echo typed\nexit\n", &[]);
+        assert!(!stderr.contains("syntax error"), "{bash}: {stderr}");
+        assert!(stdout.contains("typed\n"), "{bash}: {stdout:?}");
+        assert_eq!(started(&log), ["echo typed", "exit"], "{bash}:\n{log}");
+        assert!(!logged(&log, "prompt\x1f").is_empty(), "{bash}:\n{log}");
+        // OSC 133 C needs PS0, which also keeps it out of redirections.
+        assert_eq!(
+            stderr.contains("\x1b]133;C\x07") || stdout.contains("\x1b]133;C\x07"),
+            version >= BASH_PS0,
+            "{bash}: {stdout:?} {stderr:?}"
+        );
+    }
+}
+
+/// The DEBUG trap is not inherited by a subshell, and a function
+/// definition runs no command: for such a line the trap first fired at
+/// the next prompt hook, so the line got no history row and no duration.
+#[test]
+fn bash_records_lines_that_run_no_command_in_the_shell_itself() {
+    for (bash, version) in bashes() {
+        if version < BASH_PS0 {
+            continue;
+        }
+        let (stdout, _, log) = bash_session(
+            &bash,
+            "",
+            "(sleep 1.2; echo sub)\n\nf() { :; }\n(exit 3)\ntrue\nexit\n",
+            &[],
+        );
+        assert_eq!(
+            started(&log),
+            [
+                "(sleep 1.2; echo sub)",
+                "f() { :; }",
+                "(exit 3)",
+                "true",
+                "exit"
+            ],
+            "{bash}:\n{log}"
+        );
+        let ends: Vec<Vec<&str>> = logged(&log, "event\x1fcmd-end\x1f")
+            .iter()
+            .map(|l| l.split('\x1f').skip(3).take(2).collect())
+            .collect();
+        assert_eq!(ends.len(), 4, "{bash}:\n{log}");
+        assert_eq!(ends[2][0], "3", "exit status of `(exit 3)`: {ends:?}");
+        if version >= BASH_CLOCK {
+            let slow: u64 = ends[0][1].parse().unwrap();
+            assert!((1200..3000).contains(&slow), "{bash}: {ends:?}");
+            let fast: u64 = ends[2][1].parse().unwrap();
+            assert!(fast < 1000, "{bash}: {ends:?}");
+            assert_eq!(
+                stdout.matches("\x1b[2m 1.").count(),
+                1,
+                "{bash}: {stdout:?}"
+            );
+        }
+    }
+}
+
+/// With `ignoreboth` an unsaved line is either hidden or a repeat, and
+/// only `$BASH_COMMAND` can tell which: the first simple command, alias
+/// expanded and re-spaced, without the reserved words in front of it.
+/// Compared raw against the typed line, every repeated alias, `if` line
+/// and oddly spaced command went unrecorded.
+#[test]
+fn bash_repeated_lines_are_recorded_whatever_their_shape() {
+    for (bash, _) in bashes() {
+        let lines = [
+            "ll",
+            "if true; then echo x; fi",
+            "echo   spaced   >/dev/null",
+            "while false; do :; done",
+            "! false",
+        ];
+        let mut input = String::new();
+        for line in lines {
+            input.extend([line, "\n", line, "\n"]);
+        }
+        // Hidden lines stay hidden, alias or not.
+        input.push_str(" ll\n echo hidden\nexit\n");
+        let (_, _, log) = bash_session(
+            &bash,
+            "alias ll='ls -d .'\nalias ls='ls -d'",
+            &input,
+            &[("HISTCONTROL", "ignoreboth")],
+        );
+        let mut expected: Vec<&str> = lines.iter().flat_map(|line| [*line, *line]).collect();
+        expected.push("exit");
+        assert_eq!(started(&log), expected, "{bash}:\n{log}");
+    }
+}
+
+/// Bash loads HISTFILE only after the rc files: a "last history entry"
+/// noted during init was empty, so the first unsaved line of a session
+/// was taken for new — and recorded as whatever the history file ended
+/// with.
+#[test]
+fn bash_first_hidden_line_is_not_recorded_as_the_history_files_last_entry() {
+    for (bash, _) in bashes() {
+        let (_, _, log) = bash_session(
+            &bash,
+            "printf 'make all\\n' > hist\nHISTFILE=$PWD/hist",
+            " echo hidden\necho shown\nexit\n",
+            &[("HISTCONTROL", "ignoreboth")],
+        );
+        assert_eq!(started(&log), ["echo shown", "exit"], "{bash}:\n{log}");
+    }
+}
+
+/// Without promptvars PS0 never expands, and the arm set inside the
+/// prompt hook went to the next `PROMPT_COMMAND` hook instead of the
+/// user's command: nothing was recorded or timed, ever.
+#[test]
+fn bash_without_promptvars_still_records_past_other_prompt_hooks() {
+    for (bash, version) in bashes() {
+        let (_, _, log) = bash_session(
+            &bash,
+            "shopt -u promptvars\nPROMPT_COMMAND='history -a'",
+            "echo one\n\nsleep 1.2\nexit\n",
+            &[],
+        );
+        assert_eq!(
+            started(&log),
+            ["echo one", "sleep 1.2", "exit"],
+            "{bash}:\n{log}"
+        );
+        let durations = prompt_field(&log, 3);
+        assert_eq!(
+            durations.iter().filter(|d| **d >= 1000).count(),
+            usize::from(version >= BASH_CLOCK),
+            "{bash}: {durations:?}"
+        );
+    }
+}
+
+/// `jobs -p` lists every job bash still remembers — on 3.2 that
+/// includes the foreground `chevron event cmd-end` that exited a moment
+/// earlier, so the prompt showed one background job after every command.
+#[test]
+fn bash_prompt_counts_only_live_jobs() {
+    for (bash, _) in bashes() {
+        let (_, _, log) = bash_session(
+            &bash,
+            "IFS=,",
+            "true\nls -d . >/dev/null\nsleep 30 &\nsleep 30 &\ntrue\nkill %1 %2\nwait\ntrue\nexit\n",
+            &[],
+        );
+        // Prompts: initial, true, ls, sleep &, sleep &, true — then the
+        // kill, whose prompt races the jobs' deaths — wait, true.
+        let jobs = prompt_field(&log, 4);
+        assert_eq!(jobs.len(), 9, "{bash}:\n{log}");
+        assert_eq!(jobs[..6], [0, 0, 0, 1, 2, 2], "{bash}:\n{log}");
+        assert_eq!(jobs[7..], [0, 0], "{bash}:\n{log}");
+    }
+}
+
+/// `fish_prompt` read `$status` after an `if` whose condition was
+/// false — which resets it — so every prompt was rendered as exit 0.
+/// Skips loudly without fish (none in CI or the nix sandbox); the
+/// statement order is pinned for those by `fish_prompt_reads_status_first`.
+#[test]
+fn fish_prompt_reports_the_last_exit_status() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let stub = tmp.path().join("chevron");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\n[ \"$1\" = prompt ] && echo \"$*\" >> \"$LOG\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let init = tmp.path().join("init.fish");
+    std::fs::write(&init, super::init_fish()).unwrap();
+    let log = tmp.path().join("chevron.log");
+    let output = Command::new("fish")
+        .args(["--no-config", "-c"])
+        .arg(
+            "source init.fish\n\
+             false\nfish_prompt >/dev/null\n\
+             true\nfish_prompt >/dev/null\n\
+             sh -c 'exit 7'\nfish_prompt >/dev/null\n",
+        )
+        .current_dir(tmp.path())
+        .env("PATH", {
+            let mut dirs = vec![tmp.path().to_path_buf()];
+            dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            std::env::join_paths(dirs).unwrap()
+        })
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .env("LOG", &log)
+        .env("CHEVRON_OSC133", "0")
+        .env_remove("TMUX")
+        .output();
+    let Ok(output) = output else {
+        eprintln!("SKIPPED: fish_prompt_reports_the_last_exit_status requires fish on PATH");
+        return;
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "prompt 20 1 0 0\nprompt 20 0 0 0\nprompt 20 7 0 0\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

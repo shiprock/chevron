@@ -1,3 +1,4 @@
+use crate::color;
 use crate::config::Config;
 use crate::segments::{git, registry, reset, tmux_title};
 
@@ -85,7 +86,7 @@ pub fn render(ctx: &mut PromptContext) -> String {
                     text: String::new(),
                     end_bg: from_bg,
                 });
-        out.push_str(&single_line(&result.text));
+        out.push_str(&color::printable_styled(&result.text));
         from_bg = result.end_bg;
     }
 
@@ -93,18 +94,13 @@ pub fn render(ctx: &mut PromptContext) -> String {
 
     if ctx.in_tmux {
         let title = tmux_title::render_from_status(&ctx.home, &ctx.pwd, ctx.repo_status.as_ref());
+        // The newline belongs to the prompt/title protocol, never to
+        // segment content: `printable*` spells content newlines out.
         out.push('\n');
-        out.push_str(&single_line(&title));
+        out.push_str(&color::printable(&title));
     }
 
     out
-}
-
-// Newlines belong to the prompt/title protocol, never to segment content.
-fn single_line(text: &str) -> String {
-    text.replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
 }
 
 #[cfg(test)]

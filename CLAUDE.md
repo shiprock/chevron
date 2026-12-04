@@ -45,23 +45,73 @@ Modules:
   (zsh/bash/fish). The zsh script carries the transient-prompt machinery and
   is the most subtle code in the repo; see below before touching it.
 - `src/daemon/` — chevrond: TTL-cached `RepoStatus` served over a Unix
-  socket, auto-spawned on cache miss, FS-watch invalidation (`daemon`
-  feature; `CHEVRON_NO_DAEMON=1` opts out). Retires itself when idle
-  with no subscribers (`CHEVRON_DAEMON_IDLE_TIMEOUT_MS`, default 30 min)
-  and shuts down cleanly on SIGTERM/SIGINT. Lifecycle events that miss
-  the publish budget spool to `$socket_dir/spool/` and drain at daemon
-  startup and on watchdog ticks (`src/daemon/spool.rs`), so command
-  history has no holes across daemon outages or load spikes.
+  socket, auto-spawned when nothing answers on the socket, FS-watch
+  invalidation (`daemon` feature; `CHEVRON_NO_DAEMON=1` opts out).
+  Retires itself when idle with no subscribers
+  (`CHEVRON_DAEMON_IDLE_TIMEOUT_MS`, default 30 min) and shuts down
+  cleanly on SIGTERM/SIGINT. Two directories (`src/daemon/paths.rs`):
+  the runtime directory (socket, lock, pidfile) and the state directory
+  (`commands.db`, `outputs/`, `spool/`); see "Daemon lifecycle" below.
+  Lifecycle events that miss the publish budget spool to
+  `$state_dir/spool/` and drain at daemon startup and on watchdog ticks
+  (`src/daemon/spool.rs`), so command history has no holes across
+  daemon outages or load spikes.
 - `src/health/`, `src/weather/`, `src/banner/`, `src/sysinfo.rs` — auxiliary
   subcommands behind cargo features (`banner`, `weather`).
 - `src/config.rs` — TOML config from `~/.config/chevron/config.toml`
   (`[segments]` toggles, `[segment.<name>]` blocks, `[weather]`).
 - `src/color.rs` — ANSI 256-color helpers and per-shell escape wrapping
-  (`CHEVRON_SHELL` selects `%{...%}` for zsh, `\[...\]` for bash).
+  (`CHEVRON_SHELL` selects `%{...%}` for zsh, `\[...\]` for bash), and
+  the output boundary: `printable_styled` / `printable` spell out every
+  control character (C0, DEL, C1) except chevron's own SGR sequences.
+  Everything a segment interpolates is somebody else's text (directory
+  and branch names, version files, command output), so every line that
+  leaves the program goes through one of them (`segments/prompt.rs`,
+  the single-segment subcommands in `main.rs`, `chevron history`).
 
 Key design choices: git status via the `git2` crate (libgit2 bindings), never
 a `git` subprocess, for prompt latency; powerline arrow U+E0B0 separates
 segments; `tmux-title` emits tmux color codes (`#[fg=colourXX]`).
+
+No path chevron reads or writes is ever relative to the working directory:
+a directory named by an environment variable counts only when it is
+absolute (`config::env_dir`, `daemon::paths`). An empty `XDG_CONFIG_HOME`
+used to make the directory the shell stood in supply `config.toml`, and
+with it a `custom_command` to run.
+
+## Daemon lifecycle (src/daemon/lifecycle.rs, paths.rs)
+
+Each of these was a live failure (thirteen daemons that could not be
+stopped, history reset every few days) and is pinned by a test in
+`tests/cli.rs` that was verified to fail against the old code:
+
+- The runtime directory is not a safe place for anything that matters.
+  macOS deletes regular files in `/tmp` that went untouched for three
+  days (the lock file and pidfile qualified; the socket did not), systemd
+  removes `$XDG_RUNTIME_DIR` at the last logout. History, captured
+  output and the spool live in the state directory: `CHEVRON_STATE_DIR`,
+  else an explicit `CHEVRON_SOCKET_DIR` (so tests that isolate
+  themselves with it never write real state), else
+  `$XDG_STATE_HOME/chevron`, else `~/.local/state/chevron`. A database
+  found in the runtime directory is copied once (`VACUUM INTO`,
+  integrity-checked, renamed into place; the original stays).
+- The daemon renews its claim on every watchdog tick: it touches the lock
+  and pidfile, takes the lock again if the path names a new inode, and
+  steps down when the socket path no longer names its own socket.
+- Nothing the daemon does to itself goes through the socket PATH. A
+  displaced daemon that woke its accept loop by connecting to the path
+  woke its successor instead and could never exit; the loop now polls a
+  self-pipe. Exit cleanup removes the socket and pidfile only while they
+  are still this daemon's.
+- A client spawns a daemon only when `connect()` fails
+  (`client::Query::NoDaemon`), never because a live daemon had no answer
+  (a prompt outside any repository).
+- A lifecycle event is acknowledged only if it is queued ahead of
+  `Shutdown` (`state::Intake`); anything later gets `ERR` and the client
+  spools it. Acknowledged-then-dropped events are holes nothing replays.
+- The daemon detaches from whatever spawned it (cwd `/`, inherited
+  descriptors closed), and `chevron subscribe` exits when its shell is
+  gone (it checks its parent on every line; the daemon PINGs).
 
 ## zsh transient prompt (src/shell.rs)
 
@@ -156,6 +206,34 @@ verification):
   user's last background job, which the live-subscriber teardown then
   killed on the next `cd`. The substitution prints its own pid
   (`$sysparams[pid]`) and `exec`s the subscriber.
+- zsh: every hook starts with `setopt localoptions unset
+  nowarncreateglobal`. The hooks read state that is legitimately unset
+  between cycles and keep it in globals assigned inside functions; under
+  the user's `nounset` precmd aborted before rendering, under
+  `warn_create_global` it warned per variable per prompt.
+- zsh: chain to the previous accept-line through a widget of our own
+  (`_chevron_orig_accept_line`), bound once. `widgets[accept-line]`
+  names a FUNCTION and `zle <name>` runs a WIDGET: chaining by the
+  function's name printed "No such widget" on every Enter under any
+  plugin that wraps accept-line, and when the script was sourced twice.
+- bash: the whole script must PARSE under bash 3.2 (macOS `/bin/bash`);
+  one construct from a later bash aborts the eval and leaves no prompt.
+  `src/shell/live_regression_tests.rs` runs each test under every bash
+  it finds (`bashes()`).
+- bash: where PS0 cannot arm preexec (bash before 4.4; `promptvars`
+  off), `_chevron_late_arm` does, as the LAST statement of
+  `PROMPT_COMMAND` — armed earlier, the hooks after ours took the arm.
+  That path cannot emit OSC 133 C or see a line that is only a subshell.
+  A line that ran no DEBUG-visible command (subshell, function
+  definition) is recorded from the prompt hook, start and end together.
+- bash: a saved line is identified by its history number, captured
+  with `\!` while PS1 expands; an unsaved one is compared against
+  `$BASH_COMMAND` after expanding aliases the way bash did. Durations
+  need `EPOCHREALTIME` (bash 5); the clock is read last, after the
+  publish has forked.
+- fish: read `$status` in the first statement of the prompt function
+  (every statement resets it), and print no OSC 133 markers where fish
+  prints its own (`status test-feature mark-prompt`, fish 4.0).
 - bash: the DEBUG trap fires for every simple command, so preexec is
   gated on a one-shot flag armed from PS0 (expanded once per accepted
   line, in the current shell). The trap must not write to stdout (it
@@ -168,6 +246,23 @@ verification):
 ## Testing
 
 - Unit tests live inline; `tests/cli.rs` is `assert_cmd`-based CLI coverage.
+- No test may reach the developer's own daemon or state: `cmd()` in
+  `tests/cli.rs` sets `CHEVRON_NO_DAEMON=1` and a socket directory that
+  does not exist, `DaemonGuard::cmd()` opts back in against its own
+  temporary daemon, and `status_for_cwd` is compiled without its daemon
+  path under `cfg(test)`. Before this, prompt tests queried the real
+  `/tmp/chevrond-$UID` and spawned test binaries into it as daemons.
+- `chevron capture`: a child whose stdin is not a terminal inherits it
+  (nothing is pumped through the PTY, whose line discipline echoed and
+  interpreted it), and the PTY descriptors are close-on-exec — a child
+  holding the master of its own terminal never sees it hang up.
+- `capture` and `host` never make a blocking write towards the child's
+  PTY: the master is non-blocking and input that does not fit waits in
+  `pty::PendingInput` (flushed on `POLLOUT`, the terminal left unread
+  meanwhile). A blocking write of a paste larger than the PTY's input
+  queue deadlocked wrapper and child, the terminal left raw. Test it
+  with line-terminated input: the line discipline drops an unterminated
+  overflow instead of making the writer wait.
 - `tests/shell_pty.rs` is the PTY harness: it spawns a real interactive zsh
   in a pseudo-terminal with a hermetic `$HOME` and plays the terminal's role
   — a vt100 screen model interprets all output, and a responder answers DSR

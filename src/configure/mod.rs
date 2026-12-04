@@ -12,7 +12,6 @@ mod tui;
 mod writer;
 
 use std::env;
-use std::path::PathBuf;
 
 use answers::{AnswerSet, Preset};
 
@@ -45,15 +44,18 @@ pub fn run(args: &[String]) -> i32 {
     let shell = detect_shell();
     let snippet = emit::to_shell_snippet(&answers, &shell);
 
+    let Some(path) = crate::config::config_path() else {
+        eprintln!("chevron configure: no place for the config: set HOME or CHEVRON_CONFIG");
+        return 1;
+    };
     if opts.dry_run {
-        println!("# {}", config_path().display());
+        println!("# {}", path.display());
         println!("{toml}");
         println!("# Shell snippet for {shell}:");
         println!("{snippet}");
         return 0;
     }
 
-    let path = config_path();
     match writer::write_with_backup(&path, &toml) {
         Ok(res) => {
             if let Some(bak) = res.backed_up {
@@ -143,20 +145,6 @@ fn print_usage() {
 }
 
 // ── paths / shell detection ───────────────────────────────────────────────
-
-fn config_path() -> PathBuf {
-    if let Ok(path) = env::var("CHEVRON_CONFIG") {
-        return PathBuf::from(path);
-    }
-    let base = env::var("XDG_CONFIG_HOME").map_or_else(
-        |_| {
-            let home = env::var("HOME").unwrap_or_else(|_| String::from("."));
-            PathBuf::from(home).join(".config")
-        },
-        PathBuf::from,
-    );
-    base.join("chevron").join("config.toml")
-}
 
 fn detect_shell() -> String {
     let s = env::var("SHELL").unwrap_or_default();

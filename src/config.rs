@@ -187,7 +187,9 @@ impl Config {
     /// Prints to stderr and returns defaults if the file exists but is invalid.
     #[must_use]
     pub fn load() -> Self {
-        let path = config_path();
+        let Some(path) = config_path() else {
+            return Self::default();
+        };
         let Ok(contents) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
@@ -211,18 +213,27 @@ impl Config {
     }
 }
 
-pub(crate) fn config_path() -> PathBuf {
-    if let Ok(path) = std::env::var("CHEVRON_CONFIG") {
-        return PathBuf::from(path);
+/// Where the config file lives: `CHEVRON_CONFIG`, else `chevron/config.toml`
+/// under `$XDG_CONFIG_HOME`, else under `$HOME/.config`. `None` when
+/// neither names a directory — never a path relative to the working
+/// directory: an empty `XDG_CONFIG_HOME` (or no `HOME`) used to make
+/// whatever directory the shell stood in supply the config, and with it
+/// a `custom_command` to run on the next prompt.
+pub(crate) fn config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("CHEVRON_CONFIG") {
+        return Some(PathBuf::from(path));
     }
-    let base = std::env::var("XDG_CONFIG_HOME").map_or_else(
-        |_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| String::from("."));
-            PathBuf::from(home).join(".config")
-        },
-        PathBuf::from,
-    );
-    base.join("chevron").join("config.toml")
+    let base = env_dir("XDG_CONFIG_HOME").or_else(|| Some(env_dir("HOME")?.join(".config")))?;
+    Some(base.join("chevron").join("config.toml"))
+}
+
+/// The directory an environment variable names — when it is an absolute
+/// path, the only kind the XDG spec lets count. Empty and relative
+/// values resolve against the working directory and are ignored.
+pub(crate) fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
 }
 
 #[cfg(test)]

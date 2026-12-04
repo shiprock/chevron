@@ -12,7 +12,7 @@
 //! `daemon`-feature subcommand and `host` is its own feature, so at
 //! least one must be enabled for this module to be needed.
 
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// File descriptor of the PTY master, exposed to the SIGWINCH handler.
@@ -49,6 +49,18 @@ pub(crate) fn openpty_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let master = unsafe { OwnedFd::from_raw_fd(master) };
     // SAFETY: same.
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    // openpty hands out inheritable descriptors. The wrapped command
+    // gets the slave as its stdio (a dup, which is inheritable again);
+    // these two originals must not follow it across exec. A child that
+    // holds the master of its own terminal keeps that terminal alive:
+    // when the wrapper died with its window, the shell inside it never
+    // saw a hangup and ran on, orphaned, indefinitely.
+    for fd in [&master, &slave] {
+        // SAFETY: `fd` is a live descriptor we own.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     Ok((master, slave))
 }
 
@@ -189,6 +201,59 @@ pub(crate) fn install_sigwinch_handler() {
 /// Write all of `buf` to `fd`, retrying on EINTR and short writes.
 /// Returns Ok(()) on full success, Err otherwise (caller may drop
 /// the error if best-effort is fine).
+/// Terminal input on its way into the child's PTY.
+///
+/// A PTY queues only so much unread input. A blocking write of more — a
+/// paste while the child is busy — parks the wrapper inside `write`,
+/// where it no longer drains the child's output; the child then blocks
+/// on that output (the echo of the paste is enough to fill it) and the
+/// two wait on each other for good, the user's terminal left raw. So
+/// the master is non-blocking and what does not fit waits here. While
+/// anything waits, the caller's poll loop asks the master for `POLLOUT`
+/// and leaves further input in the terminal's own queue.
+#[derive(Default)]
+pub(crate) struct PendingInput(Vec<u8>);
+
+impl PendingInput {
+    /// For a master that [`set_nonblocking`] was applied to.
+    pub(crate) fn push(&mut self, master: RawFd, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+        self.flush(master);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Hand the PTY as much as it takes now.
+    pub(crate) fn flush(&mut self, master: RawFd) {
+        while !self.0.is_empty() {
+            // SAFETY: write from a buffer we own, for its length.
+            let n = unsafe { libc::write(master, self.0.as_ptr().cast(), self.0.len()) };
+            if let Ok(n @ 1..) = usize::try_from(n) {
+                self.0.drain(..n);
+                continue;
+            }
+            match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => return,
+                // The child's side is gone: nobody is left to read it.
+                _ => self.0.clear(),
+            }
+        }
+    }
+}
+
+pub(crate) fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: fcntl on a descriptor the caller owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn write_all(fd: RawFd, mut buf: &[u8]) -> std::io::Result<()> {
     while !buf.is_empty() {
         // SAFETY: write to a valid fd with a slice we own.

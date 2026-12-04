@@ -8,7 +8,7 @@
 //! whenever the machine was busy or the daemon wasn't up yet.
 //!
 //! The spool closes the gap. A failed publish writes the encoded request
-//! to `$socket_dir/spool/` as its own file (tmp + rename, so concurrent
+//! to `$state_dir/spool/` as its own file (tmp + rename, so concurrent
 //! shells never interleave and the daemon never reads a half-written
 //! entry); the daemon drains the directory at startup and on every
 //! watchdog tick. Replay is idempotent: `CMD_START` inserts with
@@ -122,8 +122,16 @@ pub fn has_spooled_start(event_id: &str) -> bool {
 /// wedge the drain forever.
 #[must_use]
 pub fn ingest(state_tx: &Sender<StateMsg>) -> usize {
+    ingest_from(&paths::spool_dir(), state_tx)
+}
+
+/// [`ingest`] for a spool at `dir` — the daemon also empties the one a
+/// chevron from before the state directory left in the runtime
+/// directory.
+#[must_use]
+pub fn ingest_from(dir: &std::path::Path, state_tx: &Sender<StateMsg>) -> usize {
     let mut sent = 0;
-    for path in entries(&paths::spool_dir()) {
+    for path in entries(dir) {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };

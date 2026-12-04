@@ -40,6 +40,9 @@ fn timeout_override_ms() -> Option<u64> {
         std::env::var("CHEVRON_DAEMON_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
+            // A zero socket timeout is an error to the OS, and every
+            // caller here reads an error as "no daemon".
+            .filter(|ms| *ms > 0)
     })
 }
 
@@ -47,25 +50,39 @@ fn query_timeout() -> Duration {
     timeout_override_ms().map_or(QUERY_TIMEOUT, Duration::from_millis)
 }
 
-/// Ask the running daemon for `cwd`'s status. Returns `None` for any
-/// failure so the caller can transparently degrade to inline compute.
-///
-/// Note: a `NONE` response from the daemon (no repo at this path) also
-/// returns `None`. The inline retry that follows will reach the same
-/// conclusion — accepting one extra ~50 µs `Repository::discover` keeps
-/// this function's contract single-meaning.
-#[must_use]
-pub fn try_query(cwd: &Path) -> Option<RepoStatus> {
-    let conn = UnixStream::connect(paths::socket_path()).ok()?;
-    conn.set_read_timeout(Some(query_timeout())).ok()?;
-    conn.set_write_timeout(Some(query_timeout())).ok()?;
+/// What asking the daemon for a status came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Query {
+    /// The daemon's answer.
+    Status(RepoStatus),
+    /// A daemon is listening but gave nothing to use: no repository at
+    /// the path, or a reply that was late or malformed. The caller
+    /// computes inline and reaches the same conclusion.
+    Miss,
+    /// Nothing accepted the connection — the one outcome that calls for
+    /// starting a daemon.
+    NoDaemon,
+}
 
-    let mut reader = BufReader::new(&conn);
+/// Ask the running daemon for `cwd`'s status.
+#[must_use]
+pub fn try_query(cwd: &Path) -> Query {
+    let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
+        return Query::NoDaemon;
+    };
+    query(&conn, cwd, query_timeout()).map_or(Query::Miss, Query::Status)
+}
+
+fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus> {
+    conn.set_read_timeout(Some(timeout)).ok()?;
+    conn.set_write_timeout(Some(timeout)).ok()?;
+
+    let mut reader = BufReader::new(conn);
     let mut line = String::new();
 
     // HELLO handshake.
     write_line(
-        &conn,
+        conn,
         &proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION)),
     )
     .ok()?;
@@ -78,7 +95,7 @@ pub fn try_query(cwd: &Path) -> Option<RepoStatus> {
     // STATUS request.
     line.clear();
     write_line(
-        &conn,
+        conn,
         &proto::encode_request(&proto::Request::Status(cwd.to_path_buf())),
     )
     .ok()?;
@@ -366,31 +383,7 @@ mod tests {
     /// Like [`try_query`] but with [`TEST_TIMEOUT`].
     fn try_query_patient(cwd: &Path) -> Option<RepoStatus> {
         let conn = UnixStream::connect(paths::socket_path()).ok()?;
-        conn.set_read_timeout(Some(TEST_TIMEOUT)).ok()?;
-        conn.set_write_timeout(Some(TEST_TIMEOUT)).ok()?;
-        let mut reader = BufReader::new(&conn);
-        let mut line = String::new();
-        write_line(
-            &conn,
-            &proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION)),
-        )
-        .ok()?;
-        reader.read_line(&mut line).ok()?;
-        match proto::decode_response(&line).ok()? {
-            proto::Response::Hello(v) if v == proto::PROTO_VERSION => {}
-            _ => return None,
-        }
-        line.clear();
-        write_line(
-            &conn,
-            &proto::encode_request(&proto::Request::Status(cwd.to_path_buf())),
-        )
-        .ok()?;
-        reader.read_line(&mut line).ok()?;
-        match proto::decode_response(&line).ok()? {
-            proto::Response::Status(Some(s)) => Some(s),
-            _ => None,
-        }
+        query(&conn, cwd, TEST_TIMEOUT)
     }
 
     /// Like [`try_publish_event`] but with [`TEST_TIMEOUT`].
@@ -455,10 +448,10 @@ mod tests {
 
     #[test]
     #[serial]
-    fn try_query_returns_none_when_no_daemon() {
+    fn try_query_reports_no_daemon_when_nothing_listens() {
         let dir = TempDir::new().unwrap();
         unsafe { std::env::set_var("CHEVRON_SOCKET_DIR", dir.path()) };
-        assert!(try_query(dir.path()).is_none());
+        assert_eq!(try_query(dir.path()), Query::NoDaemon);
         unsafe { std::env::remove_var("CHEVRON_SOCKET_DIR") };
     }
 
@@ -477,10 +470,15 @@ mod tests {
 
     #[test]
     #[serial]
-    fn try_query_returns_none_for_non_repo_path() {
+    fn try_query_for_a_non_repo_path_is_a_miss_not_a_missing_daemon() {
+        // The daemon answered: it is there, and must not be taken for
+        // absent — that used to trigger a spawn attempt on every prompt
+        // outside a repository.
         let _dir = spawn_daemon();
         let other = TempDir::new().unwrap();
-        assert!(try_query(other.path()).is_none());
+        let conn = UnixStream::connect(paths::socket_path()).unwrap();
+        assert_eq!(query(&conn, other.path(), TEST_TIMEOUT), None);
+        assert_ne!(try_query(other.path()), Query::NoDaemon);
         unsafe { std::env::remove_var("CHEVRON_SOCKET_DIR") };
     }
 

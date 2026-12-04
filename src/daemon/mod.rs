@@ -66,15 +66,23 @@ use crate::segments::git::RepoStatus;
 #[must_use]
 pub fn status_for_cwd(cwd: &Path) -> Option<RepoStatus> {
     let canon = cwd.canonicalize().ok()?;
-    #[cfg(feature = "daemon")]
+    // Not in this crate's unit tests: they run in the developer's own
+    // environment, where this would query — or spawn the test binary
+    // as — the machine's real daemon.
+    #[cfg(all(feature = "daemon", not(test)))]
     if std::env::var_os("CHEVRON_NO_DAEMON").is_none() {
-        if let Some(s) = client::try_query(&canon) {
-            return Some(s);
+        match client::try_query(&canon) {
+            client::Query::Status(s) => return Some(s),
+            // A daemon is there; it just had nothing for this path.
+            client::Query::Miss => {}
+            // Inline-compute below to give the current prompt a result,
+            // and kick off a detached daemon spawn so the *next* prompt
+            // is served from cache. Best-effort, non-blocking. Only
+            // here: spawning after a mere miss made every prompt
+            // outside a repository take the daemon lock, and start a
+            // second daemon the moment the lock file had been purged.
+            client::Query::NoDaemon => client::try_spawn_async(),
         }
-        // Miss. Inline-compute below to give the current prompt a result,
-        // and kick off a detached daemon spawn so the *next* prompt is
-        // served from cache. Best-effort, non-blocking.
-        client::try_spawn_async();
     }
     let mut repo = git2::Repository::discover(&canon).ok()?;
     Some(RepoStatus::compute(&mut repo))

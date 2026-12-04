@@ -14,8 +14,19 @@ use predicates::prelude::*;
 use std::process::Command;
 use tempfile::TempDir;
 
+/// A chevron Command that cannot reach the developer's own daemon or
+/// history. Without this a plain `chevron git` in a test queried the
+/// real chevrond — or, with none running, spawned this debug build as
+/// the machine's daemon, which then served every prompt and outlived
+/// the test run by its idle timeout. Tests that are about the daemon
+/// opt back in: `DaemonGuard::cmd`, or `env_remove("CHEVRON_NO_DAEMON")`
+/// together with a socket dir of their own.
 fn cmd() -> Command {
-    Command::cargo_bin("chevron").unwrap()
+    let mut c = Command::cargo_bin("chevron").unwrap();
+    c.env("CHEVRON_NO_DAEMON", "1")
+        .env("CHEVRON_SOCKET_DIR", "/nonexistent/chevron-tests")
+        .env_remove("CHEVRON_STATE_DIR");
+    c
 }
 
 /// Init a bare-minimum git repo with one empty commit so git operations work.
@@ -751,6 +762,142 @@ fn non_utf8_arguments_do_not_panic() {
     assert!(!stderr.contains("panicked"), "stderr: {stderr}");
 }
 
+/// The names chevron shows are not chevron's: a directory, a branch, a
+/// profile. Their control characters must arrive spelled out. Printed
+/// raw, a directory named `ESC ] 0 ; ... BEL` retitled the window and
+/// `ESC [ 6 n` had the terminal type its answer into the command line,
+/// every time the prompt drew.
+#[test]
+fn control_characters_in_names_reach_no_terminal() {
+    /// Control characters in `out` other than the colour changes
+    /// chevron emits itself (`ESC [ parameters m`) and `allowed`.
+    fn stray_controls(out: &[u8], allowed: &[char]) -> Vec<char> {
+        let text = String::from_utf8_lossy(out);
+        let mut rest = &*text;
+        let mut found = Vec::new();
+        while let Some(c) = rest.chars().next() {
+            let colour = rest.strip_prefix("\x1b[").and_then(|body| {
+                let params = body
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || *b == b';')
+                    .count();
+                body[params..].starts_with('m').then_some(2 + params + 1)
+            });
+            if colour.is_none() && c.is_control() && !allowed.contains(&c) {
+                found.push(c);
+            }
+            rest = &rest[colour.unwrap_or(c.len_utf8())..];
+        }
+        found
+    }
+
+    let hostile = "a\x1b]0;PWNED\x07b\x1b[2Jc\x1b[6nd\u{9b}31me";
+    let home = TempDir::new().unwrap();
+    let dir = home.path().join(hostile);
+    std::fs::create_dir(&dir).unwrap();
+    init_repo(&dir);
+    {
+        // git itself refuses the C0 range in a ref name, not C1.
+        let repo = Repository::open(&dir).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("br\u{9b}2JANCH", &head, false).unwrap();
+        repo.set_head("refs/heads/br\u{9b}2JANCH").unwrap();
+    }
+    let run = |args: &[&str], shell: &str| {
+        let out = cmd()
+            .args(args)
+            .current_dir(&dir)
+            .env("HOME", home.path())
+            .env("CHEVRON_CONFIG", home.path().join("no-config.toml"))
+            .env("CHEVRON_SHELL", shell)
+            .env("TMUX", "/tmp/tmux-test,1,0")
+            .env("AWS_PROFILE", hostile)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out.stdout
+    };
+
+    for shell in ["zsh", "bash", "fish"] {
+        let out = run(&["prompt", "200", "0", "0", "0"], shell);
+        // One newline: between the prompt and the tmux title. The
+        // bytes 1 and 2 are bash's own width markers.
+        let allowed: &[char] = if shell == "bash" {
+            &['\n', '\x01', '\x02']
+        } else {
+            &['\n']
+        };
+        assert_eq!(stray_controls(&out, allowed), [], "{shell} prompt");
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(text.matches('\n').count(), 1, "{shell}: {text:?}");
+        // Still shown, spelled out, on both lines.
+        let (prompt, title) = text.split_once('\n').unwrap();
+        for line in [prompt, title] {
+            assert!(line.contains("\\u{1b}]0;PWNED\\u{7}b"), "{shell}: {line:?}");
+            assert!(line.contains("br\\u{9b}2JANCH"), "{shell}: {line:?}");
+        }
+    }
+    for args in [&["path", "200"][..], &["git"], &["aws"], &["tmux-title"]] {
+        let out = run(args, "");
+        assert_eq!(stray_controls(&out, &['\n']), [], "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out).contains("\\u{"),
+            "fixture: {args:?} shows none of the names: {out:?}"
+        );
+    }
+}
+
+/// The config file is the user's own — never one found relative to the
+/// working directory. With `XDG_CONFIG_HOME` empty or relative, or
+/// `HOME` unset, the path used to resolve against wherever the shell
+/// stood: a cloned repository carrying `chevron/config.toml` got its
+/// `custom_command` run by the next prompt.
+#[test]
+fn config_is_never_loaded_from_the_working_directory() {
+    let dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let marker = dir.path().join("ran");
+    let config = format!(
+        "[segments]\norder = [\"path\", \"custom_command\", \"character\"]\n\n\
+         [segment.custom_command]\ncommand = \"echo owned; touch '{}'\"\n",
+        marker.display()
+    );
+    for sub in ["chevron", ".config/chevron"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        std::fs::write(dir.path().join(sub).join("config.toml"), &config).unwrap();
+    }
+    let prompt = |env: &[(&str, Option<&str>)]| {
+        let mut c = cmd();
+        c.args(["prompt", "20", "0", "0", "0"])
+            .current_dir(dir.path())
+            .env("HOME", home.path())
+            .env_remove("CHEVRON_CONFIG")
+            .env_remove("XDG_CONFIG_HOME");
+        for (k, v) in env {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
+        String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+    };
+    for env in [
+        &[("XDG_CONFIG_HOME", Some(""))][..],
+        &[("XDG_CONFIG_HOME", Some(".config"))],
+        &[("XDG_CONFIG_HOME", Some("")), ("HOME", None)],
+        &[("HOME", None)],
+        &[("HOME", Some(""))],
+    ] {
+        let out = prompt(env);
+        assert!(!out.contains("owned"), "{env:?}: {out}");
+        assert!(!marker.exists(), "{env:?}: the directory's command ran");
+    }
+    // The fixture does work as a config when it is asked for.
+    let asked = dir.path().join("chevron/config.toml");
+    let out = prompt(&[("CHEVRON_CONFIG", asked.to_str())]);
+    assert!(out.contains("owned"), "fixture: {out}");
+}
+
 // ── event (chevron-1yn Phase 1) ──────────────────────────────────────────────
 
 #[test]
@@ -776,6 +923,7 @@ fn event_cmd_start_prints_ulid_even_without_daemon() {
     let out = cmd()
         .args(["event", "cmd-start", "sess-abc", "/tmp", "ls"])
         .env("CHEVRON_SOCKET_DIR", tmp.path())
+        .env_remove("CHEVRON_NO_DAEMON")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -791,6 +939,7 @@ fn event_cmd_end_exits_success_without_daemon() {
     cmd()
         .args(["event", "cmd-end", "some-id", "0", "100"])
         .env("CHEVRON_SOCKET_DIR", tmp.path())
+        .env_remove("CHEVRON_NO_DAEMON")
         .assert()
         .success();
 }
@@ -915,6 +1064,7 @@ impl DaemonGuard {
     /// These tests assert on DELIVERY, so they opt into reliability.
     fn cmd(&self) -> Command {
         let mut c = cmd();
+        c.env_remove("CHEVRON_NO_DAEMON");
         c.env("CHEVRON_SOCKET_DIR", self.socket_dir());
         c.env("CHEVRON_DAEMON_TIMEOUT_MS", "2000");
         c
@@ -1222,6 +1372,549 @@ fn daemon_idle_exit_waits_for_attached_subscribers() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     panic!("daemon did not retire after the last subscriber left");
+}
+
+/// Poll `done` until it holds; panic naming `what` after `secs`.
+fn wait_until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out after {secs}s waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A second `chevron daemon serve` over `dir`, as a prompt would spawn
+/// it. Kill-on-drop.
+fn serve_in(dir: &std::path::Path) -> KillOnDrop {
+    KillOnDrop(
+        std::process::Command::cargo_bin("chevron")
+            .unwrap()
+            .args(["daemon", "serve"])
+            .env("CHEVRON_SOCKET_DIR", dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+fn pidfile(dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("chevrond.pid"))
+        .ok()
+        .map(|p| p.trim().to_string())
+}
+
+/// What macOS does to the default runtime directory: it deletes regular
+/// files in /tmp that sat untouched for three days — the lock file was
+/// never touched after creation. Then put a second daemon on the path,
+/// as the next prompt used to. Returns the successor and its pid.
+fn displace(daemon: &DaemonGuard) -> (KillOnDrop, String) {
+    let dir = daemon.socket_dir();
+    let first = pidfile(dir).unwrap();
+    std::fs::remove_file(dir.join("chevrond.lock")).unwrap();
+    let successor = serve_in(dir);
+    wait_until("the second daemon to take the path over", 5, || {
+        pidfile(dir).is_some_and(|p| p != first)
+    });
+    let second = pidfile(dir).unwrap();
+    (successor, second)
+}
+
+/// The successor of a displaced daemon is still the one that owns the
+/// path: its pidfile and socket are there and it answers.
+fn assert_serving(daemon: &DaemonGuard, pid: &str) {
+    assert_eq!(pidfile(daemon.socket_dir()).as_deref(), Some(pid));
+    assert!(daemon.socket_dir().join("chevrond.sock").exists());
+    let out = daemon.cmd().args(["daemon", "version"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("chevron daemon:") && !stdout.contains("not running"),
+        "successor does not answer: {stdout}"
+    );
+}
+
+/// A daemon whose socket path a second daemon re-bound woke its accept
+/// loop by connecting to that path — reaching the OTHER daemon. It then
+/// sat in accept for good, deaf to every later signal (thirteen such
+/// daemons, the oldest five months old, were found on one machine, each
+/// holding an unlinked history database). SIGTERM must end it, and its
+/// exit must leave the successor's socket and pidfile alone.
+#[test]
+fn displaced_daemon_exits_on_sigterm_and_spares_its_successor() {
+    let mut daemon = DaemonGuard::start();
+    let first = pidfile(daemon.socket_dir()).unwrap();
+    let (_successor, second) = displace(&daemon);
+
+    std::process::Command::new("kill")
+        .arg(&first)
+        .status()
+        .expect("spawn kill");
+    let child = daemon.child.as_mut().unwrap();
+    wait_until("the displaced daemon to exit on SIGTERM", 5, || {
+        child.try_wait().unwrap().is_some()
+    });
+    assert_serving(&daemon, &second);
+}
+
+/// Nobody signals a displaced daemon — nothing can find it. It has to
+/// notice by itself that the socket path stopped being its own, and
+/// retire even though a subscriber is still attached (an attached
+/// subscriber is what keeps a daemon from idling out).
+#[test]
+fn displaced_daemon_steps_down_by_itself() {
+    // The timeout only sets the watchdog's pace (a quarter of it); the
+    // subscriber keeps idle retirement out of the picture.
+    let mut daemon = DaemonGuard::start_with_env(&[("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "2000")]);
+    let _sub = KillOnDrop(
+        daemon
+            .cmd()
+            .arg("subscribe")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let (_successor, second) = displace(&daemon);
+
+    let child = daemon.child.as_mut().unwrap();
+    wait_until("the displaced daemon to step down", 10, || {
+        child.try_wait().unwrap().is_some()
+    });
+    assert_serving(&daemon, &second);
+}
+
+/// The flock on a deleted lock file excludes nobody. The daemon must
+/// lock the path again, so that a later spawn attempt still finds the
+/// directory taken instead of starting a second daemon over the first.
+#[test]
+fn daemon_locks_the_path_again_after_its_lock_file_was_deleted() {
+    let daemon = DaemonGuard::start_with_env(&[("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "2000")]);
+    let _sub = KillOnDrop(
+        daemon
+            .cmd()
+            .arg("subscribe")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let dir = daemon.socket_dir();
+    let first = pidfile(dir).unwrap();
+    let lock = dir.join("chevrond.lock");
+    std::fs::remove_file(&lock).unwrap();
+    wait_until("the daemon to lock the path again", 10, || lock.exists());
+
+    let mut second = serve_in(dir);
+    wait_until("the second daemon to find the lock held", 10, || {
+        second.0.try_wait().unwrap().is_some()
+    });
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut second.0.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(
+        stderr.contains("already holds the lock"),
+        "stderr: {stderr}"
+    );
+    assert_serving(&daemon, &first);
+}
+
+/// A prompt outside a git repository gets "no repository" from the
+/// daemon. That is an answer, not a missing daemon — yet every such
+/// prompt went on to take the daemon lock and try a spawn, which with
+/// the lock file purged started a second daemon over the live one.
+#[test]
+fn prompt_outside_a_repository_does_not_try_to_spawn_over_a_live_daemon() {
+    let daemon = DaemonGuard::start();
+    let dir = daemon.socket_dir();
+    let first = pidfile(dir).unwrap();
+    let lock = dir.join("chevrond.lock");
+    std::fs::remove_file(&lock).unwrap();
+
+    let elsewhere = TempDir::new().unwrap();
+    daemon
+        .cmd()
+        .arg("git")
+        .current_dir(elsewhere.path())
+        .assert()
+        .success();
+    // A spawn attempt takes the lock first, which re-creates the file.
+    assert!(!lock.exists(), "the prompt went for the daemon lock");
+    assert_serving(&daemon, &first);
+}
+
+/// A zero socket timeout is an error to the OS; the override used to
+/// pass it through, and every client then reported "no daemon".
+#[test]
+fn zero_daemon_timeout_override_does_not_disable_the_daemon() {
+    let daemon = DaemonGuard::start();
+    let out = daemon
+        .cmd()
+        .env("CHEVRON_DAEMON_TIMEOUT_MS", "0")
+        .args(["daemon", "version"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("not running"), "{stdout}");
+}
+
+/// An acknowledged event is a recorded event: the client spools only
+/// what was NOT acknowledged. Yet the daemon went on acknowledging while
+/// it shut down — the queue behind the acknowledgement accepts sends
+/// for some milliseconds after anyone last read from it — and every
+/// SIGTERM under load lost a handful of commands nobody would replay.
+#[test]
+fn events_acknowledged_during_shutdown_are_recorded() {
+    use chevron::daemon::proto::{self, CmdStartEvent, Request, Response};
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    /// Publish command starts over one connection until the daemon
+    /// stops acknowledging; return the ids it did acknowledge.
+    fn publish_until_refused(sock: &std::path::Path, tag: usize) -> Vec<String> {
+        let mut acked = Vec::new();
+        let mut conn = UnixStream::connect(sock).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
+        let mut line = String::new();
+        let hello = proto::encode_request(&Request::Hello(proto::PROTO_VERSION));
+        if writeln!(conn, "{hello}").is_err() || reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return acked;
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for n in 0.. {
+            assert!(Instant::now() < deadline, "daemon never shut down");
+            let id = format!("EVT{tag}N{n:06}");
+            let event = Request::CmdStart(CmdStartEvent {
+                id: id.clone(),
+                session_id: "sess-shutdown".into(),
+                hostname: "host".into(),
+                cwd: "/tmp".into(),
+                cmd: "true".into(),
+                started_at_ms: 1,
+            });
+            line.clear();
+            if writeln!(conn, "{}", proto::encode_request(&event)).is_err()
+                || reader.read_line(&mut line).unwrap_or(0) == 0
+            {
+                break;
+            }
+            match proto::decode_response(&line) {
+                Ok(Response::Ack) => acked.push(id),
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        acked
+    }
+
+    for trial in 0..4 {
+        let mut daemon = DaemonGuard::start();
+        let sock = daemon.socket_dir().join("chevrond.sock");
+        let db_path = daemon.socket_dir().join("commands.db");
+        let pid = pidfile(daemon.socket_dir()).unwrap();
+        let publishers: Vec<_> = (0..4)
+            .map(|tag| {
+                let sock = sock.clone();
+                std::thread::spawn(move || publish_until_refused(&sock, tag))
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(150));
+        std::process::Command::new("kill")
+            .arg(&pid)
+            .status()
+            .expect("spawn kill");
+        let acked: Vec<String> = publishers
+            .into_iter()
+            .flat_map(|p| p.join().unwrap())
+            .collect();
+        let child = daemon.child.as_mut().unwrap();
+        wait_until("the daemon to exit", 10, || {
+            child.try_wait().unwrap().is_some()
+        });
+        assert!(acked.len() > 20, "fixture: only {} events", acked.len());
+
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let recorded: std::collections::HashSet<String> = db
+            .prepare("SELECT id FROM commands")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let lost: Vec<_> = acked.iter().filter(|id| !recorded.contains(*id)).collect();
+        assert!(
+            lost.is_empty(),
+            "trial {trial}: {} of {} acknowledged events were never recorded: {lost:?}",
+            lost.len(),
+            acked.len()
+        );
+    }
+}
+
+/// Stops the daemon serving `0` when dropped — for daemons the code
+/// under test spawned itself, which no `Child` handle owns.
+struct StopOnDrop<'a>(&'a std::path::Path);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = std::process::Command::cargo_bin("chevron")
+            .unwrap()
+            .args(["daemon", "stop"])
+            .env("CHEVRON_SOCKET_DIR", self.0)
+            .output();
+    }
+}
+
+/// Working directory of process `pid`, where the platform lets us ask.
+fn cwd_of(pid: &str) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+        return Some(p);
+    }
+    let out = std::process::Command::new("lsof")
+        .args(["-a", "-p", pid, "-d", "cwd", "-Fn"])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix('n').map(std::path::PathBuf::from))
+}
+
+/// The daemon a prompt spawns outlives that prompt's shell by days. It
+/// used to keep the shell's working directory (pinning the volume
+/// against unmounting) and every descriptor the shell left inheritable
+/// — among them the read end of the live-prompt pipe, so the helper
+/// writing into it never saw the shell die.
+#[test]
+fn spawned_daemon_lets_go_of_its_spawners_descriptors_and_directory() {
+    use std::os::unix::process::CommandExt as _;
+
+    let _serial = DAEMON_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = TempDir::new().unwrap();
+    let _stop = StopOnDrop(dir.path());
+    let from = TempDir::new().unwrap();
+    let (mut ours, theirs) = std::io::pipe().unwrap();
+    let fd = theirs.as_raw_fd();
+
+    let mut prompt = cmd();
+    prompt
+        .arg("git")
+        .current_dir(from.path())
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .env_remove("CHEVRON_NO_DAEMON");
+    // Inheritable in that one child only: any other child this test
+    // binary forks meanwhile must not hold the pipe open too.
+    // SAFETY: fcntl is async-signal-safe; `fd` stays open in the parent
+    // until after the spawn.
+    unsafe {
+        prompt.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    prompt.assert().success();
+    drop(theirs);
+
+    wait_until("the prompt's daemon to come up", 10, || {
+        pidfile(dir.path()).is_some()
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1];
+        let _ = tx.send(ours.read(&mut buf));
+    });
+    let read = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(
+        matches!(read, Ok(Ok(0))),
+        "the daemon still holds a descriptor it inherited: {read:?}"
+    );
+
+    let pid = pidfile(dir.path()).unwrap();
+    match cwd_of(&pid) {
+        Some(cwd) => assert_eq!(cwd, std::path::Path::new("/"), "daemon cwd"),
+        None => eprintln!("SKIPPED: cannot read the daemon's cwd here (no /proc, no lsof)"),
+    }
+}
+
+/// One command, start to finish, through `daemon`'s socket: an event
+/// for every subscriber without a filter.
+fn publish_a_command(daemon: &DaemonGuard) {
+    let start = daemon
+        .cmd()
+        .args(["event", "cmd-start", "sess", "/tmp", "true"])
+        .output()
+        .unwrap();
+    let id = String::from_utf8(start.stdout).unwrap();
+    daemon
+        .cmd()
+        .args(["event", "cmd-end", id.trim(), "0", "1"])
+        .output()
+        .unwrap();
+}
+
+/// The shell runs `chevron subscribe` outside its job table and in a
+/// process group of its own, so nothing signals the helper when the
+/// shell is killed — and with no event to relay it never writes, so it
+/// never met a closed pipe either. Helpers were found alive months
+/// after their shells, each pinning the daemon against retirement.
+#[test]
+fn subscribe_exits_once_its_shell_is_gone() {
+    let daemon = DaemonGuard::start();
+    // The "shell": starts the helper, then gets killed. The helper's
+    // stdout is a pipe this test keeps open, so its writes never fail.
+    let mut shell = std::process::Command::new("sh")
+        .args(["-c", r#""$0" subscribe & echo $!; exec sleep 60"#])
+        .arg(assert_cmd::cargo::cargo_bin("chevron"))
+        .env("CHEVRON_SOCKET_DIR", daemon.socket_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = shell.stdout.take().unwrap();
+    let fd = stdout.as_raw_fd();
+    let mut out = std::io::BufReader::new(stdout);
+    let mut helper = String::new();
+    out.read_line(&mut helper).unwrap();
+    let helper: libc::pid_t = helper.trim().parse().unwrap();
+    // SAFETY: signal 0 only probes for the process's existence.
+    let alive = || unsafe { libc::kill(helper, 0) } == 0;
+
+    // Up and relaying before the shell goes: an event comes through.
+    wait_until("the helper to relay an event", 10, || {
+        publish_a_command(&daemon);
+        let mut probe = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd; `fd` is open for as long as `out`.
+        unsafe { libc::poll(&raw mut probe, 1, 100) == 1 }
+    });
+    assert!(alive(), "helper exited with its shell still there");
+
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+
+    let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_until("the orphaned helper to exit", 10, || {
+            publish_a_command(&daemon);
+            !alive()
+        });
+    }));
+    if gone.is_err() {
+        // SAFETY: the helper is still ours to clean up.
+        unsafe { libc::kill(helper, libc::SIGKILL) };
+        panic!("the helper outlived its shell");
+    }
+}
+
+/// History must not live where the system purges: macOS ages files out
+/// of /tmp, systemd removes the runtime directory at the last logout.
+/// With a state directory, what was recorded survives the loss of
+/// everything in the runtime directory.
+#[test]
+fn history_survives_the_loss_of_the_runtime_directory() {
+    let state = TempDir::new().unwrap();
+    let state_dir = state.path().to_str().unwrap();
+    let daemon =
+        DaemonGuard::start_customized(TempDir::new().unwrap(), &[("CHEVRON_STATE_DIR", state_dir)]);
+    let start = daemon
+        .cmd()
+        .env("CHEVRON_STATE_DIR", state_dir)
+        .args(["event", "cmd-start", "sess-keep", "/tmp", "make", "dinner"])
+        .output()
+        .unwrap();
+    let id = String::from_utf8(start.stdout).unwrap().trim().to_string();
+    daemon
+        .cmd()
+        .env("CHEVRON_STATE_DIR", state_dir)
+        .args(["event", "cmd-end", &id, "0", "5"])
+        .assert()
+        .success();
+    let db = state.path().join("commands.db");
+    wait_until(
+        "the command to be recorded in the state directory",
+        10,
+        || {
+            rusqlite::Connection::open(&db).is_ok_and(|c| {
+                c.query_row(
+                    "SELECT 1 FROM commands WHERE id = ?1 AND finished_at IS NOT NULL",
+                    [&id],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            })
+        },
+    );
+    // Stops the daemon; its runtime directory goes with the guard.
+    drop(daemon);
+
+    let runtime = TempDir::new().unwrap();
+    cmd()
+        .arg("history")
+        .env("CHEVRON_SOCKET_DIR", runtime.path())
+        .env("CHEVRON_STATE_DIR", state_dir)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("make dinner"));
+}
+
+/// The first daemon that knows the state directory takes along what a
+/// chevron from before it left in the runtime directory: the history
+/// database (copied, the original left alone) and events still spooled.
+#[test]
+fn history_and_spool_in_the_runtime_directory_move_to_the_state_directory() {
+    let runtime = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let state_dir = state.path().to_str().unwrap().to_string();
+    seed_commands_db(runtime.path());
+    let start = cmd()
+        .args([
+            "event",
+            "cmd-start",
+            "sess-old",
+            "/tmp",
+            "spooled",
+            "before",
+        ])
+        .env("CHEVRON_SOCKET_DIR", runtime.path())
+        .env_remove("CHEVRON_NO_DAEMON")
+        .output()
+        .unwrap();
+    assert!(start.status.success());
+    assert_eq!(
+        std::fs::read_dir(runtime.path().join("spool"))
+            .unwrap()
+            .count(),
+        1,
+        "fixture: the event should sit in the old spool"
+    );
+    let legacy = runtime.path().join("commands.db");
+
+    let daemon = DaemonGuard::start_customized(runtime, &[("CHEVRON_STATE_DIR", &state_dir)]);
+    let listing = || {
+        let out = daemon
+            .cmd()
+            .arg("history")
+            .env("CHEVRON_STATE_DIR", &state_dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    wait_until("the old spool entry to be recorded", 10, || {
+        listing().contains("spooled before")
+    });
+    assert!(listing().contains("cargo check"), "imported rows missing");
+    assert!(state.path().join("commands.db").exists());
+    assert!(legacy.exists(), "the original database must be left alone");
 }
 
 /// The durability net end to end: events published with NO daemon
@@ -1917,6 +2610,7 @@ fn capture_publishes_lifecycle_when_daemon_handshake_is_slow() {
     let out = cmd()
         .args(["capture", "echo", "slow-daemon"])
         .env("CHEVRON_SOCKET_DIR", dir.path())
+        .env_remove("CHEVRON_NO_DAEMON")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -1982,12 +2676,12 @@ fn capture_runs_command_and_creates_output_file() {
             )
         });
     assert_eq!(cmd_text, "echo phase-4-echo-test");
-    // Echo's output is "phase-4-echo-test\r\n" (18 bytes after PTY
-    // adds \r). Allow some slack for terminal noise.
-    assert!(
-        (17..=32).contains(&output_bytes),
-        "unexpected output_bytes: {output_bytes}"
-    );
+    // Echo's output is "phase-4-echo-test\r\n" (the PTY adds the \r)
+    // and nothing else: the slack once allowed here "for terminal
+    // noise" hid four junk bytes capture itself put into every run
+    // whose stdin was not a terminal.
+    assert_eq!(output_bytes, 19);
+    assert_eq!(out.stdout, b"phase-4-echo-test\r\n");
     assert_eq!(output_truncated, 0);
 
     // Look up the id and verify the file exists.
@@ -2421,6 +3115,76 @@ fn doctor_locale_check_honors_lc_ctype() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "exit: {:?}\n{stdout}", out.status);
     assert!(stdout.contains("en_US.UTF-8"), "stdout: {stdout}");
+}
+
+/// The wrapped command must get its terminal as stdio and nothing
+/// else. It used to inherit the PTY master too (and a spare slave):
+/// a process that holds the master of its own terminal never sees that
+/// terminal hang up, so closing the window killed the wrapper and left
+/// the shell inside running for good.
+#[test]
+fn capture_passes_no_pty_descriptors_on_to_the_command() {
+    // What the command sees open beyond stdio; `[` is a builtin, so
+    // /dev/fd is the shell's own table.
+    let probe =
+        "for fd in 3 4 5 6 7 8 9; do [ -e /dev/fd/$fd ] && echo open:$fd; done; echo probed";
+    let dir = TempDir::new().unwrap();
+    let direct = std::process::Command::new("sh")
+        .args(["-c", probe])
+        .output()
+        .unwrap();
+    let captured = cmd()
+        .args(["capture", "sh", "-c", probe])
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(captured.status.success(), "{captured:?}");
+    let lines = |out: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(out)
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .collect()
+    };
+    assert!(lines(&direct.stdout).contains(&"probed".to_string()));
+    assert_eq!(lines(&captured.stdout), lines(&direct.stdout));
+}
+
+/// Input that is not a terminal is the command's own to read, byte for
+/// byte. Pumped through the PTY it was echoed into the output and met
+/// the line discipline on the way: this 0x03 killed `cat` like a typed
+/// ^C, the bare CR arrived as a newline, and the unfinished last line
+/// never ended (EOF could only be "typed" as ^D, which just flushes a
+/// line that has text on it).
+#[test]
+fn capture_leaves_piped_input_to_the_command() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let dir = TempDir::new().unwrap();
+    let mut child = KillOnDrop(
+        cmd()
+            .args(["capture", "cat"])
+            .env("CHEVRON_SOCKET_DIR", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let input = b"one\rtwo\x03three";
+    child.0.stdin.take().unwrap().write_all(input).unwrap(); // dropped: EOF
+    wait_until("`capture cat` to finish", 10, || {
+        child.0.try_wait().unwrap().is_some()
+    });
+    assert!(child.0.wait().unwrap().success());
+    let mut stdout = Vec::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&stdout), "one\rtwo\u{3}three");
 }
 
 /// Piped stdin that reaches EOF must be passed on to the child: `cat`

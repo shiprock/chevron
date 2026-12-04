@@ -30,12 +30,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
+use super::paths;
 use super::proto::{CmdEndEvent, CmdStartEvent, EventPayload};
 use crate::segments::git::RepoStatus;
 
@@ -718,6 +720,38 @@ pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>
     Ok((tx, handle))
 }
 
+/// Gate in front of the actor's queue for messages whose sender makes a
+/// promise about them: a lifecycle event is acknowledged to its client
+/// (which then does not spool it), a spool entry is unlinked. The queue
+/// itself cannot refuse — a send succeeds for as long as the receiver
+/// exists, which is some milliseconds longer than the actor reads from
+/// it — so events acknowledged while the daemon went down were recorded
+/// nowhere. Shutdown closes the gate first: whatever was accepted is
+/// then in the queue ahead of [`StateMsg::Shutdown`].
+#[derive(Default)]
+pub struct Intake {
+    closed: RwLock<bool>,
+}
+
+impl Intake {
+    /// Queue `msg`. `false`: the actor will not see it.
+    pub fn send(&self, tx: &Sender<StateMsg>, msg: StateMsg) -> bool {
+        self.while_open(|| tx.send(msg).is_ok()) == Some(true)
+    }
+
+    /// Run `f` unless the gate is closed; [`Intake::close`] waits for it.
+    pub fn while_open<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let closed = self.closed.read().unwrap_or_else(PoisonError::into_inner);
+        (!*closed).then(f)
+    }
+
+    /// Close for good. Returns once no accepted message is still on
+    /// its way into the queue.
+    pub fn close(&self) {
+        *self.closed.write().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+}
+
 /// Open the commands database at `dir/commands.db`, apply the schema,
 /// and return a write-mode connection. WAL + `synchronous=NORMAL`
 /// keeps per-event writes well under a millisecond on SSD while still
@@ -729,10 +763,57 @@ pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>
 /// Returns the underlying [`rusqlite::Error`] if the directory isn't
 /// writable, the file is corrupt, or the schema-application fails.
 pub fn open_db(dir: &Path) -> rusqlite::Result<Connection> {
-    let path = dir.join("commands.db");
+    let path = dir.join(paths::DB_FILE);
     let conn = Connection::open(&path)?;
     apply_schema(&conn)?;
     Ok(conn)
+}
+
+/// Bring the history recorded under `legacy_dir` — the runtime
+/// directory, where the database lived before the state directory
+/// existed — into `dir`, once: only while `dir` has no database yet.
+/// The copy is a `VACUUM INTO` (so rows still in the write-ahead log
+/// come along), verified before it is renamed into place; the original
+/// stays where it is.
+///
+/// # Errors
+///
+/// Whatever stopped the copy. Nothing is left at the target then, and
+/// the caller starts an empty database.
+pub fn import_legacy_db(legacy_dir: &Path, dir: &Path) -> std::io::Result<()> {
+    let source = legacy_dir.join(paths::DB_FILE);
+    let target = dir.join(paths::DB_FILE);
+    if legacy_dir == dir || target.exists() || !source.exists() {
+        return Ok(());
+    }
+    let staging = dir.join(format!("{}.import", paths::DB_FILE));
+    let Some(staging_sql) = staging.to_str() else {
+        return Err(std::io::Error::other("state directory is not valid UTF-8"));
+    };
+    let _ = std::fs::remove_file(&staging);
+    let copy = || -> rusqlite::Result<String> {
+        // Never with the CREATE flag: where only the write-ahead log is
+        // left of a database, SQLite would create an empty main file
+        // and then delete the log as stale — the last copy of its rows.
+        let src = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        src.execute("VACUUM INTO ?1", [staging_sql])?;
+        drop(src);
+        Connection::open_with_flags(&staging, OpenFlags::SQLITE_OPEN_READ_ONLY)?.query_row(
+            "PRAGMA integrity_check",
+            [],
+            |r| r.get(0),
+        )
+    };
+    match copy() {
+        Ok(verdict) if verdict == "ok" => std::fs::rename(&staging, &target),
+        outcome => {
+            let _ = std::fs::remove_file(&staging);
+            Err(std::io::Error::other(match outcome {
+                Ok(verdict) => format!("the copy failed its integrity check: {verdict}"),
+                Err(e) => e.to_string(),
+            }))
+        }
+    }
 }
 
 /// Test-only counterpart to [`open_db`] that opens an in-memory DB. The

@@ -5,7 +5,17 @@ use crate::config::{Config, ShellConfig};
 use crate::health::Check;
 
 pub(super) fn section() -> Vec<Check> {
-    let (config, config_check) = load_shell_config(&crate::config::config_path());
+    let (config, config_check) = match crate::config::config_path() {
+        Some(path) => load_shell_config(&path),
+        None => (
+            ShellConfig::default(),
+            Check::info(
+                "live_config",
+                "live config",
+                "no config location (HOME is not set); built-in defaults",
+            ),
+        ),
+    };
     let live_env = std::env::var("CHEVRON_LIVE").ok();
     let scope = std::env::var("CHEVRON_LIVE_SCOPE").ok();
     let shell = std::env::var("SHELL").unwrap_or_default();

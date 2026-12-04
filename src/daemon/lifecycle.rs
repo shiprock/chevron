@@ -1,14 +1,23 @@
 //! Daemon entry point — set up socket, lock, state actor, and run until
 //! told to stop.
 //!
-//! Shutdown is orderly and has three triggers, all funnelled through one
-//! self-pipe: SIGTERM, SIGINT, and the idle watchdog (no client activity
+//! Shutdown is orderly and has four triggers, all funnelled through one
+//! self-pipe: SIGTERM, SIGINT, the idle watchdog (no client activity
 //! and no attached subscribers for `CHEVRON_DAEMON_IDLE_TIMEOUT_MS`,
-//! default 30 minutes, `0` disables — so an orphaned daemon retires
-//! itself instead of accumulating forever). The coordinator wakes the
-//! blocking accept loop, the state actor drains its queue and commits,
-//! and the socket and pidfile are removed before exit. Stale files from
-//! a hard kill are still tolerated and cleaned up by the next startup.
+//! default 30 minutes, `0` disables), and losing the runtime directory
+//! to another daemon. The accept loop polls the pipe next to the
+//! listener, the state actor drains its queue and commits, and the
+//! socket and pidfile are removed before exit — when they are still
+//! this daemon's. Stale files from a hard kill are tolerated and
+//! cleaned up by the next startup.
+//!
+//! The runtime directory is not a safe place: macOS deletes regular
+//! files in `/tmp` once they sat untouched for three days, lock file
+//! included. With the lock gone the next spawn attempt started a second
+//! daemon, which re-bound the socket path; the first one could then
+//! never be woken or stopped and lived on, holding the unlinked history
+//! database. So every watchdog tick renews the claim (see [`Claim`]),
+//! and nothing durable is kept there (see `paths`).
 //!
 //! The watchdog doubles as the spool drain: each tick ingests lifecycle
 //! events that clients queued while the daemon was down or too busy to
@@ -17,12 +26,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Duration;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use super::{listener, paths, spool, state};
 
@@ -32,8 +41,8 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
 /// Write end of the shutdown self-pipe. Signal handlers may only call
 /// async-signal-safe functions; `write(2)` to a pre-opened pipe is the
 /// canonical one. Anything that wants the daemon down — SIGTERM,
-/// SIGINT, the idle watchdog — writes a byte here and the coordinator
-/// thread runs the orderly shutdown exactly once.
+/// SIGINT, the watchdog — writes a byte here; the accept loop polls the
+/// read end and returns.
 static SHUTDOWN_PIPE_W: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_shutdown_signal(_: libc::c_int) {
@@ -54,7 +63,7 @@ fn request_shutdown() {
 }
 
 /// Create the self-pipe and install SIGTERM/SIGINT handlers. Returns
-/// the read end for the coordinator thread.
+/// the read end for the accept loop.
 fn install_signal_handlers() -> io::Result<File> {
     let mut fds = [0i32; 2];
     // SAFETY: fds is a valid two-element out-array for pipe(2).
@@ -94,37 +103,143 @@ fn idle_timeout() -> Duration {
         .map_or(DEFAULT_IDLE_TIMEOUT, Duration::from_millis)
 }
 
+/// `(device, inode)`: which file a path names right now.
+type FileId = (u64, u64);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// This daemon's claim on the runtime directory: the flock it holds and
+/// the socket it bound. Both are path names anyone can unlink or
+/// replace, so the claim is re-checked rather than assumed.
+struct Claim {
+    lock: Mutex<File>,
+    sock: PathBuf,
+    sock_id: FileId,
+}
+
+impl Claim {
+    /// Whether the socket path still names the socket this daemon
+    /// bound. Once it does not, clients reach another daemon (or
+    /// nothing) and the files at these paths are no longer ours.
+    fn holds_socket(&self) -> bool {
+        file_id(&self.sock) == Some(self.sock_id)
+    }
+
+    /// Re-assert the claim. `false` means another daemon owns the
+    /// directory now and this one has to step down.
+    ///
+    /// A lock file that vanished is locked again at its path: the flock
+    /// on the deleted inode excludes nobody. Lock and pidfile also get
+    /// a fresh timestamp, so a cleaner that purges by age leaves them.
+    fn renew(&self) -> bool {
+        if !self.holds_socket() {
+            return false;
+        }
+        let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock_path = paths::lock_path();
+        let held = lock.metadata().ok().map(|m| (m.dev(), m.ino()));
+        if held.is_none() || file_id(&lock_path) != held {
+            match try_lock_exclusive(&lock_path) {
+                Ok(fresh) => *lock = fresh,
+                Err(_) => return false,
+            }
+        }
+        let now = SystemTime::now();
+        let _ = lock.set_modified(now);
+        let pid_path = paths::pid_path();
+        if read_pidfile(&pid_path).ok() == Some(std::process::id()) {
+            if let Ok(f) = OpenOptions::new().write(true).open(&pid_path) {
+                let _ = f.set_modified(now);
+            }
+        } else {
+            let _ = write_pidfile(&pid_path);
+        }
+        true
+    }
+
+    /// Remove socket and pidfile on the way out — unless a successor
+    /// has taken the paths over, whose files they then are.
+    fn release(&self) {
+        if !self.holds_socket() {
+            return;
+        }
+        let _ = fs::remove_file(&self.sock);
+        let pid_path = paths::pid_path();
+        if read_pidfile(&pid_path).ok() == Some(std::process::id()) {
+            let _ = fs::remove_file(pid_path);
+        }
+    }
+}
+
+/// Create `dir` (and parents) and make it owner-only.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut perms = fs::metadata(dir)?.permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(dir, perms)
+}
+
+/// Let go of what the spawning process handed down. A daemon started
+/// from a prompt inherits that shell's working directory and every
+/// descriptor the shell left inheritable — among them the read end of
+/// its live-prompt pipe, which then never reports the shell's death to
+/// the helper writing into it, while the directory pins its volume
+/// against unmounting for as long as the daemon lives.
+fn detach_from_spawner() {
+    let _ = std::env::set_current_dir("/");
+    let Ok(entries) = fs::read_dir("/dev/fd") else {
+        return;
+    };
+    // Collect first: the listing itself holds a descriptor.
+    let inherited: Vec<libc::c_int> = entries
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in inherited {
+        // SAFETY: nothing in this process has opened a descriptor yet —
+        // this runs first in `serve` — so every one above stdio came
+        // from the parent and closing it invalidates no Rust handle.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
 /// Main daemon entry. Returns `Ok(())` on clean exit, or `Err` for any
 /// unrecoverable startup error.
 ///
 /// Steps:
-///   1. Ensure socket directory exists with mode 0700.
+///   1. Detach from the spawner; ensure the runtime and state
+///      directories exist with mode 0700.
 ///   2. Acquire exclusive flock on `chevrond.lock`. Lock failure (another
 ///      daemon is running) is reported as a benign `Ok(())` — there's
 ///      nothing for us to do.
 ///   3. Unlink any stale socket file and bind the new one.
 ///   4. Write pidfile.
-///   5. Install SIGTERM/SIGINT handlers + shutdown coordinator.
+///   5. Install SIGTERM/SIGINT handlers.
 ///   6. Spawn the state actor; drain the event spool.
-///   7. Spawn the idle watchdog.
+///   7. Spawn the watchdog.
 ///   8. Run the accept loop until a shutdown trigger, then drain the
 ///      actor (final DB commits) and remove socket + pidfile.
 ///
 /// # Errors
 ///
-/// Returns the first I/O error encountered while creating the socket
-/// directory, binding the socket, writing the pidfile, or spawning threads.
+/// Returns the first I/O error encountered while creating the
+/// directories, binding the socket, writing the pidfile, or spawning
+/// threads.
 pub fn serve() -> io::Result<()> {
+    detach_from_spawner();
     let dir = paths::socket_dir();
-    fs::create_dir_all(&dir)?;
-    let mut perms = fs::metadata(&dir)?.permissions();
-    perms.set_mode(0o700);
-    fs::set_permissions(&dir, perms)?;
+    private_dir(&dir)?;
+    let state_dir = paths::state_dir();
+    private_dir(&state_dir)?;
 
     // Exclusive lock. Held for the daemon's lifetime (released when the
     // process exits). Another concurrent daemon attempt would see
     // ErrorKind::WouldBlock here.
-    let _lock = match try_lock_exclusive(&paths::lock_path()) {
+    let lock = match try_lock_exclusive(&paths::lock_path()) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
             eprintln!("chevrond: another instance already holds the lock; exiting");
@@ -140,87 +255,66 @@ pub fn serve() -> io::Result<()> {
         let _ = fs::remove_file(&sock);
     }
     let unix_listener = UnixListener::bind(&sock)?;
+    let sock_id = file_id(&sock).ok_or_else(|| io::Error::other("bound socket vanished"))?;
+    let claim = Arc::new(Claim {
+        lock: Mutex::new(lock),
+        sock,
+        sock_id,
+    });
 
     write_pidfile(&paths::pid_path())?;
 
-    let hooks = listener::ServeHooks::detached();
-    let pipe_r = install_signal_handlers()?;
-    spawn_shutdown_coordinator(pipe_r, Arc::clone(&hooks.shutting_down), sock.clone())?;
+    let mut hooks = listener::ServeHooks::detached();
+    hooks.wake = Some(install_signal_handlers()?.into());
 
-    // Open the command-history database under the socket dir (chevron-1yn
-    // Phase 1). Schema is applied here once at startup; the state actor
-    // owns the connection for its lifetime. Schema failures are fatal
-    // because the lifecycle subcommand has no way to surface them later.
-    let db =
-        state::open_db(&dir).map_err(|e| io::Error::other(format!("open commands.db: {e}")))?;
+    // History recorded while the database still lived in the runtime
+    // directory comes along once; a failure leaves it where it is.
+    if let Err(e) = state::import_legacy_db(&dir, &state_dir) {
+        eprintln!("chevrond: importing history from {}: {e}", dir.display());
+    }
+    // Schema is applied here once at startup; the state actor owns the
+    // connection for its lifetime. Schema failures are fatal because
+    // the lifecycle subcommand has no way to surface them later.
+    let db = state::open_db(&state_dir)
+        .map_err(|e| io::Error::other(format!("open commands.db: {e}")))?;
     let (state_tx, state_join) = state::spawn(state::TTL, db)?;
 
-    // Events queued while no daemon was running.
+    // Events queued while no daemon was running — also by a chevron
+    // from before the spool moved out of the runtime directory.
     let _ = spool::ingest(&state_tx);
+    if dir != state_dir {
+        let _ = spool::ingest_from(&dir.join(paths::SPOOL_DIR), &state_tx);
+    }
 
-    spawn_idle_watchdog(&hooks, state_tx.clone())?;
+    spawn_watchdog(&hooks, state_tx.clone(), Arc::clone(&claim))?;
 
     listener::serve_loop(&unix_listener, &state_tx, &hooks);
 
-    // Orderly drain: the actor processes everything already queued
-    // (lifecycle commits included), drops its subscriber senders so
-    // relay connections close, then we release the files. The flock
-    // releases when the process exits.
+    // Orderly drain: no further event is accepted (handlers answer ERR
+    // and the client spools), the actor processes everything already
+    // queued (lifecycle commits included) and drops its subscriber
+    // senders so relay connections close, then we release the files.
+    // The flock releases when the process exits.
+    hooks.shutting_down.store(true, Ordering::SeqCst);
+    hooks.intake.close();
     let _ = state_tx.send(state::StateMsg::Shutdown);
     let _ = state_join.join();
-    let _ = fs::remove_file(&sock);
-    let _ = fs::remove_file(paths::pid_path());
+    claim.release();
     Ok(())
 }
 
-/// One thread parked on the self-pipe. The first byte — signal or idle
-/// watchdog — flips the flag and wakes the blocking accept with a
-/// throwaway connection. Connect retries briefly to ride out a full
-/// backlog. If the socket stays unreachable (its file was unlinked from
-/// under us) the accept loop can never be woken, and returning would
-/// leave an immortal daemon: holding the flock so nothing can respawn,
-/// deaf to SIGTERM. Exit instead; the files on disk are not ours to
-/// remove at that point.
-fn spawn_shutdown_coordinator(
-    pipe_r: File,
-    shutting_down: Arc<AtomicBool>,
-    sock: std::path::PathBuf,
-) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("chevrond-shutdown".into())
-        .spawn(move || {
-            let mut byte = [0u8; 1];
-            // SAFETY: pipe_r owns a live pipe read end; a 1-byte buffer
-            // is a valid read target. Blocks until a trigger writes.
-            let n = unsafe { libc::read(pipe_r.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
-            if n <= 0 {
-                return;
-            }
-            shutting_down.store(true, Ordering::SeqCst);
-            for _ in 0..20 {
-                if UnixStream::connect(&sock).is_ok() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            eprintln!(
-                "chevrond: socket {} unreachable; exiting without drain",
-                sock.display()
-            );
-            std::process::exit(1);
-        })?;
-    Ok(())
-}
-
-/// Watchdog thread: drains the event spool every tick, and — when idle
-/// exit is enabled — retires the daemon once there has been no client
-/// connection for the timeout AND no subscriber relay is attached (a
-/// relay means a shell is alive and waiting for live-prompt events).
-/// FS-watcher traffic deliberately does not count as activity: churn in
-/// a watched repo with no shell attached is work nobody consumes.
-fn spawn_idle_watchdog(
+/// Watchdog thread. Every tick it renews the claim on the runtime
+/// directory — stepping down once another daemon holds it — and drains
+/// the event spool; when idle exit is enabled it also retires the
+/// daemon once there has been no client connection for the timeout AND
+/// no subscriber relay is attached (a relay means a shell is alive and
+/// waiting for live-prompt events). FS-watcher traffic deliberately
+/// does not count as activity: churn in a watched repo with no shell
+/// attached is work nobody consumes.
+fn spawn_watchdog(
     hooks: &listener::ServeHooks,
     state_tx: std::sync::mpsc::Sender<state::StateMsg>,
+    claim: Arc<Claim>,
 ) -> io::Result<()> {
     let timeout = idle_timeout();
     let tick = if timeout.is_zero() {
@@ -231,6 +325,7 @@ fn spawn_idle_watchdog(
     let shutting_down = Arc::clone(&hooks.shutting_down);
     let last_activity_ms = Arc::clone(&hooks.last_activity_ms);
     let relay_count = Arc::clone(&hooks.relay_count);
+    let intake = Arc::clone(&hooks.intake);
     let started = hooks.started;
     std::thread::Builder::new()
         .name("chevrond-watchdog".into())
@@ -240,7 +335,13 @@ fn spawn_idle_watchdog(
                 if shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
-                let _ = spool::ingest(&state_tx);
+                if !claim.renew() {
+                    request_shutdown();
+                    return;
+                }
+                // Entries are unlinked once queued: never behind a
+                // shutdown, where nothing reads the queue any more.
+                let _ = intake.while_open(|| spool::ingest(&state_tx));
                 if timeout.is_zero() {
                     continue;
                 }

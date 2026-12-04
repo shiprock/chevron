@@ -3278,6 +3278,259 @@ fn osc133_zones_stay_ordered_across_a_rewritten_cycle() {
     );
 }
 
+/// Spawn with a `.zshrc` whose body (after the PATH line) is `rc`.
+fn spawn_with_zshrc(rc: &'static str) -> Term {
+    Term::spawn_customized(
+        Dsr::Immediate,
+        ROWS,
+        COLS,
+        Render::Sync,
+        |home, path_dirs| {
+            std::fs::write(
+                home.join(".zshrc"),
+                format!("path=({path_dirs} $path)\n{rc}\n"),
+            )
+            .unwrap();
+        },
+    )
+}
+
+/// An accept-line widget installed BEFORE chevron's init — what
+/// zsh-autosuggestions, zsh-syntax-highlighting and fzf-tab do, and the
+/// load order the init script itself recommends. The override chained
+/// with `zle <function name>`: `widgets[accept-line]` names the
+/// previous widget's FUNCTION, and no widget of that name exists, so
+/// every Enter printed "No such widget" and the line was never
+/// accepted — the shell could not run a command.
+#[test]
+fn prior_accept_line_widget_is_chained_not_broken() {
+    if !zsh_available() {
+        return;
+    }
+    let t = spawn_with_zshrc(
+        "_test_accept() { _test_accept_ran=yes; zle .accept-line }\n\
+         zle -N accept-line _test_accept\n\
+         eval \"$(chevron init zsh)\"",
+    );
+    t.run("echo chained=$_test_accept_ran");
+    t.wait_settled(Duration::from_millis(150));
+
+    let screen = t.with_screen(lines);
+    assert!(
+        screen.iter().any(|l| l == "chained=yes"),
+        "Enter must run the line through the earlier widget\n{}",
+        t.dump()
+    );
+    assert!(
+        !screen.iter().any(|l| l.contains("No such widget")),
+        "{}",
+        t.dump()
+    );
+    assert_eq!(t.with_screen(chevron_glyphs), 1, "{}", t.dump());
+}
+
+/// `source ~/.zshrc` evaluates the init a second time in the same
+/// shell. The second pass found chevron's own override installed, saved
+/// it as the "previous" widget and chained to it by function name:
+/// Enter printed "No such widget" for `_chevron_accept_line` from then on.
+#[test]
+fn sourcing_the_init_twice_keeps_enter_working() {
+    if !zsh_available() {
+        return;
+    }
+    let t = spawn_with_zshrc("eval \"$(chevron init zsh)\"\neval \"$(chevron init zsh)\"");
+    t.run("echo twice-ok");
+    t.run("false");
+    t.wait_settled(Duration::from_millis(150));
+
+    let screen = t.with_screen(lines);
+    assert!(
+        screen.iter().any(|l| l == "twice-ok"),
+        "Enter must still accept the line\n{}",
+        t.dump()
+    );
+    assert_eq!(
+        t.with_screen(chevron_rows),
+        vec!["\u{276f} echo twice-ok", "\u{276f} false"],
+        "{}",
+        t.dump()
+    );
+    assert_eq!(
+        t.chevron_color_on_row("\u{276f} false"),
+        RED,
+        "{}",
+        t.dump()
+    );
+}
+
+/// A plugin that wraps accept-line AFTER chevron and is itself sourced
+/// again (zsh-syntax-highlighting on `source ~/.zshrc`) closes a loop:
+/// chevron's saved "previous widget" is the plugin's wrapper, which
+/// calls back into chevron. The override must break the cycle instead
+/// of recursing until zsh aborts the widget.
+#[test]
+fn accept_line_wrapper_cycle_after_resourcing_terminates() {
+    if !zsh_available() {
+        return;
+    }
+    // One "rc pass": chevron init, then a wrapper in the style of
+    // zsh-syntax-highlighting (rebind the current widget's function
+    // under a fresh name, call it from the new accept-line).
+    let t = spawn_with_zshrc(
+        "_test_rc_pass() {\n\
+           eval \"$(chevron init zsh)\"\n\
+           (( _test_pass++ ))\n\
+           zle -N _test_orig_$_test_pass ${widgets[accept-line]#user:}\n\
+           eval \"_test_wrap_$_test_pass() { zle _test_orig_$_test_pass }\"\n\
+           zle -N accept-line _test_wrap_$_test_pass\n\
+         }\n\
+         _test_rc_pass\n\
+         _test_rc_pass",
+    );
+    t.run("echo cycle-ok");
+    t.wait_settled(Duration::from_millis(150));
+
+    let screen = t.with_screen(lines);
+    assert!(
+        screen.iter().any(|l| l == "cycle-ok"),
+        "Enter must accept the line exactly once\n{}",
+        t.dump()
+    );
+    assert!(
+        !screen
+            .iter()
+            .any(|l| l.contains("No such widget") || l.contains("nested function")),
+        "{}",
+        t.dump()
+    );
+    assert_eq!(t.with_screen(chevron_glyphs), 1, "{}", t.dump());
+}
+
+/// The live subscriber can exit on its own (the daemon stays away past
+/// the reconnect budget, the binary is replaced mid-session). ZLE's fd
+/// handler then dropped the pipe but kept the subscriber's pid, and the
+/// next teardown ran `kill` on it — by then possibly some unrelated
+/// process the kernel had handed that number to.
+#[test]
+fn exited_live_subscriber_pid_is_forgotten() {
+    if !zsh_available() {
+        return;
+    }
+    let t = Term::spawn_customized(
+        Dsr::Immediate,
+        ROWS,
+        COLS,
+        Render::Sync,
+        |home, path_dirs| {
+            use std::os::unix::fs::PermissionsExt;
+            // A `chevron` whose subscriber exits at once; everything
+            // else is the real binary.
+            let wrapper_dir = home.join("wrapper-bin");
+            std::fs::create_dir_all(&wrapper_dir).unwrap();
+            let wrapper = wrapper_dir.join("chevron");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = subscribe ] && exit 0\nexec {path_dirs}/chevron \"$@\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(
+                home.join(".zshrc"),
+                format!(
+                    "path=({} {path_dirs} $path)\nexport CHEVRON_LIVE=1\neval \"$(chevron init zsh)\"\n",
+                    wrapper_dir.display()
+                ),
+            )
+            .unwrap();
+        },
+    );
+    // Each cycle re-subscribes and the stub exits again; sample until a
+    // cycle in which ZLE has already seen that EOF (fd dropped).
+    let mut state = String::new();
+    for _ in 0..5 {
+        t.wait_settled(Duration::from_millis(300));
+        t.run("echo \"fd=[${_chevron_live_fd-}] pid=[${_chevron_live_pid-}]\"");
+        state = t
+            .with_screen(lines)
+            .into_iter()
+            .rev()
+            .find(|l| l.starts_with("fd=["))
+            .unwrap_or_default();
+        if state.starts_with("fd=[] ") {
+            break;
+        }
+    }
+    assert_eq!(
+        state,
+        "fd=[] pid=[]",
+        "a subscriber that exited must not leave its pid armed for `kill`\n{}",
+        t.dump()
+    );
+}
+
+/// `setopt nounset` (zsh's `set -u`) in the user's rc: the hooks read
+/// state variables that are legitimately unset between cycles, so every
+/// prompt printed "parameter not set" and precmd aborted before
+/// rendering. bash got this hardening in 8f8b454; zsh needs it too.
+#[test]
+fn nounset_shell_renders_and_collapses_without_errors() {
+    if !zsh_available() {
+        return;
+    }
+    let t = spawn_with_zshrc("setopt nounset\neval \"$(chevron init zsh)\"");
+    t.run("true");
+    t.run("false");
+    t.wait_settled(Duration::from_millis(150));
+
+    let screen = t.with_screen(lines);
+    assert!(
+        !screen.iter().any(|l| l.contains("parameter not set")),
+        "{}",
+        t.dump()
+    );
+    assert_eq!(
+        t.with_screen(chevron_rows),
+        vec!["\u{276f} true", "\u{276f} false"],
+        "{}",
+        t.dump()
+    );
+    assert_eq!(
+        t.chevron_color_on_row("\u{276f} false"),
+        RED,
+        "{}",
+        t.dump()
+    );
+}
+
+/// `setopt warn_create_global`: the hooks keep their state in globals
+/// they assign from inside functions, which made zsh print a
+/// "created globally in function" warning for each one on every cycle.
+#[test]
+fn warn_create_global_shell_stays_quiet() {
+    if !zsh_available() {
+        return;
+    }
+    let t = spawn_with_zshrc("setopt warn_create_global\neval \"$(chevron init zsh)\"");
+    t.run("true");
+    t.wait_settled(Duration::from_millis(150));
+
+    assert!(
+        !t.with_screen(lines)
+            .iter()
+            .any(|l| l.contains("created globally")),
+        "{}",
+        t.dump()
+    );
+    assert_eq!(
+        t.with_screen(chevron_rows),
+        vec!["\u{276f} true"],
+        "{}",
+        t.dump()
+    );
+}
+
 // ── chevron-ffu.1: daemon-backed live-loop e2e ─────────────────────────
 //
 // The zsh live subscriber (CHEVRON_LIVE=1, src/shell.rs:689) shipped dark
@@ -4114,6 +4367,76 @@ fn host_compose_collapses_and_recolors_by_exit_status() {
         GREEN,
         "exit 0 recolors the collapsed glyph green\n{}",
         t.dump()
+    );
+}
+
+/// A PTY queues only so much unread input. A paste larger than that
+/// while the command under `chevron host` was busy parked the host
+/// inside a blocking write to the child's PTY: it stopped draining the
+/// child's output, the child blocked on the echo of the paste, and the
+/// session never moved again — the outer terminal left raw.
+#[cfg(feature = "host")]
+#[test]
+fn host_survives_a_paste_the_command_does_not_read() {
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_chevron"));
+    cmd.args(["host", "--", "sh", "-c", "sleep 1; echo done"]);
+    cmd.cwd(home.path());
+    cmd.env("HOME", home.path());
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("CHEVRON_NO_DAEMON", "1");
+    cmd.env("XDG_RUNTIME_DIR", home.path());
+    let mut host = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+
+    // The outer terminal: shows what the host prints, and pastes 5 KiB of
+    // lines while the command sleeps. A real terminal never blocks on
+    // either, hence a thread each.
+    let mut screen = pair.master.try_clone_reader().unwrap();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = screen.read(&mut buf) {
+            seen.extend_from_slice(&buf[..n]);
+        }
+        let _ = seen_tx.send(seen);
+    });
+    let mut keyboard = pair.master.take_writer().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = keyboard.write_all(&b"a line of a pasted block\r".repeat(200));
+        // Held open: dropping the writer would hang the terminal up.
+        std::thread::sleep(Duration::from_secs(30));
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = host.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            host.kill().unwrap();
+            let _ = host.wait();
+            panic!("chevron host never returned after the paste");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+    drop(pair.master);
+    let seen = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        seen.windows(4).any(|w| w == b"done"),
+        "the command's output never reached the terminal: {:?}",
+        String::from_utf8_lossy(&seen)
     );
 }
 

@@ -6,10 +6,15 @@
 //! line to stdout verbatim. `PING` keepalives are consumed silently
 //! so the shell-side `zle -F` handler only wakes for real events.
 //!
-//! Lifecycle is bounded by the parent process: when the spawning
-//! shell exits, this helper gets SIGHUP (or its parent-pid changes)
-//! and exits cleanly. The daemon notices the socket close on its
-//! next broadcast attempt and prunes the subscriber.
+//! Lifecycle is bounded by the parent process: once the spawning
+//! shell is gone the helper exits — on a failed write to its stdout,
+//! or, in a directory where no event arrives to be written, when the
+//! next line from the daemon (a `PING` at the latest, once a minute)
+//! finds it re-parented. No signal does this for us: the shell runs
+//! the helper outside its job table and in a process group of its own,
+//! so a dying shell or terminal sends it nothing. The daemon notices
+//! the socket close and prunes the subscriber. (A shell gone before
+//! the helper first looked at its parent is not noticed this way.)
 //!
 //! ## Reconnect (chevron-1mh)
 //!
@@ -30,13 +35,12 @@
 //! child lets us:
 //!
 //! - keep the shell init minimal (one `exec {fd}< <(...)` + `zle -F`)
-//! - rely on the kernel for lifecycle bookkeeping (child dies with
-//!   parent via SIGHUP)
 //! - filter PING noise out at the helper layer so the shell only
 //!   sees real EVENT lines
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::parent_id;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -62,8 +66,9 @@ enum Outcome {
     /// Was relaying, then the daemon/connection dropped (EOF or socket
     /// error). Retryable — the daemon is likely mid-restart.
     Disconnected,
-    /// Our stdout (the shell's read end) closed: the parent shell is gone,
-    /// so there's nothing left to relay to. Terminal.
+    /// The parent shell is gone — our stdout (its read end) closed, or
+    /// we were re-parented — so there's nothing left to relay to.
+    /// Terminal.
     ShellGone,
 }
 
@@ -93,10 +98,11 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
+    let shell = parent_id();
     let mut ever_subscribed = false;
     let mut failed_attempts = 0u32;
     loop {
-        let outcome = connect_and_relay(spec.clone());
+        let outcome = connect_and_relay(spec.clone(), shell);
         match next_action(&outcome, &mut ever_subscribed, &mut failed_attempts) {
             Action::Exit(code) => {
                 if code == 2 {
@@ -160,8 +166,9 @@ fn backoff_delay(attempt: u32) -> Option<Duration> {
 /// One connect → HELLO → SUBSCRIBE → relay cycle. Returns when the
 /// connection ends, classifying why so [`run`] can decide whether to
 /// reconnect. Stays quiet on failure (the caller owns user-facing
-/// messaging) so reconnect attempts don't spam stderr.
-fn connect_and_relay(spec: proto::SubscribeSpec) -> Outcome {
+/// messaging) so reconnect attempts don't spam stderr. `shell` is the
+/// pid of the process that started the helper.
+fn connect_and_relay(spec: proto::SubscribeSpec, shell: u32) -> Outcome {
     let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
         return Outcome::ConnectFailed;
     };
@@ -219,6 +226,14 @@ fn connect_and_relay(spec: proto::SubscribeSpec) -> Outcome {
             // I/O failure. A real session ended — ask to reconnect.
             Ok(0) | Err(_) => return Outcome::Disconnected,
             Ok(_) => {}
+        }
+        // A shell that died without closing us down (killed, crashed)
+        // leaves a helper nothing ever writes to — and so one that
+        // never met the failed write below: it sat on its relay for
+        // months, keeping the daemon from retiring. Every line,
+        // keepalives included, is a chance to notice.
+        if parent_id() != shell {
+            return Outcome::ShellGone;
         }
         // Parse the line. We only forward EVENT lines to stdout;
         // PING/ERR/HELLO are consumed silently. This way the shell's

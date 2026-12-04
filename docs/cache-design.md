@@ -338,11 +338,17 @@ limit of roughly one hundred bytes, so leaf names stay short. If a root cannot b
 obtained or validated, the component that needs it fails closed and doctor names the
 path.
 
-The command-history database and the event spool currently live in the runtime
-directory. Systemd removes `/run/user/<uid>` at the last logout and macOS purges
-`/tmp`, so history is lost on exactly the systems where the fallback applies. Both
-move to the state root; the daemon copies an existing database from the old location
-once, verifies it, and leaves the original for the user to remove.
+The command-history database, captured output and the event spool live in the state
+root. They used to live in the runtime directory: systemd removes `/run/user/<uid>`
+at the last logout and macOS deletes files in `/tmp` that went untouched for three
+days, so history was lost on exactly the systems where the fallback applied. The
+daemon copies a database it finds in the old location once (`VACUUM INTO`, an
+integrity check, then a rename into place), drains a spool left there, and leaves the
+originals for the user to remove. As implemented, the state root resolves from
+`CHEVRON_STATE_DIR`, then an explicit `CHEVRON_SOCKET_DIR` (one self-contained tree
+for tests and side-by-side instances), then `$XDG_STATE_HOME/chevron`, then
+`$HOME/.local/state/chevron`, then the runtime root; only absolute values count. The
+`confstr` fallbacks and the shared validation primitive below are not built yet.
 
 Validation is one primitive shared by both roots. Create the leaf directory with an
 exclusive `mkdir` at mode 0700. If it already exists, open it with `O_DIRECTORY` and
