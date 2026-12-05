@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{lifecycle, paths, proto};
 use crate::segments::git::RepoStatus;
@@ -18,7 +18,7 @@ use crate::segments::git::RepoStatus;
 /// Per-syscall timeout on the daemon's socket. The local daemon's actual
 /// reply latency is well under 1 ms; this is just a guard against a hung
 /// peer. Standalone queries fall back to inline compute on timeout.
-/// Interactive prompts omit Git when the daemon does not answer.
+/// Interactive prompts can still show the branch on a delayed reply.
 const QUERY_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// Per-syscall timeout for fire-and-forget lifecycle events (`CMD_START`,
@@ -75,7 +75,7 @@ pub fn try_query(cwd: &Path) -> Query {
 
 fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus> {
     let request = proto::Request::Status(cwd.to_path_buf());
-    match query_status(conn, &request, timeout, timeout)? {
+    match query_status(conn, &request, timeout, timeout, None)? {
         proto::Response::Status(status) => status,
         _ => None,
     }
@@ -87,16 +87,28 @@ pub(super) fn prompt_status(
 ) -> (Option<RepoStatus>, crate::segments::git::PromptFreshness) {
     use crate::segments::git::PromptFreshness;
 
-    let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
-        try_spawn_for_cwd(Some(cwd));
-        return (branch_only(cwd), PromptFreshness::BranchOnly);
-    };
-    let request = proto::Request::PromptStatus(cwd.to_path_buf());
     let response_timeout = timeout_override_ms().map_or(
         super::PROMPT_COLD_WAIT + QUERY_TIMEOUT,
         Duration::from_millis,
     );
-    match query_status(&conn, &request, query_timeout(), response_timeout) {
+    let deadline = Instant::now().checked_add(response_timeout);
+    let socket = paths::socket_path();
+    let mut first_branch = None;
+    let conn = if let Ok(conn) = UnixStream::connect(&socket) {
+        conn
+    } else {
+        first_branch = branch_only(cwd);
+        try_spawn_for_cwd(Some(cwd));
+        let Some(conn) = first_branch
+            .as_ref()
+            .and_then(|_| deadline.and_then(|deadline| wait_for_socket(&socket, deadline)))
+        else {
+            return (first_branch, PromptFreshness::BranchOnly);
+        };
+        conn
+    };
+    let request = proto::Request::PromptStatus(cwd.to_path_buf());
+    match query_status(&conn, &request, query_timeout(), response_timeout, deadline) {
         Some(proto::Response::Status(status)) => (status, PromptFreshness::Current),
         Some(proto::Response::Recent(status)) => (Some(status), PromptFreshness::Current),
         Some(proto::Response::Refreshing(Some(status))) => (Some(status), PromptFreshness::Stale),
@@ -105,7 +117,21 @@ pub(super) fn prompt_status(
         Some(proto::Response::Err(reason)) if reason == "malformed request" => {
             (super::status_for_cwd(cwd), PromptFreshness::Current)
         }
-        _ => (branch_only(cwd), PromptFreshness::BranchOnly),
+        _ => (
+            first_branch.or_else(|| branch_only(cwd)),
+            PromptFreshness::BranchOnly,
+        ),
+    }
+}
+
+#[cfg(not(test))]
+fn wait_for_socket(socket: &Path, deadline: Instant) -> Option<UnixStream> {
+    loop {
+        let remaining = time_left(Duration::from_millis(5), Some(deadline))?;
+        if let Ok(conn) = UnixStream::connect(socket) {
+            return Some(conn);
+        }
+        std::thread::sleep(remaining);
     }
 }
 
@@ -121,19 +147,21 @@ fn query_status(
     request: &proto::Request,
     timeout: Duration,
     response_timeout: Duration,
+    deadline: Option<Instant>,
 ) -> Option<proto::Response> {
-    conn.set_read_timeout(Some(timeout)).ok()?;
-    conn.set_write_timeout(Some(timeout)).ok()?;
-
     let mut reader = BufReader::new(conn);
     let mut line = String::new();
 
     // HELLO handshake.
+    conn.set_write_timeout(Some(time_left(timeout, deadline)?))
+        .ok()?;
     write_line(
         conn,
         &proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION)),
     )
     .ok()?;
+    conn.set_read_timeout(Some(time_left(timeout, deadline)?))
+        .ok()?;
     reader.read_line(&mut line).ok()?;
     match proto::decode_response(&line).ok()? {
         proto::Response::Hello(v) if v == proto::PROTO_VERSION => {}
@@ -142,10 +170,20 @@ fn query_status(
 
     // Status request.
     line.clear();
+    conn.set_write_timeout(Some(time_left(timeout, deadline)?))
+        .ok()?;
     write_line(conn, &proto::encode_request(request)).ok()?;
-    conn.set_read_timeout(Some(response_timeout)).ok()?;
+    conn.set_read_timeout(Some(time_left(response_timeout, deadline)?))
+        .ok()?;
     reader.read_line(&mut line).ok()?;
     proto::decode_response(&line).ok()
+}
+
+fn time_left(limit: Duration, deadline: Option<Instant>) -> Option<Duration> {
+    let remaining = deadline.map_or(limit, |end| {
+        limit.min(end.saturating_duration_since(Instant::now()))
+    });
+    (!remaining.is_zero()).then_some(remaining)
 }
 
 fn write_line(mut conn: &UnixStream, line: &str) -> std::io::Result<()> {

@@ -723,6 +723,7 @@ mod tests {
             } else {
                 super::super::PROMPT_COLD_WAIT
             };
+            let requested_at = Instant::now();
             let result = handle_prompt_status(tmp.path(), &tx, wait);
             release_tx.send(()).unwrap();
             actor.join().unwrap();
@@ -730,6 +731,7 @@ mod tests {
                 assert_eq!(result, Response::Status(Some(full.clone())));
             } else {
                 assert_eq!(result, Response::Branch(branch.clone()));
+                assert!(requested_at.elapsed() >= wait);
             }
         }
     }

@@ -43,7 +43,7 @@ use crate::segments::git::{PromptFreshness, RepoStatus};
 
 /// Maximum time a cold prompt request waits for the background Git scan.
 #[cfg(feature = "daemon")]
-const PROMPT_COLD_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+const PROMPT_COLD_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 #[cfg(feature = "daemon")]
 const INITIAL_CWD_ENV: &str = "CHEVRON_DAEMON_INITIAL_CWD";
 
