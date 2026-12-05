@@ -41,6 +41,10 @@ use std::path::Path;
 
 use crate::segments::git::RepoStatus;
 
+/// Maximum time a cold prompt request waits for the background Git scan.
+#[cfg(feature = "daemon")]
+const PROMPT_COLD_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// Unified status entry point used by `chevron git`, the prompt path, and
 /// `chevron tmux-title`. With the `daemon` feature enabled (default), this
 /// tries the running daemon first and falls back to inline compute on any

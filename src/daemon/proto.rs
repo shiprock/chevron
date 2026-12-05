@@ -36,9 +36,10 @@
 //! ```
 //!
 //! `PROMPT_STATUS` is an additive v1 request. It returns `OK` for a fresh
-//! snapshot, `NONE` outside a worktree, or a refresh reply without waiting
-//! for a Git scan. `RECENT` and `STALE` carry the same fields as `OK` and
-//! indicate a cached result undergoing refresh. `STALE` can also carry the
+//! snapshot, `NONE` outside a worktree, or a refresh reply. A cold request
+//! can briefly wait for its background scan. `RECENT` and `STALE` carry the
+//! same fields as `OK` and indicate a cached result undergoing refresh.
+//! `STALE` can also carry the
 //! current branch with counts pending; the prompt marks either case.
 //! `PENDING` is accepted from older daemons. `STATUS` retains
 //! its synchronous behavior for older clients and standalone queries.

@@ -75,7 +75,7 @@ pub fn try_query(cwd: &Path) -> Query {
 
 fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus> {
     let request = proto::Request::Status(cwd.to_path_buf());
-    match query_status(conn, &request, timeout)? {
+    match query_status(conn, &request, timeout, timeout)? {
         proto::Response::Status(status) => status,
         _ => None,
     }
@@ -88,7 +88,11 @@ pub(super) fn prompt_status(cwd: &Path) -> (Option<RepoStatus>, bool) {
         return (branch_only(cwd), true);
     };
     let request = proto::Request::PromptStatus(cwd.to_path_buf());
-    match query_status(&conn, &request, query_timeout()) {
+    let response_timeout = timeout_override_ms().map_or(
+        super::PROMPT_COLD_WAIT + QUERY_TIMEOUT,
+        Duration::from_millis,
+    );
+    match query_status(&conn, &request, query_timeout(), response_timeout) {
         Some(proto::Response::Status(status)) => (status, false),
         Some(proto::Response::Recent(status)) => (Some(status), false),
         Some(proto::Response::Refreshing(Some(status))) => (Some(status), true),
@@ -111,6 +115,7 @@ fn query_status(
     conn: &UnixStream,
     request: &proto::Request,
     timeout: Duration,
+    response_timeout: Duration,
 ) -> Option<proto::Response> {
     conn.set_read_timeout(Some(timeout)).ok()?;
     conn.set_write_timeout(Some(timeout)).ok()?;
@@ -133,6 +138,7 @@ fn query_status(
     // Status request.
     line.clear();
     write_line(conn, &proto::encode_request(request)).ok()?;
+    conn.set_read_timeout(Some(response_timeout)).ok()?;
     reader.read_line(&mut line).ok()?;
     proto::decode_response(&line).ok()
 }

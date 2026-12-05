@@ -164,7 +164,7 @@ pub fn handle_connection(
                 }
             }
             Request::PromptStatus(path) => {
-                let resp = handle_prompt_status(&path, state_tx);
+                let resp = handle_prompt_status(&path, state_tx, super::PROMPT_COLD_WAIT);
                 if send_resp(&conn, &resp).is_err() {
                     return;
                 }
@@ -348,12 +348,14 @@ fn discover_worktree(cwd: &Path) -> Option<(Repository, PathBuf, PathBuf)> {
     Some((repo, workdir, git_dir))
 }
 
-fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
+fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>, wait: Duration) -> Response {
+    let deadline = Instant::now() + wait;
     let Some((repo, workdir, git_dir)) = discover_worktree(cwd) else {
         return Response::Status(None);
     };
     let branch = RepoStatus::branch_only(&repo);
     let (reply, response) = mpsc::channel();
+    let (snapshot_ready, snapshot) = mpsc::channel();
     if state_tx
         .send(StateMsg::GetPromptStatus {
             repo,
@@ -362,13 +364,23 @@ fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
             branch: branch.branch.clone(),
             detached: branch.detached,
             reply,
+            snapshot_ready,
             tx: state_tx.clone(),
         })
         .is_ok()
-        && let Ok(status) = response.recv_timeout(Duration::from_millis(100))
-        && status != Response::Refreshing(None)
+        && let Ok(status) =
+            response.recv_timeout(deadline.saturating_duration_since(Instant::now()))
     {
-        return status;
+        if status != Response::Refreshing(None) {
+            return status;
+        }
+        if let Ok(status) =
+            snapshot.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            && status.branch == branch.branch
+            && status.detached == branch.detached
+        {
+            return Response::Status(Some(status));
+        }
     }
     Response::Refreshing(Some(branch))
 }
@@ -639,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_status_returns_branch_then_dirty_counts() {
+    fn prompt_status_uses_background_snapshot_when_ready() {
         let (mut client, tx, join) = spawn_handler();
         client.send("HELLO 1");
         assert_eq!(client.recv().trim(), "HELLO 1");
@@ -649,11 +661,6 @@ mod tests {
         std::fs::write(tmp.path().join("untracked"), "test").unwrap();
         let request = proto::encode_request(&Request::PromptStatus(tmp.path().to_path_buf()));
 
-        client.send(&request);
-        assert_eq!(
-            proto::decode_response(&client.recv()).unwrap(),
-            Response::Refreshing(Some(branch.clone()))
-        );
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             client.send(&request);
@@ -674,6 +681,52 @@ mod tests {
         client.close();
         join.join().unwrap();
         tx.send(StateMsg::Shutdown).unwrap();
+    }
+
+    #[test]
+    fn cold_prompt_uses_first_scan_or_falls_back_to_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let branch = RepoStatus::branch_only(&repo);
+        let full = RepoStatus {
+            untracked: 1,
+            ..branch.clone()
+        };
+
+        for scan_ready in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let completed = full.clone();
+            let actor = std::thread::spawn(move || {
+                let StateMsg::GetPromptStatus {
+                    reply,
+                    snapshot_ready,
+                    ..
+                } = rx.recv().unwrap()
+                else {
+                    panic!("expected a prompt request");
+                };
+                let _ = reply.send(Response::Refreshing(None));
+                if scan_ready {
+                    let _ = snapshot_ready.send(completed);
+                }
+                release_rx.recv().unwrap();
+                drop(snapshot_ready);
+            });
+            let wait = if scan_ready {
+                Duration::from_secs(1)
+            } else {
+                super::super::PROMPT_COLD_WAIT
+            };
+            let result = handle_prompt_status(tmp.path(), &tx, wait);
+            release_tx.send(()).unwrap();
+            actor.join().unwrap();
+            if scan_ready {
+                assert_eq!(result, Response::Status(Some(full.clone())));
+            } else {
+                assert_eq!(result, Response::Refreshing(Some(branch.clone())));
+            }
+        }
     }
 
     #[test]

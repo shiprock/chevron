@@ -49,6 +49,7 @@ pub const TTL: Duration = Duration::from_millis(100);
 // Bound both scanning pressure and the number of repositories waiting to scan.
 const MAX_REFRESHES: usize = 4;
 const MAX_QUEUED_REFRESHES: usize = 32;
+const MAX_COLD_WAITERS: usize = 16;
 const STALE_MARKER_AGE: Duration = Duration::from_secs(1);
 const MAX_STALE_AGE: Duration = Duration::from_secs(30);
 
@@ -150,6 +151,7 @@ pub enum StateMsg {
         branch: String,
         detached: bool,
         reply: Sender<Response>,
+        snapshot_ready: Sender<RepoStatus>,
         tx: Sender<StateMsg>,
     },
     PromptRefreshDone {
@@ -203,6 +205,7 @@ struct State {
     cache: HashMap<PathBuf, CacheEntry>,
     refreshing: HashSet<PathBuf>,
     refresh_queue: VecDeque<GitRefresh>,
+    cold_waiters: HashMap<PathBuf, Vec<Sender<RepoStatus>>>,
     /// `git_dir → workdir`. Keyed by gitdir so FS events (which arrive
     /// with paths inside the gitdir) can resolve back to the workdir.
     watches: HashMap<PathBuf, PathBuf>,
@@ -241,6 +244,7 @@ impl State {
             cache: HashMap::new(),
             refreshing: HashSet::new(),
             refresh_queue: VecDeque::new(),
+            cold_waiters: HashMap::new(),
             watches: HashMap::new(),
             last_query: HashMap::new(),
             last_invalidated: HashMap::new(),
@@ -304,18 +308,28 @@ impl State {
         }
     }
 
-    fn queue_refresh(&mut self, refresh: GitRefresh) {
-        if self.refreshing.contains(&refresh.workdir)
+    fn queue_refresh(&mut self, refresh: GitRefresh, snapshot_ready: Option<Sender<RepoStatus>>) {
+        let already_scheduled = self.refreshing.contains(&refresh.workdir)
             || self
                 .refresh_queue
                 .iter()
-                .any(|queued| queued.workdir == refresh.workdir)
-            || self.refresh_queue.len() >= MAX_QUEUED_REFRESHES
-        {
+                .any(|queued| queued.workdir == refresh.workdir);
+        if !already_scheduled && self.refresh_queue.len() >= MAX_QUEUED_REFRESHES {
             return;
         }
-        self.refresh_queue.push_back(refresh);
-        self.start_refreshes();
+        if let Some(sender) = snapshot_ready {
+            let waiters = self
+                .cold_waiters
+                .entry(refresh.workdir.clone())
+                .or_default();
+            if waiters.len() < MAX_COLD_WAITERS {
+                waiters.push(sender);
+            }
+        }
+        if !already_scheduled {
+            self.refresh_queue.push_back(refresh);
+            self.start_refreshes();
+        }
     }
 
     fn start_refreshes(&mut self) {
@@ -348,6 +362,8 @@ impl State {
                 });
             if worker.is_ok() {
                 self.refreshing.insert(refresh_key);
+            } else {
+                self.cold_waiters.remove(&refresh_key);
             }
         }
     }
@@ -360,6 +376,7 @@ impl State {
         status: Option<RepoStatus>,
     ) {
         self.refreshing.remove(&workdir);
+        let waiters = self.cold_waiters.remove(&workdir);
         if let Some(status) = status {
             let now = Instant::now();
             let redraw = self.cache.get(&workdir).is_none_or(|entry| {
@@ -368,6 +385,14 @@ impl State {
                     || self.show_stale_marker(&workdir, entry, now)
             });
             let installed = self.insert(&workdir, git_dir, status, computed_at);
+            if installed
+                && let Some(waiters) = waiters
+                && let Some(entry) = self.cache.get(&workdir)
+            {
+                for sender in waiters {
+                    let _ = sender.send(entry.status.clone());
+                }
+            }
             // Announce new, changed, or visibly stale results. If an
             // invalidation beat the scan, let live prompts request a retry.
             if redraw || !installed {
@@ -798,18 +823,24 @@ fn run_inner(
                 branch,
                 detached,
                 reply,
+                snapshot_ready,
                 tx,
             } => {
                 let status = state.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
                 let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
+                let snapshot_ready =
+                    matches!(status, Response::Refreshing(None)).then_some(snapshot_ready);
                 let _ = reply.send(status);
                 if refresh {
-                    state.queue_refresh(GitRefresh {
-                        workdir,
-                        git_dir,
-                        repo,
-                        tx,
-                    });
+                    state.queue_refresh(
+                        GitRefresh {
+                            workdir,
+                            git_dir,
+                            repo,
+                            tx,
+                        },
+                        snapshot_ready,
+                    );
                 }
             }
             StateMsg::PromptRefreshDone {
@@ -1189,15 +1220,32 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo = crate::segments::testutil::init_repo(tmp.path());
         let (tx, _rx) = mpsc::channel();
+        let mut receivers = Vec::new();
         for _ in 0..3 {
-            state.queue_refresh(GitRefresh {
-                workdir: tmp.path().to_path_buf(),
-                git_dir: repo.path().to_path_buf(),
-                repo: git2::Repository::open(tmp.path()).unwrap(),
-                tx: tx.clone(),
-            });
+            let (reply, receiver) = mpsc::channel();
+            receivers.push(receiver);
+            state.queue_refresh(
+                GitRefresh {
+                    workdir: tmp.path().to_path_buf(),
+                    git_dir: repo.path().to_path_buf(),
+                    repo: git2::Repository::open(tmp.path()).unwrap(),
+                    tx: tx.clone(),
+                },
+                Some(reply),
+            );
         }
         assert_eq!(state.refresh_queue.len(), 1);
+        let refresh = state.refresh_queue.pop_front().unwrap();
+        let status = fixture("main");
+        state.finish_refresh(
+            refresh.workdir,
+            &refresh.git_dir,
+            Instant::now(),
+            Some(status.clone()),
+        );
+        for receiver in receivers {
+            assert_eq!(receiver.try_recv().unwrap(), status);
+        }
     }
 
     /// Test-only TTL. Production [`TTL`] is 100 ms, but unit tests incur

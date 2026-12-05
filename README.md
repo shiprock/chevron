@@ -131,11 +131,12 @@ Subscriptions follow directory changes (including symlinked paths).
 `--shell-cwd PATH` selects events from that physical directory or its ancestors.
 Older daemons fall back to shell-side filtering until restarted.
 
-Interactive prompts show the current Git branch on the first paint. The
-daemon computes full status in the background. A `~` after the branch marks
-pending or outdated counts. With live refresh off, the next prompt picks up
-completed results and the current input line stays steady. Standalone Git
-queries still wait for a full result.
+Interactive prompts show the Git branch on the first paint. When the daemon
+has no snapshot for that branch and worktree, it gives the background Git
+scan up to 25 ms to finish. A `~` marks pending or outdated counts.
+With live refresh off, later results appear on the next prompt and the
+current input line stays steady. Standalone Git queries still wait for a
+full result.
 
 The redraw reuses the async render path, so it is safe across PS2
 continuations and transient-prompt collapse. Distro builds without the
