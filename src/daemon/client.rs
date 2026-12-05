@@ -84,19 +84,27 @@ fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus>
 #[cfg(not(test))]
 pub(super) fn prompt_status(cwd: &Path) -> (Option<RepoStatus>, bool) {
     let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
-        return (super::status_for_cwd(cwd), false);
+        try_spawn_async();
+        return (branch_only(cwd), true);
     };
     let request = proto::Request::PromptStatus(cwd.to_path_buf());
     match query_status(&conn, &request, query_timeout()) {
         Some(proto::Response::Status(status)) => (status, false),
         Some(proto::Response::Recent(status)) => (Some(status), false),
-        Some(proto::Response::Refreshing(status)) => (status, true),
+        Some(proto::Response::Refreshing(Some(status))) => (Some(status), true),
         // A daemon from before PROMPT_STATUS still understands STATUS.
         Some(proto::Response::Err(reason)) if reason == "malformed request" => {
             (super::status_for_cwd(cwd), false)
         }
-        _ => (None, false),
+        _ => (branch_only(cwd), true),
     }
+}
+
+#[cfg(not(test))]
+fn branch_only(cwd: &Path) -> Option<RepoStatus> {
+    let repo = git2::Repository::discover(cwd).ok()?;
+    repo.workdir()?;
+    Some(RepoStatus::branch_only(&repo))
 }
 
 fn query_status(

@@ -352,22 +352,25 @@ fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
     let Some((repo, workdir, git_dir)) = discover_worktree(cwd) else {
         return Response::Status(None);
     };
+    let branch = RepoStatus::branch_only(&repo);
     let (reply, response) = mpsc::channel();
     if state_tx
         .send(StateMsg::GetPromptStatus {
             repo,
             workdir,
             git_dir,
+            branch: branch.branch.clone(),
+            detached: branch.detached,
             reply,
             tx: state_tx.clone(),
         })
         .is_ok()
+        && let Ok(status) = response.recv_timeout(Duration::from_millis(100))
+        && status != Response::Refreshing(None)
     {
-        return response
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap_or(Response::Refreshing(None));
+        return status;
     }
-    Response::Refreshing(None)
+    Response::Refreshing(Some(branch))
 }
 
 /// Discover the repo at `cwd`, consult the cache, and compute on miss.
@@ -636,28 +639,31 @@ mod tests {
     }
 
     #[test]
-    fn prompt_status_returns_pending_then_a_git_snapshot() {
+    fn prompt_status_returns_branch_then_dirty_counts() {
         let (mut client, tx, join) = spawn_handler();
         client.send("HELLO 1");
         assert_eq!(client.recv().trim(), "HELLO 1");
         let tmp = tempfile::TempDir::new().unwrap();
-        crate::segments::testutil::init_repo(tmp.path());
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let branch = RepoStatus::branch_only(&repo);
+        std::fs::write(tmp.path().join("untracked"), "test").unwrap();
         let request = proto::encode_request(&Request::PromptStatus(tmp.path().to_path_buf()));
 
         client.send(&request);
         assert_eq!(
             proto::decode_response(&client.recv()).unwrap(),
-            Response::Refreshing(None)
+            Response::Refreshing(Some(branch.clone()))
         );
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             client.send(&request);
             match proto::decode_response(&client.recv()).unwrap() {
                 Response::Status(Some(status)) | Response::Recent(status) => {
-                    assert!(!status.branch.is_empty());
+                    assert_eq!(status.branch, branch.branch);
+                    assert_eq!(status.untracked, 1);
                     break;
                 }
-                Response::Refreshing(None) => {
+                Response::Refreshing(Some(status)) if status == branch => {
                     assert!(Instant::now() < deadline, "Git refresh did not finish");
                     std::thread::sleep(Duration::from_millis(5));
                 }

@@ -35,7 +35,7 @@ impl OpState {
 /// render time. This is the data type the chevrond daemon caches and
 /// serves in later phases; the inline-fallback path and daemon path both
 /// produce `RepoStatus` from identical code, so they cannot drift.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoStatus {
     pub repo_name: String,
     /// Either the branch shorthand ("master", "feature/foo"), the 7-char
@@ -53,20 +53,27 @@ pub struct RepoStatus {
 }
 
 impl RepoStatus {
+    /// Resolve the branch and repository name without scanning the index or worktree.
+    pub(crate) fn branch_only(repo: &Repository) -> Self {
+        let (branch, detached) = branch_info(repo);
+        Self {
+            repo_name: repo_short_name(repo),
+            branch,
+            detached,
+            ..Self::default()
+        }
+    }
+
     /// Single libgit2 pass collecting everything the git segment needs.
     /// `&mut` is required because `stash_foreach` does.
     #[must_use]
     pub fn compute(repo: &mut Repository) -> Self {
-        let repo_name = repo_short_name(repo);
-        let (branch, detached) = branch_info(repo);
+        let head = Self::branch_only(repo);
         let state = op_state(repo);
         let (staged, modified, untracked, conflicted) = status_counts(repo);
         let (ahead, behind) = ahead_behind(repo);
         let stashed = stash_count(repo);
         Self {
-            repo_name,
-            branch,
-            detached,
             state,
             staged,
             modified,
@@ -75,6 +82,7 @@ impl RepoStatus {
             ahead,
             behind,
             stashed,
+            ..head
         }
     }
 
@@ -337,16 +345,18 @@ pub(crate) fn render_prompt_segment(
         // Final arrow to terminal bg (236)
         let _ = write!(out, "{}{}{ARROW}", fg(prev), bg(236));
     } else {
-        // Green bar (clean). Stash indicator shown as a chip but doesn't flip
-        // the bar to dirty.
+        // A branch without recent status gets a neutral bar. Stash alone
+        // stays on a separate chip.
+        let branch_bg = if outdated { 240 } else { 148 };
+        let label_color = if outdated { 15 } else { 0 };
         if s.stashed > 0 {
             let _ = write!(
                 out,
                 "{} {}{BRANCH_ICON} {}{freshness} {}{}{ARROW} {}{}\u{2691} {}{}{ARROW}",
-                arrow(from_bg, 148),
-                fg(0),
+                arrow(from_bg, branch_bg),
+                fg(label_color),
                 s.branch,
-                fg(148),
+                fg(branch_bg),
                 bg(20),
                 fg(15),
                 s.stashed,
@@ -357,10 +367,10 @@ pub(crate) fn render_prompt_segment(
             let _ = write!(
                 out,
                 "{} {}{BRANCH_ICON} {}{freshness} {}{}{ARROW}",
-                arrow(from_bg, 148),
-                fg(0),
+                arrow(from_bg, branch_bg),
+                fg(label_color),
                 s.branch,
-                fg(148),
+                fg(branch_bg),
                 bg(236),
             );
         }

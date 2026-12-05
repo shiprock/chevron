@@ -413,10 +413,8 @@ impl Term {
         cmd.env("LANG", "en_US.UTF-8");
         cmd.env("LC_ALL", "en_US.UTF-8");
         cmd.env("CHEVRON_NO_DAEMON", "1");
-        // Live is on by default now; keep it off for the non-live tests so
-        // they don't each spawn a (daemon-less, immediately-exiting)
-        // `chevron subscribe`. LiveFixture re-exports CHEVRON_LIVE=1 in its
-        // .zshrc, which the init preamble honors.
+        // Keep this isolated from any inherited opt-in. LiveFixture sets
+        // CHEVRON_LIVE=1 explicitly in its .zshrc.
         cmd.env("CHEVRON_LIVE", "0");
         // The retired v1 prompt cache lived under XDG_RUNTIME_DIR and
         // init still removes leftovers there; point it at the test home
@@ -3655,6 +3653,15 @@ impl LiveFixture {
     /// Another interactive shell on the same daemon, starting at `cwd`.
     /// Count callback entries, including events discarded by the shell filter.
     fn peer(&self, cwd: &std::path::Path, scope: &str) -> (Term, std::path::PathBuf) {
+        self.peer_with_live(cwd, scope, "export CHEVRON_LIVE=1")
+    }
+
+    fn peer_with_live(
+        &self,
+        cwd: &std::path::Path,
+        scope: &str,
+        live_setup: &'static str,
+    ) -> (Term, std::path::PathBuf) {
         let log_slot = Arc::new(Mutex::new(std::path::PathBuf::new()));
         let log_out = Arc::clone(&log_slot);
         let socket = self.sockdir.path().to_path_buf();
@@ -3670,7 +3677,8 @@ impl LiveFixture {
                 *log_out.lock().unwrap() = log;
                 std::fs::write(home.join(".zshrc"), format!(
                     "path=({path_dirs} $path)\n\
-                     export CHEVRON_SOCKET_DIR='{}' CHEVRON_LIVE=1 CHEVRON_LIVE_SCOPE={scope} CHEVRON_HISTORY=0\n\
+                     export CHEVRON_SOCKET_DIR='{}' CHEVRON_LIVE_SCOPE={scope} CHEVRON_HISTORY=0\n\
+                     {live_setup}\n\
                      unset CHEVRON_NO_DAEMON\n\
                      cd '{}'\n\
                      eval \"$(chevron init zsh)\"\n\
@@ -3805,6 +3813,38 @@ fn callback_count(path: &std::path::Path) -> usize {
         .unwrap_or_default()
         .lines()
         .count()
+}
+
+#[test]
+#[ignore = "daemon-backed live-loop e2e; run by the live-e2e CI job"]
+#[cfg(feature = "daemon")]
+fn default_git_prompt_updates_on_enter_without_repainting_input() {
+    let fx = LiveFixture::spawn();
+    let (term, log) = fx.peer_with_live(&fx.home, "cwd", "unset CHEVRON_LIVE");
+    term.send("echo STABLE_");
+    term.wait_for("partially typed input on the first branch", |screen| {
+        let line = last_nonempty(screen);
+        line.contains("base") && line.contains("echo STABLE_")
+    });
+    git_in(&fx.home, &["checkout", "-qb", "nextbranch"]);
+    fx.fire_home_git_event();
+    // The opt-in peer makes this wait a positive check that the daemon
+    // and event path noticed the checkout before we inspect the idle peer.
+    fx.term.wait_for("live peer to repaint", |screen| {
+        last_nonempty(screen).contains("nextbranch")
+    });
+    assert_eq!(callback_count(&log), 0);
+    assert!(term.with_screen(|screen| {
+        let line = last_nonempty(screen);
+        line.contains("base") && line.contains("echo STABLE_")
+    }));
+    term.send_line("INPUT");
+    term.wait_for("next foreground prompt to show the new branch", |screen| {
+        lines(screen)
+            .iter()
+            .any(|line| line.trim() == "STABLE_INPUT")
+            && last_nonempty(screen).contains("nextbranch")
+    });
 }
 
 /// Shell-side filtering alone hides redraws but still wakes every shell.

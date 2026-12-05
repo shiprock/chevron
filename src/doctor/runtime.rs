@@ -430,14 +430,15 @@ mod tests {
 
     #[test]
     fn inherited_disable_wins_over_config_and_is_not_an_error() {
-        let check = live_check(&ShellConfig::default(), Some("0"), true);
+        let enabled = ShellConfig {
+            live: true,
+            ..ShellConfig::default()
+        };
+        let check = live_check(&enabled, Some("0"), true);
         assert_eq!(check.severity, Severity::Info);
         assert!(check.value.starts_with("disabled"));
         assert!(check.value.contains("inherited CHEVRON_LIVE"));
-        let cfg = ShellConfig {
-            live: false,
-            ..ShellConfig::default()
-        };
+        let cfg = ShellConfig::default();
         assert!(
             live_check(&cfg, Some("1"), true)
                 .value

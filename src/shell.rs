@@ -1375,8 +1375,7 @@ mod tests {
         ));
         assert!(out.contains("export CHEVRON_ASYNC=\"${CHEVRON_ASYNC-0}\""));
         assert!(out.contains("export CHEVRON_HISTORY=\"${CHEVRON_HISTORY-1}\""));
-        // Live prompt is on by default now (graduated, chevron-ffu).
-        assert!(out.contains("export CHEVRON_LIVE=\"${CHEVRON_LIVE-1}\""));
+        assert!(out.contains("export CHEVRON_LIVE=\"${CHEVRON_LIVE-0}\""));
         assert!(out.contains("export CHEVRON_LIVE_SCOPE=\"${CHEVRON_LIVE_SCOPE-cwd}\""));
     }
 
@@ -2710,8 +2709,7 @@ mod tests {
     #[test]
     fn zsh_live_subscriber_gated_on_env() {
         let out = init_zsh();
-        // The spawn block is gated on CHEVRON_LIVE != 0. The preamble now
-        // defaults it on (graduated, chevron-ffu); CHEVRON_LIVE=0 opts out.
+        // Only opt-in shells start a subscriber.
         assert!(
             out.contains("${CHEVRON_LIVE:-0}"),
             "live subscriber should be gated on CHEVRON_LIVE env var"

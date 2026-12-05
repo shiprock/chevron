@@ -147,6 +147,8 @@ pub enum StateMsg {
         workdir: PathBuf,
         git_dir: PathBuf,
         repo: git2::Repository,
+        branch: String,
+        detached: bool,
         reply: Sender<Response>,
         tx: Sender<StateMsg>,
     },
@@ -275,12 +277,18 @@ impl State {
             || now.duration_since(entry.stored_at) >= STALE_MARKER_AGE
     }
 
-    fn prompt_status(&mut self, workdir: &Path, git_dir: &Path, ttl: Duration) -> Response {
+    fn prompt_status(
+        &mut self,
+        workdir: &Path,
+        git_dir: &Path,
+        head: (&str, bool),
+        ttl: Duration,
+    ) -> Response {
         let now = Instant::now();
-        let entry = self
-            .cache
-            .get(workdir)
-            .filter(|entry| entry.git_dir == git_dir);
+        let entry = self.cache.get(workdir).filter(|entry| {
+            entry.git_dir == git_dir
+                && (entry.status.branch.as_str(), entry.status.detached) == head
+        });
         if let Some(entry) = entry {
             self.last_query.insert(workdir.to_path_buf(), now);
             if self.is_fresh(workdir, entry, now, ttl) {
@@ -296,7 +304,7 @@ impl State {
         }
     }
 
-    fn queue_refresh(&mut self, refresh: GitRefresh, ttl: Duration) {
+    fn queue_refresh(&mut self, refresh: GitRefresh) {
         if self.refreshing.contains(&refresh.workdir)
             || self
                 .refresh_queue
@@ -307,10 +315,10 @@ impl State {
             return;
         }
         self.refresh_queue.push_back(refresh);
-        self.start_refreshes(ttl);
+        self.start_refreshes();
     }
 
-    fn start_refreshes(&mut self, ttl: Duration) {
+    fn start_refreshes(&mut self) {
         while self.refreshing.len() < MAX_REFRESHES {
             let Some(GitRefresh {
                 workdir,
@@ -321,11 +329,6 @@ impl State {
             else {
                 break;
             };
-            if self.cache.get(&workdir).is_some_and(|entry| {
-                entry.git_dir == git_dir && self.is_fresh(&workdir, entry, Instant::now(), ttl)
-            }) {
-                continue;
-            }
             self.ensure_watch(&git_dir, &workdir);
             let refresh_key = workdir.clone();
             let worker = std::thread::Builder::new()
@@ -792,22 +795,21 @@ fn run_inner(
                 workdir,
                 git_dir,
                 repo,
+                branch,
+                detached,
                 reply,
                 tx,
             } => {
-                let status = state.prompt_status(&workdir, &git_dir, ttl);
+                let status = state.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
                 let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
                 let _ = reply.send(status);
                 if refresh {
-                    state.queue_refresh(
-                        GitRefresh {
-                            workdir,
-                            git_dir,
-                            repo,
-                            tx,
-                        },
-                        ttl,
-                    );
+                    state.queue_refresh(GitRefresh {
+                        workdir,
+                        git_dir,
+                        repo,
+                        tx,
+                    });
                 }
             }
             StateMsg::PromptRefreshDone {
@@ -817,7 +819,7 @@ fn run_inner(
                 status,
             } => {
                 state.finish_refresh(workdir, &git_dir, computed_at, status);
-                state.start_refreshes(ttl);
+                state.start_refreshes();
             }
             StateMsg::Insert {
                 workdir,
@@ -1152,17 +1154,26 @@ mod tests {
         let started = Instant::now();
         assert!(state.insert(&workdir, &git_dir, status.clone(), started));
         assert_eq!(
-            state.prompt_status(&workdir, &git_dir, Duration::ZERO),
+            state.prompt_status(&workdir, &git_dir, ("main", false), Duration::ZERO),
             Response::Recent(status.clone())
+        );
+        assert_eq!(
+            state.prompt_status(&workdir, &git_dir, ("other", false), test_ttl()),
+            Response::Refreshing(None)
         );
         state.invalidate_for_event_paths(&[git_dir.join("HEAD")]);
         assert!(state.get(&workdir, test_ttl()).is_none());
         assert_eq!(
-            state.prompt_status(&workdir, &git_dir, test_ttl()),
+            state.prompt_status(&workdir, &git_dir, ("main", false), test_ttl()),
             Response::Refreshing(Some(status))
         );
         assert_eq!(
-            state.prompt_status(&workdir, &workdir.join("other.git"), test_ttl()),
+            state.prompt_status(
+                &workdir,
+                &workdir.join("other.git"),
+                ("main", false),
+                test_ttl()
+            ),
             Response::Refreshing(None)
         );
         assert!(!state.insert(&workdir, &git_dir, fixture("outdated"), started));
@@ -1179,15 +1190,12 @@ mod tests {
         let repo = crate::segments::testutil::init_repo(tmp.path());
         let (tx, _rx) = mpsc::channel();
         for _ in 0..3 {
-            state.queue_refresh(
-                GitRefresh {
-                    workdir: tmp.path().to_path_buf(),
-                    git_dir: repo.path().to_path_buf(),
-                    repo: git2::Repository::open(tmp.path()).unwrap(),
-                    tx: tx.clone(),
-                },
-                TTL,
-            );
+            state.queue_refresh(GitRefresh {
+                workdir: tmp.path().to_path_buf(),
+                git_dir: repo.path().to_path_buf(),
+                repo: git2::Repository::open(tmp.path()).unwrap(),
+                tx: tx.clone(),
+            });
         }
         assert_eq!(state.refresh_queue.len(), 1);
     }

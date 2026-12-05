@@ -110,19 +110,20 @@ and conditional execution cannot be verified statically.
 
 ### Live prompt
 
-On zsh, the prompt updates **between keystrokes** when repository state
+With live refresh enabled, the Zsh prompt updates **between keystrokes** when repository state
 changes — a background `git fetch` lands, a build finishes in another pane,
 a teammate's push arrives — without you pressing Enter. A background
 `chevron subscribe` helper streams events from chevrond over its socket and
 redraws the prompt in place; it reconnects on its own if the daemon
 restarts.
 
-This is **on by default** (it needs the `daemon` feature, which is in the
-default build). Controls:
+Live refresh is opt-in and needs the `daemon` feature, which ships in the
+default build. Set `[shell] live = true` in your Chevron config or export
+`CHEVRON_LIVE=1`. Controls:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `CHEVRON_LIVE` | `1` | Set `0` to disable the live prompt entirely. |
+| `CHEVRON_LIVE` | `0` | Set `1` to enable live prompt redraws in Zsh. |
 | `CHEVRON_LIVE_SCOPE` | `cwd` | `cwd` filters events at the daemon before waking the shell, including from repo subdirectories; `all` receives every repo's events (e.g. cross-pane awareness). |
 
 Subscriptions follow directory changes (including symlinked paths).
@@ -130,12 +131,11 @@ Subscriptions follow directory changes (including symlinked paths).
 `--shell-cwd PATH` selects events from that physical directory or its ancestors.
 Older daemons fall back to shell-side filtering until restarted.
 
-With a current daemon running, interactive prompts use the latest available
-Git snapshot and let the daemon refresh it in the background. A `~` after
-the branch marks Git data that was invalidated or is more than a second old.
-The first prompt in a worktree may omit Git status until its first scan
-finishes. Zsh live refresh can update an open prompt when the result arrives.
-Standalone Git queries still wait for a result.
+Interactive prompts show the current Git branch on the first paint. The
+daemon computes full status in the background. A `~` after the branch marks
+pending or outdated counts. With live refresh off, the next prompt picks up
+completed results and the current input line stays steady. Standalone Git
+queries still wait for a full result.
 
 The redraw reuses the async render path, so it is safe across PS2
 continuations and transient-prompt collapse. Distro builds without the
