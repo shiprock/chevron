@@ -357,10 +357,10 @@ pub(crate) fn render_prompt_segment(
         // Final arrow to terminal bg (236)
         let _ = write!(out, "{}{}{ARROW}", fg(prev), bg(236));
     } else {
-        // A branch with unknown counts gets a neutral bar. Stash alone
+        // Blue marks a known branch with pending counts. Stash alone
         // stays on a separate chip.
         let (branch_bg, label_color) = if freshness == PromptFreshness::BranchOnly {
-            (240, 15)
+            (25, 15)
         } else {
             (148, 0)
         };
@@ -442,13 +442,13 @@ mod tests {
     }
 
     #[test]
-    fn only_unknown_counts_use_neutral_branch_color() {
+    fn only_unknown_counts_use_blue() {
         let status = clean_status();
         let (cached, _) = render_prompt_segment(Some(&status), Some(237), PromptFreshness::Stale);
         let (branch_only, _) =
             render_prompt_segment(Some(&status), Some(237), PromptFreshness::BranchOnly);
         assert!(cached.contains(bg(148)) && cached.contains(" ~"));
-        assert!(branch_only.contains(bg(240)) && branch_only.contains(" ~"));
+        assert!(branch_only.contains(bg(25)) && branch_only.contains(" ~"));
     }
 
     // ── Behavior tests (using top-level render() against real repos) ────

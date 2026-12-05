@@ -44,6 +44,8 @@ use crate::segments::git::{PromptFreshness, RepoStatus};
 /// Maximum time a cold prompt request waits for the background Git scan.
 #[cfg(feature = "daemon")]
 const PROMPT_COLD_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+#[cfg(feature = "daemon")]
+const INITIAL_CWD_ENV: &str = "CHEVRON_DAEMON_INITIAL_CWD";
 
 /// Unified status entry point used by `chevron git`, the prompt path, and
 /// `chevron tmux-title`. With the `daemon` feature enabled (default), this
@@ -71,7 +73,7 @@ pub fn status_for_cwd(cwd: &Path) -> Option<RepoStatus> {
             // here: spawning after a mere miss made every prompt
             // outside a repository take the daemon lock, and start a
             // second daemon the moment the lock file had been purged.
-            client::Query::NoDaemon => client::try_spawn_async(),
+            client::Query::NoDaemon => client::try_spawn_for_cwd(Some(&canon)),
         }
     }
     let mut repo = git2::Repository::discover(&canon).ok()?;

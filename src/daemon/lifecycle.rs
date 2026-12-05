@@ -288,6 +288,16 @@ pub fn serve() -> io::Result<()> {
 
     spawn_watchdog(&hooks, state_tx.clone(), Arc::clone(&claim))?;
 
+    if let Some(cwd) = std::env::var_os(super::INITIAL_CWD_ENV)
+        .map(std::path::PathBuf::from)
+        .filter(|cwd| cwd.is_absolute())
+    {
+        let tx = state_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("chevrond-initial-git".into())
+            .spawn(move || listener::warm_worktree(&cwd, &tx));
+    }
+
     listener::serve_loop(&unix_listener, &state_tx, &hooks);
 
     // Orderly drain: no further event is accepted (handlers answer ERR

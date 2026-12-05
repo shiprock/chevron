@@ -385,6 +385,11 @@ fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>, wait: Duration)
     Response::Branch(branch)
 }
 
+/// Schedule the initial worktree scan without holding up daemon startup.
+pub(super) fn warm_worktree(cwd: &Path, state_tx: &Sender<StateMsg>) {
+    let _ = handle_prompt_status(cwd, state_tx, Duration::ZERO);
+}
+
 /// Discover the repo at `cwd`, consult the cache, and compute on miss.
 /// Returns the response to send back to the client.
 #[must_use]
@@ -727,6 +732,22 @@ mod tests {
                 assert_eq!(result, Response::Branch(branch.clone()));
             }
         }
+    }
+
+    #[test]
+    fn startup_queues_the_git_worktree_without_waiting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let (tx, rx) = mpsc::channel();
+        warm_worktree(tmp.path(), &tx);
+        let StateMsg::GetPromptStatus {
+            workdir, branch, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected a queued worktree scan");
+        };
+        assert_eq!(workdir, tmp.path().canonicalize().unwrap());
+        assert_eq!(branch, RepoStatus::branch_only(&repo).branch);
     }
 
     #[test]

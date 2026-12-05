@@ -88,7 +88,7 @@ pub(super) fn prompt_status(
     use crate::segments::git::PromptFreshness;
 
     let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
-        try_spawn_async();
+        try_spawn_for_cwd(Some(cwd));
         return (branch_only(cwd), PromptFreshness::BranchOnly);
     };
     let request = proto::Request::PromptStatus(cwd.to_path_buf());
@@ -346,6 +346,10 @@ pub fn publish_event_or_spool_with_timeout(req: &proto::Request, timeout: Durati
 /// have spawned) still race for the same lock once they run
 /// [`lifecycle::serve`], so at most one daemon ends up bound to the socket.
 pub fn try_spawn_async() {
+    try_spawn_for_cwd(std::env::current_dir().ok().as_deref());
+}
+
+pub(super) fn try_spawn_for_cwd(cwd: Option<&Path>) {
     let dir = paths::socket_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -356,10 +360,10 @@ pub fn try_spawn_async() {
     let Ok(_lock) = lifecycle::try_lock_exclusive(&paths::lock_path()) else {
         return;
     };
-    let _ = spawn_detached();
+    let _ = spawn_detached(cwd);
 }
 
-fn spawn_detached() -> std::io::Result<()> {
+fn spawn_detached(cwd: Option<&Path>) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("daemon")
@@ -367,6 +371,11 @@ fn spawn_detached() -> std::io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute()) {
+        cmd.env(super::INITIAL_CWD_ENV, cwd);
+    } else {
+        cmd.env_remove(super::INITIAL_CWD_ENV);
+    }
     // SAFETY: setsid() is async-signal-safe and the only effect we want in
     // the forked child — it detaches us from the controlling terminal so
     // the daemon survives the spawning shell's exit.
