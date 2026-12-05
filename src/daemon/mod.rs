@@ -1,24 +1,15 @@
 //! chevrond — TTL-cached daemon serving git `RepoStatus` over a Unix socket.
 //!
-//! ## Why
-//!
-//! Every prompt redraw recomputes git status from scratch. libgit2 status on a
-//! medium repo costs 1–5 ms; the user notices when typing fast. A long-lived
-//! daemon that keeps state hot per-repo and answers in ~50 µs eliminates that
-//! perceptible delay.
-//!
 //! ## Architecture
 //!
 //! - **Listener thread** owns the `UnixListener`. Each accepted connection is
 //!   handed to a freshly spawned handler thread (one thread per connection).
 //! - **Handler thread** parses the request, runs `Repository::discover` to find
-//!   the workdir, asks the state thread for a fresh entry, and on miss runs
-//!   `RepoStatus::compute` itself before sending the result back via `Insert`.
-//!   Keeping compute off the state thread means a single slow repo can't stall
-//!   queries for other repos.
-//! - **State thread** owns the `HashMap<PathBuf, CacheEntry>`. Two message
-//!   kinds: `Get` (returns `Option<RepoStatus>` only if the entry is within
-//!   the TTL) and `Insert`. No I/O, no libgit2.
+//!   the workdir, and asks the state thread for a snapshot. Standalone status
+//!   requests can compute inline in the handler on a miss.
+//! - **State thread** owns the snapshot cache and Git directory watches.
+//!   It coalesces interactive refresh requests and delegates scans to a
+//!   bounded set of workers, so a slow scan stays off the prompt path.
 //!
 //! All inter-thread comms via `std::sync::mpsc`. No tokio, no async runtime —
 //! prompt workloads are low-QPS and the actor model gives clean panic
@@ -31,11 +22,6 @@
 //! socket, kv-encoded responses with percent-escaping for string fields. This
 //! keeps the protocol debuggable with `socat - UNIX-CONNECT:…/chevrond.sock`.
 //!
-//! ## Phase 1 scope
-//!
-//! Only TTL-based invalidation (1 second). Filesystem watching arrives in
-//! phase 2 (chevron-1yz.4), `core.fsmonitor` in phase 3 (chevron-1yz.2).
-
 #[cfg(feature = "daemon")]
 pub mod client;
 #[cfg(feature = "daemon")]
@@ -86,4 +72,15 @@ pub fn status_for_cwd(cwd: &Path) -> Option<RepoStatus> {
     }
     let mut repo = git2::Repository::discover(&canon).ok()?;
     Some(RepoStatus::compute(&mut repo))
+}
+
+/// Resolve Git for an interactive prompt. The flag marks outdated data.
+pub(crate) fn prompt_status_for_cwd(cwd: &Path) -> (Option<RepoStatus>, bool) {
+    #[cfg(all(feature = "daemon", not(test)))]
+    if std::env::var_os("CHEVRON_NO_DAEMON").is_none() {
+        // PromptContext normally supplies the physical CWD. The daemon
+        // resolves the worktree before looking up the snapshot.
+        return client::prompt_status(cwd);
+    }
+    (status_for_cwd(cwd), false)
 }

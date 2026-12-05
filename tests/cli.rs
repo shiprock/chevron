@@ -3188,29 +3188,35 @@ fn doctor_locale_check_honors_lc_ctype() {
 /// the shell inside running for good.
 #[test]
 fn capture_passes_no_pty_descriptors_on_to_the_command() {
+    use std::os::unix::process::CommandExt as _;
+
     // What the command sees open beyond stdio; `[` is a builtin, so
     // /dev/fd is the shell's own table.
     let probe =
         "for fd in 3 4 5 6 7 8 9; do [ -e /dev/fd/$fd ] && echo open:$fd; done; echo probed";
     let dir = TempDir::new().unwrap();
-    let direct = std::process::Command::new("sh")
-        .args(["-c", probe])
-        .output()
-        .unwrap();
-    let captured = cmd()
+    let mut capture = cmd();
+    capture
         .args(["capture", "sh", "-c", probe])
-        .env("CHEVRON_SOCKET_DIR", dir.path())
-        .output()
-        .unwrap();
+        .env("CHEVRON_SOCKET_DIR", dir.path());
+    // Other PTY tests can transiently open inheritable descriptors in
+    // the shared test process. Clear the probe range at Chevron's exec
+    // boundary so the probe sees only descriptors Chevron passed on.
+    // SAFETY: fcntl is async-signal-safe and operates on this fork's table.
+    unsafe {
+        capture.pre_exec(|| {
+            for fd in 3..=9 {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let captured = capture.output().unwrap();
     assert!(captured.status.success(), "{captured:?}");
-    let lines = |out: &[u8]| -> Vec<String> {
-        String::from_utf8_lossy(out)
-            .lines()
-            .map(|l| l.trim_end().to_string())
-            .collect()
-    };
-    assert!(lines(&direct.stdout).contains(&"probed".to_string()));
-    assert_eq!(lines(&captured.stdout), lines(&direct.stdout));
+    assert_eq!(String::from_utf8_lossy(&captured.stdout).trim(), "probed");
 }
 
 /// Input that is not a terminal is the command's own to read, byte for

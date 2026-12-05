@@ -14,6 +14,7 @@
 //! Requests (client → server):
 //!   HELLO <version>
 //!   STATUS <path>
+//!   PROMPT_STATUS <path>
 //!   CMD_START id=<ulid> session=<ulid> host=<host> cwd=<path> started_at=<ms> cmd=<cmd>
 //!   CMD_END id=<ulid> finished_at=<ms> duration_ms=<u64> exit=<i32>
 //!   SUBSCRIBE [cwd=<path>]
@@ -23,6 +24,9 @@
 //! Responses (server → client):
 //!   HELLO <version>
 //!   OK key=value key=value ...
+//!   RECENT key=value key=value ...
+//!   STALE key=value key=value ...
+//!   PENDING
 //!   ACK
 //!   NONE
 //!   EVENT type=<topic> [cwd=<path>] [id=<ulid>]
@@ -30,6 +34,13 @@
 //!   VERSION binary=<x.y.z> proto=<u32> schema=<n> [build=<id>]
 //!   ERR <reason>
 //! ```
+//!
+//! `PROMPT_STATUS` is an additive v1 request. It returns `OK` for a fresh
+//! snapshot, `NONE` outside a worktree, or a refresh reply without waiting
+//! for a Git scan. `RECENT` and `STALE` carry the same fields as `OK` and
+//! indicate a cached result undergoing refresh. `STALE` is visibly marked
+//! in the prompt. `PENDING` has no usable snapshot yet. `STATUS` retains
+//! its synchronous behavior for older clients and standalone queries.
 //!
 //! ## Connection states
 //!
@@ -177,6 +188,7 @@ pub struct DaemonVersion {
 pub enum Request {
     Hello(u32),
     Status(PathBuf),
+    PromptStatus(PathBuf),
     CmdStart(CmdStartEvent),
     CmdEnd(CmdEndEvent),
     Subscribe(SubscribeSpec),
@@ -191,6 +203,10 @@ pub enum Response {
     Hello(u32),
     /// `Some` → `OK …`; `None` → `NONE` (no repo discovered at the given path).
     Status(Option<RepoStatus>),
+    /// A prompt can use the previous status while the daemon refreshes it.
+    Refreshing(Option<RepoStatus>),
+    /// A recently cached status that is being refreshed on its normal cadence.
+    Recent(RepoStatus),
     /// Generic acknowledgement for fire-and-forget messages
     /// (`CMD_START`, `CMD_END`, `SUBSCRIBE`).
     Ack,
@@ -238,6 +254,9 @@ pub fn encode_request(req: &Request) -> String {
     match req {
         Request::Hello(v) => format!("HELLO {v}"),
         Request::Status(p) => format!("STATUS {}", percent_encode(&p.to_string_lossy())),
+        Request::PromptStatus(p) => {
+            format!("PROMPT_STATUS {}", percent_encode(&p.to_string_lossy()))
+        }
         Request::CmdStart(e) => encode_cmd_start(e),
         Request::CmdEnd(e) => encode_cmd_end(e),
         Request::Subscribe(s) => encode_subscribe(s),
@@ -251,7 +270,10 @@ pub fn encode_response(resp: &Response) -> String {
     match resp {
         Response::Hello(v) => format!("HELLO {v}"),
         Response::Status(None) => "NONE".to_string(),
-        Response::Status(Some(s)) => encode_status_ok(s),
+        Response::Status(Some(s)) => encode_status("OK", s),
+        Response::Refreshing(None) => "PENDING".to_string(),
+        Response::Refreshing(Some(s)) => encode_status("STALE", s),
+        Response::Recent(s) => encode_status("RECENT", s),
         Response::Ack => "ACK".to_string(),
         Response::Event(e) => encode_event(e),
         Response::Ping(ts) => format!("PING {ts}"),
@@ -329,9 +351,9 @@ fn encode_cmd_end(e: &CmdEndEvent) -> String {
     out
 }
 
-fn encode_status_ok(s: &RepoStatus) -> String {
+fn encode_status(opcode: &str, s: &RepoStatus) -> String {
     let mut out = String::with_capacity(256);
-    out.push_str("OK");
+    out.push_str(opcode);
     write_kv_str(&mut out, "repo_name", &s.repo_name);
     write_kv_str(&mut out, "branch", &s.branch);
     write_kv_bool(&mut out, "detached", s.detached);
@@ -424,13 +446,18 @@ pub fn decode_request(line: &str) -> Result<Request, ProtoError> {
                 .map_err(|_| ProtoError::Malformed("HELLO version not a u32"))?;
             Ok(Request::Hello(v))
         }
-        "STATUS" => {
+        "STATUS" | "PROMPT_STATUS" => {
             let path_enc = rest.trim();
             if path_enc.is_empty() {
                 return Err(ProtoError::Malformed("STATUS requires a path"));
             }
             let path = percent_decode(path_enc)?;
-            Ok(Request::Status(PathBuf::from(path)))
+            let path = PathBuf::from(path);
+            if op == "STATUS" {
+                Ok(Request::Status(path))
+            } else {
+                Ok(Request::PromptStatus(path))
+            }
         }
         "CMD_START" => decode_cmd_start(rest).map(Request::CmdStart),
         "CMD_END" => decode_cmd_end(rest).map(Request::CmdEnd),
@@ -579,6 +606,9 @@ pub fn decode_response(line: &str) -> Result<Response, ProtoError> {
         }
         "VERSION" => decode_version(rest).map(Response::Version),
         "OK" => decode_status_ok(rest).map(|s| Response::Status(Some(s))),
+        "STALE" => decode_status_ok(rest).map(|s| Response::Refreshing(Some(s))),
+        "RECENT" => decode_status_ok(rest).map(Response::Recent),
+        "PENDING" if rest.trim().is_empty() => Ok(Response::Refreshing(None)),
         "ERR" => {
             let reason = percent_decode(rest.trim())?;
             Ok(Response::Err(reason))

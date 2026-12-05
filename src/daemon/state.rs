@@ -2,9 +2,9 @@
 //! filesystem watcher over each repo's gitdir.
 //!
 //! Single thread, message-driven via `std::sync::mpsc`. The state thread
-//! never does libgit2 work; it stores/retrieves cache entries and drops
-//! them in response to FS events. Handler threads compute on cache miss
-//! and feed results back via [`StateMsg::Insert`].
+//! never scans Git. Synchronous status handlers fill their own cache misses.
+//! Interactive requests can use the previous snapshot while dedicated workers
+//! refresh it. Both paths send completed snapshots back to this actor.
 //!
 //! ## Phase 2: FS-watch invalidation
 //!
@@ -13,8 +13,8 @@
 //! submodules and worktrees, where `.git` is a file pointing elsewhere).
 //! When any path under that gitdir changes, the watcher callback sends
 //! [`StateMsg::FsEvent`] with the changed paths. The state thread walks
-//! each path's ancestors, finds the registered gitdir, and drops the
-//! cache entry. The next query recomputes from a fresh libgit2 walk.
+//! each path's ancestors, finds the registered gitdir, and marks the
+//! cache entry outdated. The next request triggers a fresh libgit2 walk.
 //!
 //! Working-tree edits (vim saves, build artifacts) don't touch the
 //! gitdir, so they aren't caught by the watcher. A short TTL ([`TTL`],
@@ -27,7 +27,7 @@
 //! default). To stay well under any limit, [`MAX_WATCHES`] caps the
 //! watched set; LRU eviction reclaims slots when a new repo wants in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{PoisonError, RwLock};
@@ -38,13 +38,19 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
 
 use super::paths;
-use super::proto::{CmdEndEvent, CmdStartEvent, EventPayload};
+use super::proto::{CmdEndEvent, CmdStartEvent, EventPayload, Response};
 use crate::segments::git::RepoStatus;
 
 /// Cache freshness window. Tight enough that working-tree edits not
 /// covered by the gitdir watcher (vim saves, etc.) reach the prompt
 /// within one frame.
 pub const TTL: Duration = Duration::from_millis(100);
+
+// Bound both scanning pressure and the number of repositories waiting to scan.
+const MAX_REFRESHES: usize = 4;
+const MAX_QUEUED_REFRESHES: usize = 32;
+const STALE_MARKER_AGE: Duration = Duration::from_secs(1);
+const MAX_STALE_AGE: Duration = Duration::from_secs(30);
 
 /// Soft cap on simultaneously-watched repos. Linux default
 /// `fs.inotify.max_user_watches` is 8192 system-wide; a recursive watch
@@ -91,8 +97,17 @@ fn is_transient_gitdir_path(path: &Path) -> bool {
 }
 
 struct CacheEntry {
+    git_dir: PathBuf,
     status: RepoStatus,
     computed_at: Instant,
+    stored_at: Instant,
+}
+
+struct GitRefresh {
+    workdir: PathBuf,
+    git_dir: PathBuf,
+    repo: git2::Repository,
+    tx: Sender<StateMsg>,
 }
 
 impl CacheEntry {
@@ -128,6 +143,19 @@ pub enum StateMsg {
         workdir: PathBuf,
         reply: Sender<Option<RepoStatus>>,
     },
+    GetPromptStatus {
+        workdir: PathBuf,
+        git_dir: PathBuf,
+        repo: git2::Repository,
+        reply: Sender<Response>,
+        tx: Sender<StateMsg>,
+    },
+    PromptRefreshDone {
+        workdir: PathBuf,
+        git_dir: PathBuf,
+        computed_at: Instant,
+        status: Option<RepoStatus>,
+    },
     /// Store a freshly-computed status and (idempotently) register a
     /// filesystem watch on the repo's gitdir. `computed_at` is when the
     /// compute STARTED: the status reflects the repo no later than
@@ -139,7 +167,7 @@ pub enum StateMsg {
         computed_at: Instant,
     },
     /// Path(s) changed inside a watched gitdir. The state thread walks
-    /// each path's ancestors to find the registered gitdir, then drops
+    /// each path's ancestors to find the registered gitdir, then invalidates
     /// that workdir's cache entry. Sent by the notify watcher callback;
     /// also useful for hand-driven tests.
     FsEvent(Vec<PathBuf>),
@@ -171,6 +199,8 @@ pub enum StateMsg {
 /// Internal state owned by the actor loop.
 struct State {
     cache: HashMap<PathBuf, CacheEntry>,
+    refreshing: HashSet<PathBuf>,
+    refresh_queue: VecDeque<GitRefresh>,
     /// `git_dir → workdir`. Keyed by gitdir so FS events (which arrive
     /// with paths inside the gitdir) can resolve back to the workdir.
     watches: HashMap<PathBuf, PathBuf>,
@@ -207,6 +237,8 @@ impl State {
     fn new(watcher: Option<RecommendedWatcher>, db: Connection) -> Self {
         Self {
             cache: HashMap::new(),
+            refreshing: HashSet::new(),
+            refresh_queue: VecDeque::new(),
             watches: HashMap::new(),
             last_query: HashMap::new(),
             last_invalidated: HashMap::new(),
@@ -224,11 +256,130 @@ impl State {
         self.last_query.insert(workdir.to_path_buf(), now);
         self.cache
             .get(workdir)
-            .filter(|e| e.is_fresh(now, ttl))
+            .filter(|e| self.is_fresh(workdir, e, now, ttl))
             .map(|e| e.status.clone())
     }
 
-    fn insert(&mut self, workdir: &Path, git_dir: &Path, status: RepoStatus, computed_at: Instant) {
+    fn is_fresh(&self, workdir: &Path, entry: &CacheEntry, now: Instant, ttl: Duration) -> bool {
+        entry.is_fresh(now, ttl) && !self.was_invalidated(workdir, entry)
+    }
+
+    fn was_invalidated(&self, workdir: &Path, entry: &CacheEntry) -> bool {
+        self.last_invalidated
+            .get(workdir)
+            .is_some_and(|at| *at >= entry.computed_at)
+    }
+
+    fn show_stale_marker(&self, workdir: &Path, entry: &CacheEntry, now: Instant) -> bool {
+        self.was_invalidated(workdir, entry)
+            || now.duration_since(entry.stored_at) >= STALE_MARKER_AGE
+    }
+
+    fn prompt_status(&mut self, workdir: &Path, git_dir: &Path, ttl: Duration) -> Response {
+        let now = Instant::now();
+        let entry = self
+            .cache
+            .get(workdir)
+            .filter(|entry| entry.git_dir == git_dir);
+        if let Some(entry) = entry {
+            self.last_query.insert(workdir.to_path_buf(), now);
+            if self.is_fresh(workdir, entry, now, ttl) {
+                return Response::Status(Some(entry.status.clone()));
+            }
+        }
+        match entry.filter(|entry| entry.is_fresh(now, MAX_STALE_AGE)) {
+            Some(entry) if self.show_stale_marker(workdir, entry, now) => {
+                Response::Refreshing(Some(entry.status.clone()))
+            }
+            Some(entry) => Response::Recent(entry.status.clone()),
+            None => Response::Refreshing(None),
+        }
+    }
+
+    fn queue_refresh(&mut self, refresh: GitRefresh, ttl: Duration) {
+        if self.refreshing.contains(&refresh.workdir)
+            || self
+                .refresh_queue
+                .iter()
+                .any(|queued| queued.workdir == refresh.workdir)
+            || self.refresh_queue.len() >= MAX_QUEUED_REFRESHES
+        {
+            return;
+        }
+        self.refresh_queue.push_back(refresh);
+        self.start_refreshes(ttl);
+    }
+
+    fn start_refreshes(&mut self, ttl: Duration) {
+        while self.refreshing.len() < MAX_REFRESHES {
+            let Some(GitRefresh {
+                workdir,
+                git_dir,
+                mut repo,
+                tx,
+            }) = self.refresh_queue.pop_front()
+            else {
+                break;
+            };
+            if self.cache.get(&workdir).is_some_and(|entry| {
+                entry.git_dir == git_dir && self.is_fresh(&workdir, entry, Instant::now(), ttl)
+            }) {
+                continue;
+            }
+            self.ensure_watch(&git_dir, &workdir);
+            let refresh_key = workdir.clone();
+            let worker = std::thread::Builder::new()
+                .name("chevrond-git-refresh".into())
+                .spawn(move || {
+                    let computed_at = Instant::now();
+                    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        RepoStatus::compute(&mut repo)
+                    }))
+                    .ok();
+                    let _ = tx.send(StateMsg::PromptRefreshDone {
+                        workdir,
+                        git_dir,
+                        computed_at,
+                        status,
+                    });
+                });
+            if worker.is_ok() {
+                self.refreshing.insert(refresh_key);
+            }
+        }
+    }
+
+    fn finish_refresh(
+        &mut self,
+        workdir: PathBuf,
+        git_dir: &Path,
+        computed_at: Instant,
+        status: Option<RepoStatus>,
+    ) {
+        self.refreshing.remove(&workdir);
+        if let Some(status) = status {
+            let now = Instant::now();
+            let redraw = self.cache.get(&workdir).is_none_or(|entry| {
+                entry.git_dir != git_dir
+                    || entry.status != status
+                    || self.show_stale_marker(&workdir, entry, now)
+            });
+            let installed = self.insert(&workdir, git_dir, status, computed_at);
+            // Announce new, changed, or visibly stale results. If an
+            // invalidation beat the scan, let live prompts request a retry.
+            if redraw || !installed {
+                self.broadcast_git_paced(workdir, now);
+            }
+        }
+    }
+
+    fn insert(
+        &mut self,
+        workdir: &Path,
+        git_dir: &Path,
+        status: RepoStatus,
+        computed_at: Instant,
+    ) -> bool {
         self.last_query
             .insert(workdir.to_path_buf(), Instant::now());
         // Computes run off-thread, so results arrive out of order with
@@ -246,12 +397,21 @@ impl State {
             self.cache.insert(
                 workdir.to_path_buf(),
                 CacheEntry {
+                    git_dir: git_dir.to_path_buf(),
                     status,
                     computed_at,
+                    stored_at: Instant::now(),
                 },
             );
         }
+        self.ensure_watch(git_dir, workdir);
+        !outdated
+    }
+
+    fn ensure_watch(&mut self, git_dir: &Path, workdir: &Path) {
         if !self.watches.contains_key(git_dir) {
+            self.last_query
+                .insert(workdir.to_path_buf(), Instant::now());
             if self.watches.len() >= MAX_WATCHES {
                 self.evict_lru();
             }
@@ -275,7 +435,6 @@ impl State {
                     continue;
                 }
                 let workdir = workdir.clone();
-                self.cache.remove(&workdir);
                 if !affected.contains(&workdir) {
                     affected.push(workdir);
                 }
@@ -355,6 +514,10 @@ impl State {
         let Some(stale_workdir) = self
             .last_query
             .iter()
+            .filter(|(path, _)| {
+                !self.refreshing.contains(*path)
+                    && self.watches.values().any(|workdir| workdir == *path)
+            })
             .min_by_key(|(_, t)| **t)
             .map(|(k, _)| k.clone())
         else {
@@ -375,6 +538,9 @@ impl State {
         self.cache.remove(&stale_workdir);
         self.last_query.remove(&stale_workdir);
         self.last_invalidated.remove(&stale_workdir);
+        self.last_broadcast.remove(&stale_workdir);
+        self.pending_broadcasts
+            .retain(|path| path != &stale_workdir);
     }
 
     fn record_cmd_start(&self, e: &CmdStartEvent) {
@@ -621,6 +787,37 @@ fn run_inner(
             StateMsg::Get { workdir, reply } => {
                 let hit = state.get(&workdir, ttl);
                 let _ = reply.send(hit);
+            }
+            StateMsg::GetPromptStatus {
+                workdir,
+                git_dir,
+                repo,
+                reply,
+                tx,
+            } => {
+                let status = state.prompt_status(&workdir, &git_dir, ttl);
+                let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
+                let _ = reply.send(status);
+                if refresh {
+                    state.queue_refresh(
+                        GitRefresh {
+                            workdir,
+                            git_dir,
+                            repo,
+                            tx,
+                        },
+                        ttl,
+                    );
+                }
+            }
+            StateMsg::PromptRefreshDone {
+                workdir,
+                git_dir,
+                computed_at,
+                status,
+            } => {
+                state.finish_refresh(workdir, &git_dir, computed_at, status);
+                state.start_refreshes(ttl);
             }
             StateMsg::Insert {
                 workdir,
@@ -944,6 +1141,55 @@ mod tests {
             behind: 0,
             stashed: 0,
         }
+    }
+
+    #[test]
+    fn prompt_only_reuses_snapshots_for_the_same_gitdir() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = PathBuf::from("/repo");
+        let git_dir = workdir.join(".git");
+        let status = fixture("main");
+        let started = Instant::now();
+        assert!(state.insert(&workdir, &git_dir, status.clone(), started));
+        assert_eq!(
+            state.prompt_status(&workdir, &git_dir, Duration::ZERO),
+            Response::Recent(status.clone())
+        );
+        state.invalidate_for_event_paths(&[git_dir.join("HEAD")]);
+        assert!(state.get(&workdir, test_ttl()).is_none());
+        assert_eq!(
+            state.prompt_status(&workdir, &git_dir, test_ttl()),
+            Response::Refreshing(Some(status))
+        );
+        assert_eq!(
+            state.prompt_status(&workdir, &workdir.join("other.git"), test_ttl()),
+            Response::Refreshing(None)
+        );
+        assert!(!state.insert(&workdir, &git_dir, fixture("outdated"), started));
+    }
+
+    #[test]
+    fn duplicate_prompt_refreshes_share_a_queue_entry() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        // Saturate the workers so the actor's queue stays observable.
+        state
+            .refreshing
+            .extend((0..MAX_REFRESHES).map(|id| PathBuf::from(id.to_string())));
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let (tx, _rx) = mpsc::channel();
+        for _ in 0..3 {
+            state.queue_refresh(
+                GitRefresh {
+                    workdir: tmp.path().to_path_buf(),
+                    git_dir: repo.path().to_path_buf(),
+                    repo: git2::Repository::open(tmp.path()).unwrap(),
+                    tx: tx.clone(),
+                },
+                TTL,
+            );
+        }
+        assert_eq!(state.refresh_queue.len(), 1);
     }
 
     /// Test-only TTL. Production [`TTL`] is 100 ms, but unit tests incur

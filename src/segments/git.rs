@@ -260,17 +260,26 @@ fn has_filter_attr(repo: &Repository, path: Option<&str>) -> bool {
 /// terminates cleanly.
 #[must_use]
 pub fn render_segment(status: Option<&RepoStatus>, from_bg: Option<u8>) -> (String, Option<u8>) {
+    render_prompt_segment(status, from_bg, false)
+}
+
+pub(crate) fn render_prompt_segment(
+    status: Option<&RepoStatus>,
+    from_bg: Option<u8>,
+    outdated: bool,
+) -> (String, Option<u8>) {
     let Some(s) = status else {
         return (arrow(from_bg, 236), Some(236));
     };
 
     let mut out = String::with_capacity(512);
+    let freshness = if outdated { " ~" } else { "" };
 
     if s.is_dirty() {
         // Pink bar: arrow from previous(usually path 237) to 161
         let _ = write!(
             out,
-            "{} {}{BRANCH_ICON} {} ",
+            "{} {}{BRANCH_ICON} {}{freshness} ",
             arrow(from_bg, 161),
             fg(15),
             s.branch,
@@ -333,7 +342,7 @@ pub fn render_segment(status: Option<&RepoStatus>, from_bg: Option<u8>) -> (Stri
         if s.stashed > 0 {
             let _ = write!(
                 out,
-                "{} {}{BRANCH_ICON} {} {}{}{ARROW} {}{}\u{2691} {}{}{ARROW}",
+                "{} {}{BRANCH_ICON} {}{freshness} {}{}{ARROW} {}{}\u{2691} {}{}{ARROW}",
                 arrow(from_bg, 148),
                 fg(0),
                 s.branch,
@@ -347,7 +356,7 @@ pub fn render_segment(status: Option<&RepoStatus>, from_bg: Option<u8>) -> (Stri
         } else {
             let _ = write!(
                 out,
-                "{} {}{BRANCH_ICON} {} {}{}{ARROW}",
+                "{} {}{BRANCH_ICON} {}{freshness} {}{}{ARROW}",
                 arrow(from_bg, 148),
                 fg(0),
                 s.branch,

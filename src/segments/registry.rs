@@ -131,8 +131,9 @@ impl Segment for GitSegment {
     }
 
     fn render(&self, ctx: &mut PromptContext, from_bg: Option<u8>) -> SegmentOutput {
-        let status = crate::daemon::status_for_cwd(std::path::Path::new(&ctx.pwd));
-        let (text, end_bg) = git::render_segment(status.as_ref(), from_bg);
+        let (status, outdated) =
+            crate::daemon::prompt_status_for_cwd(std::path::Path::new(&ctx.pwd));
+        let (text, end_bg) = git::render_prompt_segment(status.as_ref(), from_bg, outdated);
         ctx.repo_status = status;
         SegmentOutput { text, end_bg }
     }

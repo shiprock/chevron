@@ -17,8 +17,8 @@ use crate::segments::git::RepoStatus;
 
 /// Per-syscall timeout on the daemon's socket. The local daemon's actual
 /// reply latency is well under 1 ms; this is just a guard against a hung
-/// peer (e.g. the state thread deadlocked). On timeout we fall back to
-/// inline compute — the shell still gets a prompt.
+/// peer. Standalone queries fall back to inline compute on timeout.
+/// Interactive prompts omit Git when the daemon does not answer.
 const QUERY_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// Per-syscall timeout for fire-and-forget lifecycle events (`CMD_START`,
@@ -74,6 +74,36 @@ pub fn try_query(cwd: &Path) -> Query {
 }
 
 fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus> {
+    let request = proto::Request::Status(cwd.to_path_buf());
+    match query_status(conn, &request, timeout)? {
+        proto::Response::Status(status) => status,
+        _ => None,
+    }
+}
+
+#[cfg(not(test))]
+pub(super) fn prompt_status(cwd: &Path) -> (Option<RepoStatus>, bool) {
+    let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
+        return (super::status_for_cwd(cwd), false);
+    };
+    let request = proto::Request::PromptStatus(cwd.to_path_buf());
+    match query_status(&conn, &request, query_timeout()) {
+        Some(proto::Response::Status(status)) => (status, false),
+        Some(proto::Response::Recent(status)) => (Some(status), false),
+        Some(proto::Response::Refreshing(status)) => (status, true),
+        // A daemon from before PROMPT_STATUS still understands STATUS.
+        Some(proto::Response::Err(reason)) if reason == "malformed request" => {
+            (super::status_for_cwd(cwd), false)
+        }
+        _ => (None, false),
+    }
+}
+
+fn query_status(
+    conn: &UnixStream,
+    request: &proto::Request,
+    timeout: Duration,
+) -> Option<proto::Response> {
     conn.set_read_timeout(Some(timeout)).ok()?;
     conn.set_write_timeout(Some(timeout)).ok()?;
 
@@ -92,19 +122,11 @@ fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus>
         _ => return None,
     }
 
-    // STATUS request.
+    // Status request.
     line.clear();
-    write_line(
-        conn,
-        &proto::encode_request(&proto::Request::Status(cwd.to_path_buf())),
-    )
-    .ok()?;
+    write_line(conn, &proto::encode_request(request)).ok()?;
     reader.read_line(&mut line).ok()?;
-
-    match proto::decode_response(&line).ok()? {
-        proto::Response::Status(Some(s)) => Some(s),
-        _ => None,
-    }
+    proto::decode_response(&line).ok()
 }
 
 fn write_line(mut conn: &UnixStream, line: &str) -> std::io::Result<()> {

@@ -130,6 +130,13 @@ Subscriptions follow directory changes (including symlinked paths).
 `--shell-cwd PATH` selects events from that physical directory or its ancestors.
 Older daemons fall back to shell-side filtering until restarted.
 
+With a current daemon running, interactive prompts use the latest available
+Git snapshot and let the daemon refresh it in the background. A `~` after
+the branch marks Git data that was invalidated or is more than a second old.
+The first prompt in a worktree may omit Git status until its first scan
+finishes. Zsh live refresh can update an open prompt when the result arrives.
+Standalone Git queries still wait for a result.
+
 The redraw reuses the async render path, so it is safe across PS2
 continuations and transient-prompt collapse. Distro builds without the
 `daemon` feature (e.g. nixpkgs) leave `chevron subscribe` a no-op, so the
@@ -244,3 +251,17 @@ its compatibility policy and upgrade mechanisms are in
 [chevrond wire protocol](docs/protocol.md), and the architecture decisions the review
 raised beyond caches are in [Architecture direction](docs/architecture.md).
 Implementation is tracked in Beads epic `beads_plx-rzh`.
+
+### Prompt benchmarks
+
+```bash
+cargo build --release --locked
+python3 scripts/bench-prompt.py --json prompt-timings.json
+```
+
+The PTY benchmark measures Enter to prompt-ready in zsh on macOS or Linux.
+It reports p50, p95, and p99 for an empty directory and a large dirty
+worktree, including an expired cache and multiple shells sharing one daemon.
+The fixture disables shell history, live repaint, and transient prompts to
+isolate foreground rendering. Compare these timings alongside the function
+benchmarks in `cargo bench --bench segments`.

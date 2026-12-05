@@ -2,26 +2,16 @@
 //!
 //! Each accepted `UnixStream` is handed to [`handle_connection`] on a
 //! freshly-spawned thread. The handler reads a `HELLO` exchange, then loops
-//! reading `STATUS`/`QUIT` requests until the client disconnects or sends an
-//! invalid line.
+//! reading requests until the client disconnects.
 //!
-//! ## Why compute on the handler thread
-//!
-//! libgit2's status walk is the most expensive operation in the daemon, and
-//! doing it on the state thread would serialise it across all clients. The
-//! state thread is reserved for pure cache reads/writes; handler threads
-//! consult the cache, and on miss do the compute themselves before storing
-//! the result via [`StateMsg::Insert`].
-//!
-//! Two concurrent cold queries on the same workdir each compute (cost:
-//! duplicated work, identical results — `RepoStatus::compute` is a pure
-//! function of repo state). Phase 2 with the FS watcher will mostly
-//! eliminate the cold path, so we don't optimise this here.
+//! Synchronous `STATUS` handlers compute on a cache miss. `PROMPT_STATUS`
+//! asks the state actor for a snapshot and leaves the scan to a background
+//! worker, coalescing concurrent requests for the same worktree.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -169,6 +159,12 @@ pub fn handle_connection(
             }
             Request::Status(path) => {
                 let resp = handle_status(&path, state_tx);
+                if send_resp(&conn, &resp).is_err() {
+                    return;
+                }
+            }
+            Request::PromptStatus(path) => {
+                let resp = handle_prompt_status(&path, state_tx);
                 if send_resp(&conn, &resp).is_err() {
                     return;
                 }
@@ -345,23 +341,42 @@ fn send_resp(conn: &UnixStream, resp: &Response) -> std::io::Result<()> {
     Ok(())
 }
 
+fn discover_worktree(cwd: &Path) -> Option<(Repository, PathBuf, PathBuf)> {
+    let repo = Repository::discover(cwd).ok()?;
+    let workdir = repo.workdir()?.canonicalize().ok()?;
+    let git_dir = repo.path().to_path_buf();
+    Some((repo, workdir, git_dir))
+}
+
+fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
+    let Some((repo, workdir, git_dir)) = discover_worktree(cwd) else {
+        return Response::Status(None);
+    };
+    let (reply, response) = mpsc::channel();
+    if state_tx
+        .send(StateMsg::GetPromptStatus {
+            repo,
+            workdir,
+            git_dir,
+            reply,
+            tx: state_tx.clone(),
+        })
+        .is_ok()
+    {
+        return response
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_or(Response::Refreshing(None));
+    }
+    Response::Refreshing(None)
+}
+
 /// Discover the repo at `cwd`, consult the cache, and compute on miss.
 /// Returns the response to send back to the client.
 #[must_use]
 pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
-    let Ok(mut repo) = Repository::discover(cwd) else {
+    let Some((mut repo, workdir, git_dir)) = discover_worktree(cwd) else {
         return Response::Status(None);
     };
-
-    // Bare repos have no workdir, so we can't compute the git segment.
-    // Match the inline path's behaviour by reporting NONE.
-    let Some(workdir) = repo.workdir().and_then(|p| p.canonicalize().ok()) else {
-        return Response::Status(None);
-    };
-    // `repo.path()` returns the actual gitdir — handles submodules and
-    // git-worktrees where `.git` is a file pointing elsewhere. This is
-    // what we hand to the watcher.
-    let git_dir = repo.path().to_path_buf();
 
     // Cache lookup.
     let (reply_tx, reply_rx) = mpsc::channel();
@@ -618,6 +633,41 @@ mod tests {
         client.send("QUIT");
         client.close();
         join.join().unwrap();
+    }
+
+    #[test]
+    fn prompt_status_returns_pending_then_a_git_snapshot() {
+        let (mut client, tx, join) = spawn_handler();
+        client.send("HELLO 1");
+        assert_eq!(client.recv().trim(), "HELLO 1");
+        let tmp = tempfile::TempDir::new().unwrap();
+        crate::segments::testutil::init_repo(tmp.path());
+        let request = proto::encode_request(&Request::PromptStatus(tmp.path().to_path_buf()));
+
+        client.send(&request);
+        assert_eq!(
+            proto::decode_response(&client.recv()).unwrap(),
+            Response::Refreshing(None)
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            client.send(&request);
+            match proto::decode_response(&client.recv()).unwrap() {
+                Response::Status(Some(status)) | Response::Recent(status) => {
+                    assert!(!status.branch.is_empty());
+                    break;
+                }
+                Response::Refreshing(None) => {
+                    assert!(Instant::now() < deadline, "Git refresh did not finish");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                response => panic!("unexpected response: {response:?}"),
+            }
+        }
+        client.send("QUIT");
+        client.close();
+        join.join().unwrap();
+        tx.send(StateMsg::Shutdown).unwrap();
     }
 
     #[test]

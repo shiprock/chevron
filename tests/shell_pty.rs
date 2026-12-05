@@ -3987,6 +3987,13 @@ fn live_multiple_shells_remain_responsive_under_fsmonitor_polling() {
             .iter()
             .any(|l| l.contains("pollchanged") && l.contains("echo LIVE_INPUT_"))
     });
+    // Check scope while the foreign shell is still idle. Completing its
+    // own command can legitimately refresh its Git snapshot and wake it.
+    assert_eq!(
+        callback_count(&other_log),
+        foreign_before,
+        "unrelated shell woke for polled repository"
+    );
     // Complete and execute that same buffer while the external poller runs.
     same_repo.send("OK\n");
     other_repo.send("OK\n");
@@ -4008,11 +4015,6 @@ fn live_multiple_shells_remain_responsive_under_fsmonitor_polling() {
         (callback_count(&same_log) - before) as u128
             <= measured_at.elapsed().as_millis() / state::BROADCAST_MIN_INTERVAL.as_millis() + 5,
         "polling caused a callback storm"
-    );
-    assert_eq!(
-        callback_count(&other_log),
-        foreign_before,
-        "unrelated shell woke for polled repository"
     );
 }
 

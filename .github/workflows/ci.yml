@@ -153,6 +153,17 @@ jobs:
             cargo test --features host --test shell_pty host_compose
             echo "::endgroup::"
           done
+      - name: Measure release prompt latency
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          cargo build --release --locked
+          {
+            echo '### Release prompt latency'
+            echo '```'
+            python3 scripts/bench-prompt.py
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Build under the Nix sandbox. Catches environment-specific issues that
   # plain cargo test on a GitHub runner can miss (different scheduling,
