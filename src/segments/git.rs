@@ -268,26 +268,38 @@ fn has_filter_attr(repo: &Repository, path: Option<&str>) -> bool {
 /// terminates cleanly.
 #[must_use]
 pub fn render_segment(status: Option<&RepoStatus>, from_bg: Option<u8>) -> (String, Option<u8>) {
-    render_prompt_segment(status, from_bg, false)
+    render_prompt_segment(status, from_bg, PromptFreshness::Current)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptFreshness {
+    Current,
+    #[cfg(any(feature = "daemon", test))]
+    Stale,
+    BranchOnly,
 }
 
 pub(crate) fn render_prompt_segment(
     status: Option<&RepoStatus>,
     from_bg: Option<u8>,
-    outdated: bool,
+    freshness: PromptFreshness,
 ) -> (String, Option<u8>) {
     let Some(s) = status else {
         return (arrow(from_bg, 236), Some(236));
     };
 
     let mut out = String::with_capacity(512);
-    let freshness = if outdated { " ~" } else { "" };
+    let marker = if freshness == PromptFreshness::Current {
+        ""
+    } else {
+        " ~"
+    };
 
     if s.is_dirty() {
         // Pink bar: arrow from previous(usually path 237) to 161
         let _ = write!(
             out,
-            "{} {}{BRANCH_ICON} {}{freshness} ",
+            "{} {}{BRANCH_ICON} {}{marker} ",
             arrow(from_bg, 161),
             fg(15),
             s.branch,
@@ -345,14 +357,17 @@ pub(crate) fn render_prompt_segment(
         // Final arrow to terminal bg (236)
         let _ = write!(out, "{}{}{ARROW}", fg(prev), bg(236));
     } else {
-        // A branch without recent status gets a neutral bar. Stash alone
+        // A branch with unknown counts gets a neutral bar. Stash alone
         // stays on a separate chip.
-        let branch_bg = if outdated { 240 } else { 148 };
-        let label_color = if outdated { 15 } else { 0 };
+        let (branch_bg, label_color) = if freshness == PromptFreshness::BranchOnly {
+            (240, 15)
+        } else {
+            (148, 0)
+        };
         if s.stashed > 0 {
             let _ = write!(
                 out,
-                "{} {}{BRANCH_ICON} {}{freshness} {}{}{ARROW} {}{}\u{2691} {}{}{ARROW}",
+                "{} {}{BRANCH_ICON} {}{marker} {}{}{ARROW} {}{}\u{2691} {}{}{ARROW}",
                 arrow(from_bg, branch_bg),
                 fg(label_color),
                 s.branch,
@@ -366,7 +381,7 @@ pub(crate) fn render_prompt_segment(
         } else {
             let _ = write!(
                 out,
-                "{} {}{BRANCH_ICON} {}{freshness} {}{}{ARROW}",
+                "{} {}{BRANCH_ICON} {}{marker} {}{}{ARROW}",
                 arrow(from_bg, branch_bg),
                 fg(label_color),
                 s.branch,
@@ -392,7 +407,9 @@ pub fn render(discover_from: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpState, RepoStatus, render, render_segment};
+    use super::{
+        OpState, PromptFreshness, RepoStatus, render, render_prompt_segment, render_segment,
+    };
     use crate::color::{ARROW, BRANCH_ICON, RST, bg, fg};
     use crate::segments::testutil::init_repo;
     use std::fs;
@@ -422,6 +439,16 @@ mod tests {
             behind: 0,
             stashed: 0,
         }
+    }
+
+    #[test]
+    fn only_unknown_counts_use_neutral_branch_color() {
+        let status = clean_status();
+        let (cached, _) = render_prompt_segment(Some(&status), Some(237), PromptFreshness::Stale);
+        let (branch_only, _) =
+            render_prompt_segment(Some(&status), Some(237), PromptFreshness::BranchOnly);
+        assert!(cached.contains(bg(148)) && cached.contains(" ~"));
+        assert!(branch_only.contains(bg(240)) && branch_only.contains(" ~"));
     }
 
     // ── Behavior tests (using top-level render() against real repos) ────

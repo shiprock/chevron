@@ -382,7 +382,7 @@ fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>, wait: Duration)
             return Response::Status(Some(status));
         }
     }
-    Response::Refreshing(Some(branch))
+    Response::Branch(branch)
 }
 
 /// Discover the repo at `cwd`, consult the cache, and compute on miss.
@@ -670,7 +670,7 @@ mod tests {
                     assert_eq!(status.untracked, 1);
                     break;
                 }
-                Response::Refreshing(Some(status)) if status == branch => {
+                Response::Branch(status) if status == branch => {
                     assert!(Instant::now() < deadline, "Git refresh did not finish");
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -724,7 +724,7 @@ mod tests {
             if scan_ready {
                 assert_eq!(result, Response::Status(Some(full.clone())));
             } else {
-                assert_eq!(result, Response::Refreshing(Some(branch.clone())));
+                assert_eq!(result, Response::Branch(branch.clone()));
             }
         }
     }

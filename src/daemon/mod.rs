@@ -39,7 +39,7 @@ pub mod state;
 
 use std::path::Path;
 
-use crate::segments::git::RepoStatus;
+use crate::segments::git::{PromptFreshness, RepoStatus};
 
 /// Maximum time a cold prompt request waits for the background Git scan.
 #[cfg(feature = "daemon")]
@@ -78,13 +78,13 @@ pub fn status_for_cwd(cwd: &Path) -> Option<RepoStatus> {
     Some(RepoStatus::compute(&mut repo))
 }
 
-/// Resolve Git for an interactive prompt. The flag marks outdated data.
-pub(crate) fn prompt_status_for_cwd(cwd: &Path) -> (Option<RepoStatus>, bool) {
+/// Resolve the branch and the freshness of any counts for an interactive prompt.
+pub(crate) fn prompt_status_for_cwd(cwd: &Path) -> (Option<RepoStatus>, PromptFreshness) {
     #[cfg(all(feature = "daemon", not(test)))]
     if std::env::var_os("CHEVRON_NO_DAEMON").is_none() {
         // PromptContext normally supplies the physical CWD. The daemon
         // resolves the worktree before looking up the snapshot.
         return client::prompt_status(cwd);
     }
-    (status_for_cwd(cwd), false)
+    (status_for_cwd(cwd), PromptFreshness::Current)
 }

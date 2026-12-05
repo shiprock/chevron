@@ -26,6 +26,7 @@
 //!   OK key=value key=value ...
 //!   RECENT key=value key=value ...
 //!   STALE key=value key=value ...
+//!   BRANCH key=value key=value ...
 //!   PENDING
 //!   ACK
 //!   NONE
@@ -39,8 +40,7 @@
 //! snapshot, `NONE` outside a worktree, or a refresh reply. A cold request
 //! can briefly wait for its background scan. `RECENT` and `STALE` carry the
 //! same fields as `OK` and indicate a cached result undergoing refresh.
-//! `STALE` can also carry the
-//! current branch with counts pending; the prompt marks either case.
+//! `BRANCH` carries the current branch with counts pending.
 //! `PENDING` is accepted from older daemons. `STATUS` retains
 //! its synchronous behavior for older clients and standalone queries.
 //!
@@ -207,6 +207,8 @@ pub enum Response {
     Status(Option<RepoStatus>),
     /// A prompt can use the previous status while the daemon refreshes it.
     Refreshing(Option<RepoStatus>),
+    /// The current branch with no usable counts yet.
+    Branch(RepoStatus),
     /// A recently cached status that is being refreshed on its normal cadence.
     Recent(RepoStatus),
     /// Generic acknowledgement for fire-and-forget messages
@@ -275,6 +277,7 @@ pub fn encode_response(resp: &Response) -> String {
         Response::Status(Some(s)) => encode_status("OK", s),
         Response::Refreshing(None) => "PENDING".to_string(),
         Response::Refreshing(Some(s)) => encode_status("STALE", s),
+        Response::Branch(s) => encode_status("BRANCH", s),
         Response::Recent(s) => encode_status("RECENT", s),
         Response::Ack => "ACK".to_string(),
         Response::Event(e) => encode_event(e),
@@ -609,6 +612,7 @@ pub fn decode_response(line: &str) -> Result<Response, ProtoError> {
         "VERSION" => decode_version(rest).map(Response::Version),
         "OK" => decode_status_ok(rest).map(|s| Response::Status(Some(s))),
         "STALE" => decode_status_ok(rest).map(|s| Response::Refreshing(Some(s))),
+        "BRANCH" => decode_status_ok(rest).map(Response::Branch),
         "RECENT" => decode_status_ok(rest).map(Response::Recent),
         "PENDING" if rest.trim().is_empty() => Ok(Response::Refreshing(None)),
         "ERR" => {

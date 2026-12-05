@@ -82,10 +82,14 @@ fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus>
 }
 
 #[cfg(not(test))]
-pub(super) fn prompt_status(cwd: &Path) -> (Option<RepoStatus>, bool) {
+pub(super) fn prompt_status(
+    cwd: &Path,
+) -> (Option<RepoStatus>, crate::segments::git::PromptFreshness) {
+    use crate::segments::git::PromptFreshness;
+
     let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
         try_spawn_async();
-        return (branch_only(cwd), true);
+        return (branch_only(cwd), PromptFreshness::BranchOnly);
     };
     let request = proto::Request::PromptStatus(cwd.to_path_buf());
     let response_timeout = timeout_override_ms().map_or(
@@ -93,14 +97,15 @@ pub(super) fn prompt_status(cwd: &Path) -> (Option<RepoStatus>, bool) {
         Duration::from_millis,
     );
     match query_status(&conn, &request, query_timeout(), response_timeout) {
-        Some(proto::Response::Status(status)) => (status, false),
-        Some(proto::Response::Recent(status)) => (Some(status), false),
-        Some(proto::Response::Refreshing(Some(status))) => (Some(status), true),
+        Some(proto::Response::Status(status)) => (status, PromptFreshness::Current),
+        Some(proto::Response::Recent(status)) => (Some(status), PromptFreshness::Current),
+        Some(proto::Response::Refreshing(Some(status))) => (Some(status), PromptFreshness::Stale),
+        Some(proto::Response::Branch(status)) => (Some(status), PromptFreshness::BranchOnly),
         // A daemon from before PROMPT_STATUS still understands STATUS.
         Some(proto::Response::Err(reason)) if reason == "malformed request" => {
-            (super::status_for_cwd(cwd), false)
+            (super::status_for_cwd(cwd), PromptFreshness::Current)
         }
-        _ => (branch_only(cwd), true),
+        _ => (branch_only(cwd), PromptFreshness::BranchOnly),
     }
 }
 
