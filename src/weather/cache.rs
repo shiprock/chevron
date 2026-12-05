@@ -5,14 +5,15 @@
 //! of (provider, rounded lat, rounded lon, units, render flags) — so callers who
 //! switch between e.g. metric and imperial during a debug session don't thrash,
 //! and two status bars with different render flags don't serve each other's line.
-//! The file also remembers the last auto-resolved location, so a fresh cache
-//! answers without re-running IP geolocation or the location command.
+//! The file remembers auto-resolved locations by source, so a fresh cache
+//! answers without re-running IP geolocation or the same location command.
 //!
 //! Why JSON rather than atime on the file: we want to cache the rendered line
 //! itself, so a tmux status bar hit is a single read-and-print with no render
 //! work. And we want multiple entries per file (per-units, per-provider).
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -65,7 +66,7 @@ impl Hit {
     }
 }
 
-/// The last auto-resolved (location command or IP geolocation) position.
+/// The last auto-resolved position for one source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedLocation {
     pub resolved_at: u64,
@@ -83,7 +84,18 @@ pub struct Entry {
     #[serde(default)]
     pub hits: HashMap<String, Hit>,
     #[serde(default)]
-    pub location: Option<CachedLocation>,
+    pub locations: HashMap<String, CachedLocation>,
+}
+
+pub fn location_key(command: Option<&str>) -> String {
+    let Some(command) = command else {
+        return "ip".into();
+    };
+    // Keep command arguments out of the cache file. A change in the
+    // standard library's hash algorithm only causes a cache miss.
+    let mut hash = DefaultHasher::new();
+    command.hash(&mut hash);
+    format!("command:{:016x}", hash.finish())
 }
 
 impl Entry {

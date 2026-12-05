@@ -56,6 +56,7 @@
 //! the row counter. Atuin compat.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -477,31 +478,45 @@ fn unit_to_ms(unit: &str) -> Option<i64> {
 // ── SQL composition ─────────────────────────────────────────────────────────
 
 fn build_query(f: &Filters) -> (String, Vec<Value>) {
-    build_query_with_limit(f, i64::try_from(f.limit).unwrap_or(i64::MAX))
+    build_query_with_limit(f, i64::try_from(f.limit).unwrap_or(i64::MAX), f.unique)
 }
 
 /// Run the query for `f`, newest first, capped at `f.limit` rows.
 ///
 /// `--grep-output` is a post-SQL step rather than a SQL JOIN because
 /// the output lives on disk (per-id files), not in a table. The limit
-/// then counts MATCHES: the SQL runs uncapped and the scan stops once
-/// enough rows matched — capping in SQL first would search only the
-/// newest `limit` commands and silently miss every older match.
+/// and deduplication then apply to matching captures. Scan newest first
+/// so the first match for each command is its most recent match.
 fn select_rows(conn: &Connection, f: &Filters, outputs_dir: &Path) -> rusqlite::Result<Vec<Row>> {
     let Some(pat) = &f.grep_output else {
         let (sql, params) = build_query(f);
         return execute(conn, &sql, &params);
     };
-    let (sql, params) = build_query_with_limit(f, -1);
-    Ok(execute(conn, &sql, &params)?
-        .into_iter()
-        .filter(|r| output_contains(outputs_dir, &r.id, pat))
-        .take(f.limit)
-        .collect())
+    let (sql, params) = build_query_with_limit(f, -1, false);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(&params), read_row)?;
+    let mut matches = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        if matches.len() == f.limit {
+            break;
+        }
+        let row = row?;
+        if f.unique && seen.contains(&row.cmd) {
+            continue;
+        }
+        if output_contains(outputs_dir, &row.id, pat) {
+            if f.unique {
+                seen.insert(row.cmd.clone());
+            }
+            matches.push(row);
+        }
+    }
+    Ok(matches)
 }
 
 /// `limit` is the SQL `LIMIT` operand; negative means no cap.
-fn build_query_with_limit(f: &Filters, limit: i64) -> (String, Vec<Value>) {
+fn build_query_with_limit(f: &Filters, limit: i64, unique: bool) -> (String, Vec<Value>) {
     let mut where_clauses: Vec<&'static str> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
 
@@ -592,7 +607,7 @@ fn build_query_with_limit(f: &Filters, limit: i64) -> (String, Vec<Value>) {
     };
     let inner_where = outer_where.clone();
 
-    let sql = if f.unique {
+    let sql = if unique {
         let outer_prefix = if where_clauses.is_empty() {
             " WHERE ".to_string()
         } else {
@@ -607,7 +622,7 @@ fn build_query_with_limit(f: &Filters, limit: i64) -> (String, Vec<Value>) {
         format!("{base_select}{outer_where} ORDER BY started_at DESC LIMIT ?")
     };
 
-    if f.unique {
+    if unique {
         // Filter params appear twice (outer + subquery), then LIMIT.
         let mut doubled = params.clone();
         doubled.extend(params.iter().cloned());
@@ -650,26 +665,22 @@ struct Row {
 
 fn execute(conn: &Connection, sql: &str, params: &[Value]) -> rusqlite::Result<Vec<Row>> {
     let mut stmt = conn.prepare(sql)?;
-    let params_refs: Vec<&dyn rusqlite::ToSql> =
-        params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-    let iter = stmt.query_map(params_refs.as_slice(), |r| {
-        Ok(Row {
-            id: r.get(0)?,
-            session_id: r.get(1)?,
-            hostname: r.get(2)?,
-            cwd: r.get(3)?,
-            cmd: r.get(4)?,
-            started_at: r.get(5)?,
-            finished_at: r.get(6)?,
-            duration_ms: r.get(7)?,
-            exit_status: r.get(8)?,
-        })
-    })?;
-    let mut rows = Vec::new();
-    for r in iter {
-        rows.push(r?);
-    }
-    Ok(rows)
+    stmt.query_map(rusqlite::params_from_iter(params), read_row)?
+        .collect()
+}
+
+fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    Ok(Row {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        hostname: row.get(2)?,
+        cwd: row.get(3)?,
+        cmd: row.get(4)?,
+        started_at: row.get(5)?,
+        finished_at: row.get(6)?,
+        duration_ms: row.get(7)?,
+        exit_status: row.get(8)?,
+    })
 }
 
 // ── output capture support (Phase 4) ────────────────────────────────────────
@@ -1548,6 +1559,30 @@ mod tests {
         let rows = select_rows(&conn, &f, tmp.path()).unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["old-2"]);
+    }
+
+    #[test]
+    fn grep_output_keeps_the_newest_matching_run_per_command() {
+        let conn = fixture_conn();
+        let tmp = tempfile::TempDir::new().unwrap();
+        insert_row(&conn, "first", "/x", "make", 1_000, Some(0));
+        insert_row(&conn, "second", "/x", "make", 2_000, Some(0));
+        insert_row(&conn, "third", "/x", "make", 3_000, Some(0));
+        insert_row(&conn, "other", "/x", "cargo test", 4_000, Some(0));
+        for id in ["first", "second", "other"] {
+            std::fs::write(tmp.path().join(format!("{id}.log")), b"needle\n").unwrap();
+        }
+        std::fs::write(tmp.path().join("third.log"), b"no match\n").unwrap();
+
+        let filters = Filters {
+            grep_output: Some("needle".into()),
+            unique: true,
+            limit: 2,
+            ..Default::default()
+        };
+        let matches = select_rows(&conn, &filters, tmp.path()).unwrap();
+        let ids: Vec<_> = matches.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["other", "second"]);
     }
 
     #[test]

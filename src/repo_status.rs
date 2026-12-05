@@ -37,7 +37,10 @@ fn render_header(repo: &Repository, out: &mut String) {
 }
 
 fn render_branch_status(repo: &Repository, out: &mut String) {
-    let (ahead, behind) = ahead_behind(repo);
+    let Some((ahead, behind)) = ahead_behind(repo) else {
+        let _ = writeln!(out, "  \x1b[90mupstream status unavailable\x1b[0m\n");
+        return;
+    };
 
     if ahead == 0 && behind == 0 {
         let _ = writeln!(out, "  \x1b[32mup to date with remote\x1b[0m");
@@ -46,14 +49,14 @@ fn render_branch_status(repo: &Repository, out: &mut String) {
             let _ = writeln!(
                 out,
                 "  \x1b[33m{ahead} commit{} ahead\x1b[0m",
-                plural(u64::from(ahead))
+                plural(ahead as u64)
             );
         }
         if behind > 0 {
             let _ = writeln!(
                 out,
                 "  \x1b[33m{behind} commit{} behind\x1b[0m",
-                plural(u64::from(behind))
+                plural(behind as u64)
             );
         }
     }
@@ -190,15 +193,14 @@ fn render_open_prs(out: &mut String) {
 }
 
 fn render_ci_status(out: &mut String) {
-    // Use --jq to format each check as: name\tstate\tconclusion
     let result = Command::new("gh")
         .args([
             "pr",
             "checks",
             "--json",
-            "name,state,conclusion",
+            "name,bucket",
             "--jq",
-            ".[] | [.name, .state, .conclusion] | @tsv",
+            ".[] | [.name, .bucket] | @tsv",
         ])
         .output();
 
@@ -214,16 +216,14 @@ fn render_ci_status(out: &mut String) {
 
     let _ = writeln!(out, "\x1b[1mCI checks:\x1b[0m");
     for line in text.lines() {
-        let parts: Vec<&str> = line.splitn(3, '\t').collect();
-        if parts.len() < 3 {
+        let Some((name, bucket)) = line.split_once('\t') else {
             continue;
-        }
-        let (name, state, conclusion) = (parts[0], parts[1], parts[2]);
+        };
 
-        let icon = match conclusion {
-            "SUCCESS" => "\x1b[32m\u{2713}\x1b[0m",
-            "FAILURE" => "\x1b[31m\u{2717}\x1b[0m",
-            _ if state == "IN_PROGRESS" => "\x1b[33m\u{25cf}\x1b[0m",
+        let icon = match bucket {
+            "pass" => "\x1b[32m\u{2713}\x1b[0m",
+            "fail" => "\x1b[31m\u{2717}\x1b[0m",
+            "pending" => "\x1b[33m\u{25cf}\x1b[0m",
             _ => "\x1b[90m\u{25cb}\x1b[0m",
         };
 
@@ -258,32 +258,17 @@ fn current_branch(repo: &Repository) -> String {
         .unwrap_or_else(|| "HEAD".to_string())
 }
 
-fn ahead_behind(repo: &Repository) -> (u32, u32) {
-    let Ok(head) = repo.head() else {
-        return (0, 0);
-    };
-    let Some(local_oid) = head.target() else {
-        return (0, 0);
-    };
-    let Ok(branch_name) = head.shorthand() else {
-        return (0, 0);
-    };
-    let Ok(branch) = repo.find_branch(branch_name, git2::BranchType::Local) else {
-        return (0, 0);
-    };
-    let Ok(upstream) = branch.upstream() else {
-        return (0, 0);
-    };
-    let Some(upstream_oid) = upstream.get().target() else {
-        return (0, 0);
-    };
-    repo.graph_ahead_behind(local_oid, upstream_oid)
-        .map_or((0, 0), |(a, b)| {
-            (
-                u32::try_from(a).unwrap_or(u32::MAX),
-                u32::try_from(b).unwrap_or(u32::MAX),
-            )
-        })
+fn ahead_behind(repo: &Repository) -> Option<(usize, usize)> {
+    let head = repo.head().ok()?;
+    if !head.is_branch() {
+        return None;
+    }
+    let local_oid = head.target()?;
+    let branch = repo
+        .find_branch(head.shorthand().ok()?, git2::BranchType::Local)
+        .ok()?;
+    let upstream_oid = branch.upstream().ok()?.get().target()?;
+    repo.graph_ahead_behind(local_oid, upstream_oid).ok()
 }
 
 fn find_main_branch(repo: &Repository) -> String {
@@ -478,15 +463,41 @@ mod tests {
     // --- render_branch_status ---
 
     #[test]
-    fn render_branch_status_no_upstream_is_up_to_date() {
+    fn render_branch_status_reports_missing_upstream() {
         let tmp = TempDir::new().unwrap();
         let repo = init_repo(tmp.path());
         let mut out = String::new();
         render_branch_status(&repo, &mut out);
         assert!(
-            out.contains("up to date"),
-            "expected 'up to date' in: {out}"
+            out.contains("upstream status unavailable"),
+            "expected unavailable upstream in: {out}"
         );
+    }
+
+    #[test]
+    fn render_branch_status_reports_synchronized_upstream() {
+        let tmp = TempDir::new().unwrap();
+        let repo = init_repo(tmp.path());
+        let head = repo.head().unwrap();
+        let branch_name = head.shorthand().unwrap();
+        let oid = head.target().unwrap();
+        repo.remote("origin", "https://example.invalid/repo")
+            .unwrap();
+        repo.reference(
+            &format!("refs/remotes/origin/{branch_name}"),
+            oid,
+            false,
+            "test upstream",
+        )
+        .unwrap();
+        repo.find_branch(branch_name, git2::BranchType::Local)
+            .unwrap()
+            .set_upstream(Some(&format!("origin/{branch_name}")))
+            .unwrap();
+
+        let mut out = String::new();
+        render_branch_status(&repo, &mut out);
+        assert!(out.contains("up to date with remote"), "{out}");
     }
 
     // --- render_recent_commits ---

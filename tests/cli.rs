@@ -45,6 +45,42 @@ fn init_repo(dir: &std::path::Path) {
 // ── dispatch ────────────────────────────────────────────────────────────────
 
 #[test]
+fn status_renders_github_check_buckets() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    init_repo(tmp.path());
+    let gh = tmp.path().join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    exit 0
+fi
+if [ "$1 $2 $3 $4" = "pr checks --json name,bucket" ]; then
+    printf 'build\tpass\nunit\tfail\nintegration\tpending\n'
+    exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    cmd()
+        .arg("status")
+        .current_dir(tmp.path())
+        .env("PATH", tmp.path())
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("CI checks:")
+                .and(predicate::str::contains("\x1b[32m✓\x1b[0m build"))
+                .and(predicate::str::contains("\x1b[31m✗\x1b[0m unit"))
+                .and(predicate::str::contains("\x1b[33m●\x1b[0m integration")),
+        );
+}
+
+#[test]
 fn no_args_exits_failure() {
     cmd().assert().failure();
 }
@@ -703,44 +739,72 @@ fn weather_location_cmd_failure_is_error_silent() {
 /// trip (IP geolocation) or a command spawn.
 #[cfg(feature = "weather")]
 #[test]
-fn weather_fresh_cache_does_not_re_resolve_location() {
+fn weather_cache_reuses_only_the_matching_location_command() {
     let tmp = TempDir::new().unwrap();
+    let marker = tmp.path().join("resolved");
+    let location_cmd = format!(": > '{}'; echo '47.25|-122.44'", marker.display());
+    let weather = || {
+        let mut command = cmd();
+        command
+            .arg("weather")
+            .env("XDG_CACHE_HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env("HOME", tmp.path())
+            .env_remove("CHEVRON_WEATHER_LAT")
+            .env_remove("CHEVRON_WEATHER_LON")
+            .env_remove("CHEVRON_WEATHER_LOCATION_CMD")
+            .env_remove("CHEVRON_WEATHER_CACHE_TTL");
+        command
+    };
+    weather()
+        .args(["--provider", "unused", "--location-cmd", &location_cmd])
+        .assert()
+        .success();
+    std::fs::remove_file(&marker).unwrap();
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let cache_dir = tmp.path().join("chevron");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    std::fs::write(
-        cache_dir.join("weather.json"),
-        format!(
-            r#"{{"hits":{{"openmeteo:47.25:-122.44:metric:city=true,icon=true,nerd=false":
-                {{"fetched_at":{now},"rendered":"Tacoma, US 12C-CACHED"}}}},
-               "location":{{"resolved_at":{now},"lat":47.25,"lon":-122.44,
-                            "city":"Tacoma","country":"US"}}}}"#
-        ),
-    )
-    .unwrap();
-    let marker = tmp.path().join("resolved");
-    let out = cmd()
-        .args(["weather", "--location-cmd"])
-        .arg(format!(": > '{}'; echo '47.25|-122.44'", marker.display()))
-        .env("XDG_CACHE_HOME", tmp.path())
-        .env("XDG_CONFIG_HOME", tmp.path())
-        .env("HOME", tmp.path())
-        .env_remove("CHEVRON_WEATHER_LAT")
-        .env_remove("CHEVRON_WEATHER_LON")
-        .env_remove("CHEVRON_WEATHER_LOCATION_CMD")
-        .env_remove("CHEVRON_WEATHER_PROVIDER")
-        .env_remove("CHEVRON_WEATHER_UNITS")
-        .env_remove("CHEVRON_WEATHER_CACHE_TTL")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "Tacoma, US 12C-CACHED"
-    );
+    let cache_path = tmp.path().join("chevron/weather.json");
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+    cache["hits"] = serde_json::json!({
+        "openmeteo:47.25:-122.44:metric:city=true,icon=true,nerd=false":
+            {"fetched_at": now, "rendered": "Tacoma 12C-CACHED"},
+        "openmeteo:47.61:-122.33:metric:city=true,icon=true,nerd=false":
+            {"fetched_at": now, "rendered": "Seattle 13C-CACHED"}
+    });
+    std::fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+
+    let forecast = |command: &str| {
+        let mut invocation = weather();
+        invocation.args([
+            "--provider",
+            "openmeteo",
+            "--units",
+            "metric",
+            "--show-city",
+            "--show-icon",
+            "--no-use-nerd-font",
+            "--location-cmd",
+            command,
+        ]);
+        invocation
+    };
+    forecast(&location_cmd)
+        .assert()
+        .success()
+        .stdout("Tacoma 12C-CACHED");
+    assert!(!marker.exists(), "location command ran despite fresh cache");
+    forecast("echo '47.61|-122.33'")
+        .assert()
+        .success()
+        .stdout("Seattle 13C-CACHED");
+    forecast(&location_cmd)
+        .assert()
+        .success()
+        .stdout("Tacoma 12C-CACHED");
     assert!(!marker.exists(), "location command ran despite fresh cache");
 }
 

@@ -85,19 +85,23 @@ fn run_inner(opts: &Options) -> Result<(), String> {
     let loc = if opts.lat.is_some() && opts.lon.is_some() {
         location::resolve(opts)?
     } else {
-        let (loc, resolved_at) = auto_location(cached.location.as_ref(), now, ttl, || {
+        let source = cache::location_key(opts.location_cmd.as_deref());
+        let (loc, resolved) = auto_location(cached.locations.get(&source), now, ttl, || {
             location::resolve(opts)
         })?;
-        if resolved_at == now {
+        if resolved {
             // Best-effort: remember it for the next invocations.
             let mut entry = cache::read(&cache_path).unwrap_or_default();
-            entry.location = Some(cache::CachedLocation {
-                resolved_at,
-                lat: loc.lat,
-                lon: loc.lon,
-                city: loc.city.clone(),
-                country: loc.country.clone(),
-            });
+            entry.locations.insert(
+                source,
+                cache::CachedLocation {
+                    resolved_at: now,
+                    lat: loc.lat,
+                    lon: loc.lon,
+                    city: loc.city.clone(),
+                    country: loc.country.clone(),
+                },
+            );
             let _ = cache::write(&cache_path, &entry);
         }
         loc
@@ -146,8 +150,8 @@ fn run_inner(opts: &Options) -> Result<(), String> {
     }
 }
 
-/// The location for a run without explicit coordinates, plus when it
-/// was resolved. A remembered location younger than `ttl` is reused
+/// The location for a run without explicit coordinates, and whether it
+/// was resolved on this run. A remembered location younger than `ttl` is reused
 /// without calling `resolve` — the status bar runs this every second,
 /// and `resolve` may cost a network round trip. When resolution fails
 /// (offline), the remembered location, however old, still locates the
@@ -157,7 +161,7 @@ fn auto_location(
     now: u64,
     ttl: u64,
     resolve: impl FnOnce() -> Result<location::Location, String>,
-) -> Result<(location::Location, u64), String> {
+) -> Result<(location::Location, bool), String> {
     let remembered = |c: &cache::CachedLocation| {
         let loc = location::Location {
             lat: c.lat,
@@ -165,7 +169,7 @@ fn auto_location(
             city: c.city.clone(),
             country: c.country.clone(),
         };
-        (loc, c.resolved_at)
+        (loc, false)
     };
     if let Some(c) = cached
         && now.saturating_sub(c.resolved_at) < ttl
@@ -173,7 +177,7 @@ fn auto_location(
         return Ok(remembered(c));
     }
     match resolve() {
-        Ok(loc) => Ok((loc, now)),
+        Ok(loc) => Ok((loc, true)),
         Err(e) => {
             debug(&format!("location: {e}"));
             cached.map(remembered).ok_or(e)
@@ -303,32 +307,32 @@ mod tests {
     #[test]
     fn fresh_remembered_location_skips_resolution() {
         let c = remembered(1_000);
-        let (loc, at) = auto_location(Some(&c), 1_059, 60, || {
+        let (loc, resolved) = auto_location(Some(&c), 1_059, 60, || {
             panic!("a fresh remembered location must not re-resolve")
         })
         .unwrap();
         assert!((loc.lat - 47.25).abs() < 1e-9);
         assert_eq!(loc.city.as_deref(), Some("Tacoma"));
-        assert_eq!(at, 1_000);
+        assert!(!resolved);
     }
 
     #[test]
     fn stale_or_missing_location_is_resolved_anew() {
         let c = remembered(1_000);
-        let (loc, at) = auto_location(Some(&c), 1_060, 60, || Ok(elsewhere())).unwrap();
+        let (loc, resolved) = auto_location(Some(&c), 1_060, 60, || Ok(elsewhere())).unwrap();
         assert!((loc.lat - 1.0).abs() < 1e-9);
-        assert_eq!(at, 1_060);
-        let (loc, at) = auto_location(None, 5, 60, || Ok(elsewhere())).unwrap();
+        assert!(resolved);
+        let (loc, resolved) = auto_location(None, 5, 60, || Ok(elsewhere())).unwrap();
         assert!((loc.lon - 2.0).abs() < 1e-9);
-        assert_eq!(at, 5);
+        assert!(resolved);
     }
 
     #[test]
     fn failed_resolution_falls_back_to_the_stale_location() {
         let c = remembered(1_000);
-        let (loc, at) = auto_location(Some(&c), 9_999, 60, || Err("offline".into())).unwrap();
+        let (loc, resolved) = auto_location(Some(&c), 9_999, 60, || Err("offline".into())).unwrap();
         assert!((loc.lon + 122.44).abs() < 1e-9);
-        assert_eq!(at, 1_000);
+        assert!(!resolved);
         assert!(auto_location(None, 9_999, 60, || Err("offline".into())).is_err());
     }
 
