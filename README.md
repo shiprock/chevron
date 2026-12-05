@@ -269,3 +269,6 @@ worktree, including an expired cache and multiple shells sharing one daemon.
 The fixture disables shell history, live repaint, and transient prompts to
 isolate foreground rendering. Compare these timings alongside the function
 benchmarks in `cargo bench --bench segments`.
+
+The [Git cache verification tests](tests/cache-model/README.md) check the
+cache invariants with TLC and exercise Rust state transitions with Proptest.

@@ -214,6 +214,10 @@ struct State {
     /// `workdir → last FS-event invalidation`. A status whose compute
     /// started before this is already outdated when it arrives.
     last_invalidated: HashMap<PathBuf, Instant>,
+    // Eviction forgets a worktree's invalidations and previous snapshot.
+    // A completion from before that point might belong to the evicted
+    // worktree. A single cutoff avoids retaining unbounded eviction records.
+    last_eviction: Option<Instant>,
     watcher: Option<RecommendedWatcher>,
     /// `SQLite` handle for the commands log (chevron-1yn Phase 1).
     /// Owned by the state thread so writes serialise naturally and we
@@ -248,6 +252,7 @@ impl State {
             watches: HashMap::new(),
             last_query: HashMap::new(),
             last_invalidated: HashMap::new(),
+            last_eviction: None,
             watcher,
             db,
             subscribers: HashMap::new(),
@@ -288,7 +293,17 @@ impl State {
         head: (&str, bool),
         ttl: Duration,
     ) -> Response {
-        let now = Instant::now();
+        self.prompt_status_at(workdir, git_dir, head, ttl, Instant::now())
+    }
+
+    fn prompt_status_at(
+        &mut self,
+        workdir: &Path,
+        git_dir: &Path,
+        head: (&str, bool),
+        ttl: Duration,
+        now: Instant,
+    ) -> Response {
         let entry = self.cache.get(workdir).filter(|entry| {
             entry.git_dir == git_dir
                 && (entry.status.branch.as_str(), entry.status.detached) == head
@@ -408,8 +423,21 @@ impl State {
         status: RepoStatus,
         computed_at: Instant,
     ) -> bool {
-        self.last_query
-            .insert(workdir.to_path_buf(), Instant::now());
+        self.insert_at(workdir, git_dir, status, computed_at, Instant::now())
+    }
+
+    fn insert_at(
+        &mut self,
+        workdir: &Path,
+        git_dir: &Path,
+        status: RepoStatus,
+        computed_at: Instant,
+        now: Instant,
+    ) -> bool {
+        if self.last_eviction.is_some_and(|at| computed_at <= at) {
+            return false;
+        }
+        self.last_query.insert(workdir.to_path_buf(), now);
         // Computes run off-thread, so results arrive out of order with
         // FS events and with each other. Keep only a result that is
         // newer than both the last invalidation and the cached entry.
@@ -428,7 +456,7 @@ impl State {
                     git_dir: git_dir.to_path_buf(),
                     status,
                     computed_at,
-                    stored_at: Instant::now(),
+                    stored_at: now,
                 },
             );
         }
@@ -448,6 +476,10 @@ impl State {
     }
 
     fn invalidate_for_event_paths(&mut self, paths: &[PathBuf]) {
+        self.invalidate_at(paths, Instant::now());
+    }
+
+    fn invalidate_at(&mut self, paths: &[PathBuf], now: Instant) {
         // Coalesce: a single git operation often fires many FS events
         // (HEAD, refs, index, ORIG_HEAD, …). Collect the distinct
         // workdirs affected and broadcast once per workdir instead of
@@ -468,7 +500,6 @@ impl State {
                 }
             }
         }
-        let now = Instant::now();
         for workdir in affected {
             self.last_invalidated.insert(workdir.clone(), now);
             self.broadcast_git_paced(workdir, now);
@@ -564,6 +595,7 @@ impl State {
             self.watches.remove(&g);
         }
         self.cache.remove(&stale_workdir);
+        self.last_eviction = Some(Instant::now());
         self.last_query.remove(&stale_workdir);
         self.last_invalidated.remove(&stale_workdir);
         self.last_broadcast.remove(&stale_workdir);
@@ -1154,6 +1186,9 @@ pub fn spawn_no_watcher(
         .spawn(move || run_inner(rx, None, ttl, db))?;
     Ok((tx, handle))
 }
+
+#[cfg(test)]
+mod model_tests;
 
 #[cfg(test)]
 mod tests {
