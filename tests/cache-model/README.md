@@ -372,12 +372,13 @@ remove the preexec sweep and the precmd linger to expose late reports.
 |---|---|
 | `Probe`, `ReceiveReport`, `MissedReport` | `_chevron_query_row` probes pending input in raw mode, reads a cursor report, and reinjects printable input including a consumed delimiter and its tail. |
 | `FinishDrain`, `Interrupt` | The sweep and linger consume responses in their respective raw windows. The Zsh `always` blocks restore terminal settings and close the descriptor. |
-| `FinishCommand`, `Resize`, `FinishRewrite` | `_chevron_precmd` checks saved geometry before its second query. The model also checks a candidate recheck before writing the transient row. |
+| `FinishCommand`, `Resize`, `FinishRewrite` | `_chevron_precmd` checks saved geometry before its second query and again immediately before rewriting the transient row. |
 
 With `RecheckGeometry` disabled, TLC finds a resize after the second query
-starts and before the rewrite. This matches the current shell code. In an
-isolated PTY run, shrinking from 120 to 60 columns during the delayed
-second query made the rewrite erase the preceding command's line.
+starts and before the rewrite. Previously, shrinking from 120 to 60
+columns during the delayed second query made the rewrite erase the
+preceding command's line. The PTY regression checks width and height
+changes during the query, and verifies recoloring with stable dimensions.
 
 The model abstracts terminal bytes, wrap arithmetic, and descriptor ownership.
 It tests one resize after the initial row is saved. Late reports in the

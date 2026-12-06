@@ -1218,6 +1218,85 @@ fn rows_only_resize_during_command_skips_rewrite() {
     );
 }
 
+#[test]
+fn resize_during_precmd_cursor_query_skips_rewrite() {
+    if !zsh_available() {
+        return;
+    }
+    for (rows, cols) in [(ROWS, COLS), (ROWS, 60), (16, COLS)] {
+        let t = Term::spawn_customized(
+            Dsr::AlternateDelayed(Duration::from_millis(180)),
+            ROWS,
+            COLS,
+            Render::Sync,
+            |home, _| {
+                // Emit a cursor-neutral marker only when the query yields a
+                // usable reply, so a timeout cannot make this test pass.
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(home.join(".zshrc"))
+                    .unwrap()
+                    .write_all(
+                        br#"
+functions -c _chevron_query_row _chevron_test_query_row
+_chevron_query_row() {
+    _chevron_test_query_row "$@"
+    if [[ "$1" == 30 && -n "$REPLY" ]]; then
+        printf '\e]9;chevron-test-dsr-reply:%d:%d\a' "$COLUMNS" "$LINES"
+    fi
+}
+"#,
+                    )
+                    .unwrap();
+            },
+        );
+
+        t.run("true");
+        let editor_start = b"\x1b[?2004h";
+        t.wait_for_raw("editor after the sentinel command", |raw| {
+            count_subslices(raw, editor_start) >= 2
+        });
+        let (queries, editors) = {
+            let raw = t.raw.lock().unwrap();
+            (
+                count_subslices(&raw, DSR_QUERY),
+                count_subslices(&raw, editor_start),
+            )
+        };
+        t.send_line(&format!(": {}; false", "x".repeat(133)));
+        t.wait_for_raw("precmd cursor query", |raw| {
+            count_subslices(raw, DSR_QUERY) >= queries + 2
+        });
+        let boundary = t.raw.lock().unwrap().len();
+        let resized = (rows, cols) != (ROWS, COLS);
+        if resized {
+            t.resize(rows, cols);
+        }
+        let reply = format!("\x1b]9;chevron-test-dsr-reply:{cols}:{rows}\x07");
+        t.wait_for_raw("a valid cursor report under the current geometry", |raw| {
+            find_subslice(&raw[boundary..], reply.as_bytes()).is_some()
+        });
+        t.wait_for_raw("editor after the cursor report", |raw| {
+            count_subslices(raw, editor_start) > editors
+        });
+
+        let rewrote = find_subslice(&t.raw.lock().unwrap()[boundary..], b"\x1b[2K\x1b[B").is_some();
+        assert_eq!(
+            rewrote,
+            !resized,
+            "unexpected rewrite at {cols}x{rows}\n{}",
+            t.dump()
+        );
+        assert!(
+            t.with_screen(lines).iter().any(|line| line == "❯ true"),
+            "the preceding command must survive\n{}",
+            t.dump()
+        );
+        let expected_color = if resized { vt100::Color::Default } else { RED };
+        assert_eq!(t.chevron_color_on_nth(1), expected_color, "{}", t.dump());
+    }
+}
+
 /// A full prompt WIDER than the terminal: deep working directories wrap
 /// the live prompt onto further rows (an everyday case in narrow
 /// splits, which the rest of the suite avoids by construction). The

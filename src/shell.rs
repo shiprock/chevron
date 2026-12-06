@@ -447,11 +447,14 @@ _chevron_precmd() {
                 # just cleared.
                 local _chevron_erase=""
                 repeat $_chevron_span _chevron_erase+=$'\e[2K\e[B'
-                printf '\e[%d;1H%s\e[%d;1H%s\e[3%dm❯\e[0m %s%s\e[%d;1H' \
-                    "$_chevron_R_top" "$_chevron_erase" "$_chevron_R_top" \
-                    "$_chevron_osc_a" "$_chevron_color_code" \
-                    "$_chevron_osc_b" "$_chevron_rewrite_cmd" \
-                    "$_chevron_R_current" > /dev/tty 2>/dev/null
+                # A resize can arrive while the cursor query waits for its reply.
+                if [[ "$_chevron_transient_save_geom" == "$COLUMNS:$LINES" ]]; then
+                    printf '\e[%d;1H%s\e[%d;1H%s\e[3%dm❯\e[0m %s%s\e[%d;1H' \
+                        "$_chevron_R_top" "$_chevron_erase" "$_chevron_R_top" \
+                        "$_chevron_osc_a" "$_chevron_color_code" \
+                        "$_chevron_osc_b" "$_chevron_rewrite_cmd" \
+                        "$_chevron_R_current" > /dev/tty 2>/dev/null
+                fi
             fi
         fi
     fi
