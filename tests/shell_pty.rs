@@ -3713,11 +3713,13 @@ impl LiveFixture {
         let next_socket = dir.join("chevrond-next.sock");
         let listener_sock = UnixListener::bind(&next_socket).unwrap();
         let db = state::open_db(dir).unwrap();
-        let (state_tx, join) = if real_watcher {
-            state::spawn(state::TTL, db).unwrap()
-        } else {
-            state::spawn_no_watcher(state::TTL, db).unwrap()
-        };
+        let (state_tx, join) = state::spawn_with_scanner(
+            state::TTL,
+            db,
+            real_watcher,
+            env!("CARGO_BIN_EXE_chevron").into(),
+        )
+        .unwrap();
         let serve_tx = state_tx.clone();
         std::thread::spawn(move || {
             listener::serve_loop(&listener_sock, &serve_tx, &listener::ServeHooks::detached());

@@ -369,7 +369,6 @@ pub(super) fn handle_prompt_status(
     let (snapshot_ready, snapshot) = mpsc::channel();
     if state_tx
         .send(StateMsg::GetPromptStatus {
-            repo,
             workdir,
             git_dir,
             branch: branch.branch.clone(),

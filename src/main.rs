@@ -98,6 +98,12 @@ fn main() {
         Some("doctor") => std::process::exit(doctor::run(&args[2..])),
         Some("configure") => std::process::exit(configure::run(&args[2..])),
         #[cfg(feature = "daemon")]
+        Some(chevron::daemon::git_scan::COMMAND) => {
+            if chevron::daemon::git_scan::run(env::args_os().skip(2)).is_err() {
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "daemon")]
         Some("capture") => std::process::exit(chevron::capture::run(&args[2..])),
         #[cfg(feature = "daemon")]
         Some("event") => std::process::exit(chevron::event::run(&args[2..])),

@@ -9,7 +9,8 @@
 //!   requests can compute inline in the handler on a miss.
 //! - **State thread** owns the snapshot cache and Git directory watches.
 //!   It coalesces interactive refresh requests and delegates scans to a
-//!   bounded set of workers, so a slow scan stays off the prompt path.
+//!   bounded set of supervised subprocesses, so a slow scan stays off the
+//!   prompt path and a hung scan can be terminated.
 //!
 //! All inter-thread comms via `std::sync::mpsc`. No tokio, no async runtime —
 //! prompt workloads are low-QPS and the actor model gives clean panic
@@ -24,6 +25,9 @@
 //!
 #[cfg(feature = "daemon")]
 pub mod client;
+#[cfg(feature = "daemon")]
+#[doc(hidden)]
+pub mod git_scan;
 #[cfg(feature = "daemon")]
 pub mod lifecycle;
 #[cfg(feature = "daemon")]

@@ -62,6 +62,10 @@ run_checks() {
             counterexample WatchReplacement VerifyEpoch INVARIANT NoObsoleteSnapshot &&
             counterexample StalledRefresh ShareRequests INVARIANT UniqueRefresh &&
             counterexample StalledRefresh HonorBudget PROPERTY CallerEventuallyGetsReply &&
+            counterexample RefreshRecovery HasTimeout PROPERTY HealthyRepoRecovers &&
+            counterexample RefreshRecovery ReapBeforeReuse INVARIANT BoundedScans &&
+            counterexample RefreshRecovery DiscardExpired INVARIANT NoExpiredPublication &&
+            counterexample RefreshRecovery HonorBudget INVARIANT CallerBudgetPreserved &&
             counterexample LateRefresh RewatchOnDispatch INVARIANT InvalidatedScanRejected &&
             counterexample LateRefresh OrderResults INVARIANT NoRegression &&
             counterexample SpoolReservations ReserveAtStart INVARIANT ReservedUntilEndOrLease &&
@@ -88,6 +92,7 @@ run_checks() {
             check WatchReplacement WatchReplacement &&
             check StalledRefresh StalledRefreshOne &&
             check StalledRefresh StalledRefresh &&
+            check RefreshRecovery RefreshRecovery &&
             check LateRefresh LateRefresh &&
             check SpoolReservations SpoolReservations
     fi

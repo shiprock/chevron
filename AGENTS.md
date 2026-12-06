@@ -90,8 +90,9 @@ nix build --no-link
 - The [daemon](src/daemon/mod.rs) uses libgit2. Its [state actor](src/daemon/state.rs)
   owns the worktree cache, invalidation, and refresh scheduling. Preserve
   FIFO refresh admission, stale-completion rejection, and the cold prompt
-  deadline with branch-only fallback. Standalone Git status can compute a
-  full result inline. Check [worktree watches](src/daemon/worktree_watch.rs)
+  deadline with branch-only fallback. The [scan supervisor](src/daemon/git_scan.rs)
+  must reap a timed-out child before releasing its slot. Standalone Git
+  status can compute a full result inline. Check [worktree watches](src/daemon/worktree_watch.rs)
   for coverage limits and the verification guide for linked-worktree and
   refresh-ordering cases.
 - [Daemon lifecycle](src/daemon/lifecycle.rs) uses a persistent ownership

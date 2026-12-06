@@ -3,8 +3,9 @@
 //!
 //! Single thread, message-driven via `std::sync::mpsc`. The state thread
 //! never scans Git. Synchronous status handlers fill their own cache misses.
-//! Interactive requests can use the previous snapshot while dedicated workers
-//! refresh it. Both paths send completed snapshots back to this actor.
+//! Interactive requests can use the previous snapshot while disposable
+//! subprocesses refresh it. Supervisors report a result only after reaping
+//! their child, so a timed-out subprocess cannot publish into a reused slot.
 //!
 //! ## Phase 2: FS-watch invalidation
 //!
@@ -21,16 +22,16 @@
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
 
-use super::paths;
 use super::proto::{CmdEndEvent, CmdStartEvent, EventPayload, Response};
 use super::worktree_watch::WorktreeWatches;
+use super::{git_scan, paths};
 use crate::segments::git::RepoStatus;
 
 /// Cache freshness window for changes that arrive without watcher events.
@@ -96,13 +97,13 @@ struct CacheEntry {
 struct GitRefresh {
     workdir: PathBuf,
     git_dir: PathBuf,
-    // Reuse discovery on the immediate path. Queued work keeps only paths.
-    repo: Option<git2::Repository>,
     tx: Sender<StateMsg>,
 }
 
 #[cfg(test)]
-type AfterScan = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+type AfterScan = Arc<dyn Fn(&Path) + Send + Sync>;
+
+type GitScan = Arc<dyn Fn(&Path, &Path) -> Option<RepoStatus> + Send + Sync>;
 
 struct ColdWaiter {
     deadline: Instant,
@@ -146,7 +147,6 @@ pub enum StateMsg {
     GetPromptStatus {
         workdir: PathBuf,
         git_dir: PathBuf,
-        repo: git2::Repository,
         branch: String,
         detached: bool,
         reply: Sender<Response>,
@@ -227,6 +227,7 @@ struct State {
     /// One entry for each queued or running worktree, including warm refreshes
     /// without a cold caller. This also deduplicates requests in constant time.
     refresh_waiters: HashMap<PathBuf, Vec<ColdWaiter>>,
+    scan: GitScan,
     #[cfg(test)]
     after_scan: Option<AfterScan>,
     /// Git metadata watch registration, keyed by worktree.
@@ -266,12 +267,18 @@ struct State {
 }
 
 impl State {
+    #[cfg(test)]
     fn new(watcher: Option<RecommendedWatcher>, db: Connection) -> Self {
+        Self::with_scan(watcher, db, Arc::new(git_scan::compute))
+    }
+
+    fn with_scan(watcher: Option<RecommendedWatcher>, db: Connection, scan: GitScan) -> Self {
         Self {
             cache: HashMap::new(),
             refreshing: HashSet::new(),
             refresh_queue: VecDeque::new(),
             refresh_waiters: HashMap::new(),
+            scan,
             #[cfg(test)]
             after_scan: None,
             watches: HashMap::new(),
@@ -362,7 +369,7 @@ impl State {
         }
     }
 
-    fn queue_refresh(&mut self, mut refresh: GitRefresh, snapshot_ready: Option<ColdWaiter>) {
+    fn queue_refresh(&mut self, refresh: GitRefresh, snapshot_ready: Option<ColdWaiter>) {
         self.observe_git_dir(&refresh.git_dir, &refresh.workdir, Instant::now());
         let (waiters, already_scheduled) = match self.refresh_waiters.entry(refresh.workdir.clone())
         {
@@ -378,11 +385,6 @@ impl State {
         }
         if !already_scheduled {
             // Reserve a FIFO position even while every worker is busy.
-            // Reopen from the recorded Git directory on the worker when
-            // this request reaches the front.
-            if self.refreshing.len() >= MAX_REFRESHES {
-                refresh.repo = None;
-            }
             self.refresh_queue.push_back(refresh);
             self.start_refreshes();
         }
@@ -393,7 +395,6 @@ impl State {
             let Some(GitRefresh {
                 workdir,
                 git_dir,
-                repo,
                 tx,
             }) = self.refresh_queue.pop_front()
             else {
@@ -403,26 +404,14 @@ impl State {
             // its invalidation history again before handing it to a worker.
             self.ensure_watch(&git_dir, &workdir, Instant::now());
             let refresh_key = workdir.clone();
+            let scan = Arc::clone(&self.scan);
             #[cfg(test)]
             let after_scan = self.after_scan.clone();
             let worker = std::thread::Builder::new()
                 .name("chevrond-git-refresh".into())
                 .spawn(move || {
                     let computed_at = Instant::now();
-                    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut repo = if let Some(repo) = repo {
-                            repo
-                        } else {
-                            let repo = git2::Repository::open(&git_dir).ok()?;
-                            if repo.workdir()?.canonicalize().ok()? != workdir {
-                                return None;
-                            }
-                            repo
-                        };
-                        RepoStatus::compute_stable(&mut repo)
-                    }))
-                    .ok()
-                    .flatten();
+                    let status = scan(&workdir, &git_dir);
                     #[cfg(test)]
                     if let Some(after_scan) = after_scan {
                         after_scan(&workdir);
@@ -449,7 +438,9 @@ impl State {
         computed_at: Instant,
         status: Option<RepoStatus>,
     ) {
-        let tracked = self.refreshing.remove(&workdir);
+        if !self.refreshing.remove(&workdir) {
+            return;
+        }
         let waiters = self.refresh_waiters.remove(&workdir);
         if let Some(status) = status {
             let now = Instant::now();
@@ -460,11 +451,7 @@ impl State {
             });
             // A tracked worktree retained its invalidation history for
             // the entire scan. Evictions in other worktrees are irrelevant.
-            let installed = if tracked {
-                self.install_at(&workdir, git_dir, status, computed_at, now)
-            } else {
-                self.insert_at(&workdir, git_dir, status, computed_at, now)
-            };
+            let installed = self.install_at(&workdir, git_dir, status, computed_at, now);
             if installed
                 && let Some(waiters) = waiters
                 && let Some(entry) = self.cache.get(&workdir)
@@ -576,7 +563,6 @@ impl State {
             // Keep the FIFO position while replacing the discovery data.
             // This also survives another eviction before dispatch.
             job.git_dir = git_dir.to_path_buf();
-            job.repo = None;
         }
         self.ensure_watch(git_dir, workdir, now);
     }
@@ -1021,15 +1007,6 @@ pub(super) fn worktree_watch_dirs_for_repo(
     Some(dirs)
 }
 
-/// Drive the actor loop. Owns the cache, watcher, and `SQLite` handle
-/// for the lifetime of the call.
-#[allow(clippy::needless_pass_by_value)]
-pub fn run(rx: Receiver<StateMsg>, tx: Sender<StateMsg>, ttl: Duration, db: Connection) {
-    let mut state = State::new(make_watcher(&tx), db);
-    state.worktree_watches = WorktreeWatches::spawn(tx);
-    run_inner(rx, ttl, state);
-}
-
 #[allow(clippy::needless_pass_by_value)]
 fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
     loop {
@@ -1063,7 +1040,6 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
             StateMsg::GetPromptStatus {
                 workdir,
                 git_dir,
-                repo,
                 branch,
                 detached,
                 reply,
@@ -1084,7 +1060,6 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
                         GitRefresh {
                             workdir,
                             git_dir,
-                            repo: Some(repo),
                             tx,
                         },
                         snapshot_ready,
@@ -1175,14 +1150,55 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<RecommendedWatcher> {
 ///
 /// # Errors
 ///
-/// Returns the [`io::Error`](std::io::Error) from `thread::Builder::spawn`
-/// only if the OS can't create a thread (resource exhaustion).
+/// Returns an error if the scanner executable cannot be located or the
+/// actor thread cannot be started.
 pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>, JoinHandle<()>)> {
+    #[cfg(not(test))]
+    {
+        spawn_with_scanner(ttl, db, true, git_scan::daemon_executable()?)
+    }
+    #[cfg(test)]
+    {
+        spawn_inner(ttl, db, true, Arc::new(git_scan::compute))
+    }
+}
+
+/// Start an embedded actor with an explicit Chevron executable for scanning.
+#[doc(hidden)]
+pub fn spawn_with_scanner(
+    ttl: Duration,
+    db: Connection,
+    watch: bool,
+    executable: PathBuf,
+) -> std::io::Result<(Sender<StateMsg>, JoinHandle<()>)> {
+    let scan = Arc::new(move |workdir: &Path, git_dir: &Path| {
+        git_scan::scan(&executable, workdir, git_dir)
+    });
+    spawn_inner(ttl, db, watch, scan)
+}
+
+fn spawn_inner(
+    ttl: Duration,
+    db: Connection,
+    watch: bool,
+    scan: GitScan,
+) -> std::io::Result<(Sender<StateMsg>, JoinHandle<()>)> {
     let (tx, rx) = mpsc::channel();
     let tx_for_run = tx.clone();
     let handle = std::thread::Builder::new()
         .name("chevrond-state".into())
-        .spawn(move || run(rx, tx_for_run, ttl, db))?;
+        .spawn(move || {
+            let watcher = if watch {
+                make_watcher(&tx_for_run)
+            } else {
+                None
+            };
+            let mut state = State::with_scan(watcher, db, scan);
+            if watch {
+                state.worktree_watches = WorktreeWatches::spawn(tx_for_run);
+            }
+            run_inner(rx, ttl, state);
+        })?;
     Ok((tx, handle))
 }
 
@@ -1380,15 +1396,12 @@ fn migrate_v1_to_v2(conn: &Connection) -> rusqlite::Result<()> {
 /// # Errors
 ///
 /// Returns an error if the state-actor thread fails to spawn.
-pub fn spawn_no_watcher(
+#[cfg(test)]
+pub(super) fn spawn_no_watcher(
     ttl: Duration,
     db: Connection,
 ) -> std::io::Result<(Sender<StateMsg>, JoinHandle<()>)> {
-    let (tx, rx) = mpsc::channel();
-    let handle = std::thread::Builder::new()
-        .name("chevrond-state-unwatched".into())
-        .spawn(move || run_inner(rx, ttl, State::new(None, db)))?;
-    Ok((tx, handle))
+    spawn_inner(ttl, db, false, Arc::new(git_scan::compute))
 }
 
 #[cfg(test)]
@@ -1513,7 +1526,6 @@ mod tests {
                 GitRefresh {
                     workdir: tmp.path().to_path_buf(),
                     git_dir: repo.path().to_path_buf(),
-                    repo: Some(git2::Repository::open(tmp.path()).unwrap()),
                     tx: tx.clone(),
                 },
                 Some(ColdWaiter {
@@ -1524,6 +1536,7 @@ mod tests {
         }
         assert_eq!(state.refresh_queue.len(), 1);
         let refresh = state.refresh_queue.pop_front().unwrap();
+        state.refreshing.insert(refresh.workdir.clone());
         let status = fixture("main");
         state.finish_refresh(
             refresh.workdir,
@@ -1560,7 +1573,6 @@ mod tests {
             GitRefresh {
                 workdir: workdir.clone(),
                 git_dir: git_dir.clone(),
-                repo: Some(repo),
                 tx,
             },
             Some(ColdWaiter {
@@ -1598,7 +1610,6 @@ mod tests {
                 GitRefresh {
                     workdir: workdir.to_path_buf(),
                     git_dir: repo.path().to_path_buf(),
-                    repo: Some(repo),
                     tx: tx.clone(),
                 },
                 waiter,
@@ -1623,7 +1634,6 @@ mod tests {
             }),
         );
         assert_eq!(state.refresh_queue.len(), busy.len() + 1);
-        assert!(state.refresh_queue.iter().all(|job| job.repo.is_none()));
 
         // Free one worker. After each busy scan, offer that repo again
         // while all workers are occupied. Retries must join behind quiet.

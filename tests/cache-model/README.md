@@ -84,11 +84,27 @@ slots. With one or more healthy slots, fair dispatch and completion let a
 quiet repo make progress even while busy repos keep requesting work.
 With all four slots stalled, caller deadlines still produce branch
 replies and retries share a single queue entry. Releasing a slot resumes
-FIFO dispatch. The model treats release as an external event, so
-eventual scan completion requires some worker capacity. In Rust there
-is no timeout on the libgit2 scan itself. The Rust tests gate real worker
-threads immediately after reading a snapshot and release them through
-channels, while callers use the normal listener request handlers.
+FIFO dispatch. The Rust tests pause completion after reading a snapshot
+and release it through channels while callers use the listener handlers.
+
+`RefreshRecovery.tla` starts with all four workers hung. It checks that
+a queued healthy repo eventually gets cached even with a repeatedly hung
+repo rejoining the queue, that the prompt deadline still returns branch
+information, and that an expired scan cannot publish or free its slot
+before reap.
+
+| Model action | Rust transition |
+|---|---|
+| `Dispatch` | The state actor takes the next FIFO request and starts a supervisor. |
+| `Expire`, `Reap` | The supervisor terminates the child at its five-second deadline, discards any output and reaps it before reporting failure. |
+| `FinishQuiet` | The child emits its snapshot and exits successfully. The actor installs the result if it still passes the cache validity checks. |
+| `Tick` | The listener's independent 100 ms cold wait expires and returns branch information. |
+
+The [supervisor](../../src/daemon/git_scan.rs) assumes the OS can kill and
+reap the child. A child blocked in uninterruptible kernel I/O retains its
+slot until it exits. The Rust regression stops all four child processes
+after they emit valid data, then checks that they are reaped, their data
+is discarded, and a fifth repo gets full status without a daemon restart.
 
 `LateRefresh.tla` models a queued repo losing its metadata watch to LRU
 eviction and an older worker returning after a standalone scan has already
@@ -250,7 +266,7 @@ replacements have restored the original pathname.
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs twenty-one passing configurations with TLC on Linux. The optional
+CI runs twenty-two passing configurations with TLC on Linux. The optional
 counterexample run restores one old behavior at a time and checks that
 TLC reproduces the expected failure.
 

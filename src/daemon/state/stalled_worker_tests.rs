@@ -16,9 +16,16 @@ struct Workers {
 
 impl Workers {
     fn start(pause_worktrees: HashSet<PathBuf>) -> Self {
+        Self::with_scan(pause_worktrees, None)
+    }
+
+    fn with_scan(pause_worktrees: HashSet<PathBuf>, scan: Option<GitScan>) -> Self {
         let (tx, rx) = mpsc::channel();
         let (paused_tx, paused) = mpsc::channel();
         let mut state = State::new(None, open_memory_db().unwrap());
+        if let Some(scan) = scan {
+            state.scan = scan;
+        }
         state.after_scan = Some(std::sync::Arc::new(move |workdir| {
             if pause_worktrees.contains(workdir) {
                 let (release, wait) = mpsc::channel();
@@ -177,6 +184,71 @@ fn saturated_workers_fall_back_then_resume_fifo_without_overwriting_newer_status
 }
 
 #[test]
+fn timed_out_processes_are_reaped_and_queued_scan_recovers_without_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let blockers: HashSet<_> = (0..MAX_REFRESHES)
+        .map(|id| repo_at(&root, &format!("blocked-{id}")).0)
+        .collect();
+    let (quiet, quiet_repo) = repo_at(&root, "quiet");
+    let scan_blockers = blockers.clone();
+    let workers = Workers::with_scan(
+        HashSet::new(),
+        Some(Arc::new(move |workdir, git_dir| {
+            if !scan_blockers.contains(workdir) {
+                return git_scan::compute(workdir, git_dir);
+            }
+            let status = Response::Status(Some(RepoStatus::compute(
+                &mut git2::Repository::open(workdir).unwrap(),
+            )));
+            // Emit a valid snapshot and then stop, without closing stdout
+            // or exiting. The supervisor must discard the buffered snapshot.
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    r#"echo "$$" > "$1"; printf '%s\n' "$2"; kill -STOP "$$""#,
+                    "scan",
+                ])
+                .arg(workdir.join("scanner.pid"))
+                .arg(crate::daemon::proto::encode_response(&status));
+            git_scan::supervise(command, Duration::from_millis(800))
+        })),
+    );
+    for blocked in &blockers {
+        warm_worktree(blocked, &workers.tx);
+    }
+    let branch = handle_prompt_status(&quiet, &workers.tx, super::super::PROMPT_COLD_WAIT);
+    assert_eq!(
+        branch,
+        Response::Branch(RepoStatus::branch_only(&quiet_repo))
+    );
+
+    let recovered = handle_prompt_status(&quiet, &workers.tx, TEST_WAIT);
+    assert!(matches!(recovered, Response::Status(Some(status)) if status.repo_name == "quiet"));
+    // The healthy scan only needs one slot. Wait until every supervisor
+    // has reaped its own child, then verify no timeout installed a result.
+    let deadline = Instant::now() + TEST_WAIT;
+    for blocked in blockers {
+        let pid: libc::pid_t = std::fs::read_to_string(blocked.join("scanner.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: Signal 0 only checks whether the fixture PID exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "scanner {pid} was not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert_eq!(workers.cached(&blocked, &blocked.join(".git")), None);
+    }
+}
+
+#[test]
 fn dispatch_restores_an_evicted_watch_before_the_scan() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -192,7 +264,6 @@ fn dispatch_restores_an_evicted_watch_before_the_scan() {
         GitRefresh {
             workdir: workdir.clone(),
             git_dir: git_dir.clone(),
-            repo: Some(repo),
             tx,
         },
         None,
@@ -238,7 +309,6 @@ fn queued_scan_keeps_the_new_git_directory_after_another_eviction() {
         GitRefresh {
             workdir: workdir.clone(),
             git_dir: old_dir.clone(),
-            repo: Some(repo),
             tx,
         },
         None,
