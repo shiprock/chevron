@@ -18,7 +18,7 @@
 //! A spooled start occupies one slot for the request and reserves another
 //! for its matching end. A reservation is a marker at
 //! the same path the queued end will use. Atomic rename replaces it without
-//! needing a free slot. A live end releases the marker after a durable ACK.
+//! needing a free slot. A live end releases the marker after its commit ACK.
 //! Reservations expire after seven days so abandoned commands release space.
 
 use std::fmt::Write as _;

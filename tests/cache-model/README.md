@@ -169,6 +169,68 @@ An unavailable database ends the pass, and the watcher checks the shutdown
 gate per admission. The Rust regressions exercise a rejected first entry
 and two commands with different capture metadata across restarts.
 
+### Power loss
+
+[`HistoryPowerLoss.tla`](HistoryPowerLoss.tla) follows a command start and
+end through live delivery, offline spooling, and replay. SQLite commits
+can be visible before they reach stable storage. Spool payloads and their
+published filenames can reach stable storage independently. A power cut
+discards volatile state and evaluates what the next process can recover.
+The model counts a staged early end as part of the committed database state.
+
+| Model action | Rust correspondence |
+|---|---|
+| `Commit`, `Ack` | The actor commits in SQLite and the listener ACKs after receiving the result. The modeled candidate syncs the WAL before returning a successful commit. |
+| `Rename`, `ReportSpool` | The publisher renames a staging file and returns success. The candidate syncs the payload before rename and persists the destination directory entry before returning. |
+| `Unlink` | Replay removes the file after commit. A power cut can preserve the unlink while rolling back a commit whose WAL was unsynced. |
+| `FlushDatabase`, `FlushPayload`, `FlushDirectory` | A checkpoint or filesystem writeback can persist pending data before the cut. |
+
+TLC checks that acknowledged live events stay in the database and that
+an event reported as spooled or unlinked by replay remains recoverable
+from either the database or the spool. Turning off WAL sync exposes loss
+of an ACK and loss after an unlink, including loss after replay of a
+previously synchronized spool file. Turning off either spool sync exposes
+loss after a successful spool return.
+
+The candidate assumes synchronization reaches stable storage, including
+directory entries for any newly created ancestors, and that a checkpoint
+preserves SQLite transaction atomicity. The model abstracts reservation
+capacity and expiry, which are covered by `SpoolReservations.tla`.
+The shipped writer uses
+[SQLite WAL with `synchronous=NORMAL`](https://www.sqlite.org/pragma.html#pragma_synchronous)
+and publishes spool files with unsynced rename. On macOS,
+[SQLite's `fullfsync` option](https://www.sqlite.org/pragma.html#pragma_fullfsync)
+requests `F_FULLFSYNC` when supported by the filesystem.
+
+#### Write latency
+
+An isolated release build on Apple Silicon macOS compared three settings
+over three rounds, rotating their order. Each setting used 1,200 live
+events with a single writer, 4,608 live events across twelve writers, and
+144 offline start/end pairs. Live timings cover the Unix-socket handshake
+and ACK. Offline timings include launching `chevron event`. The benchmark
+checked the live rows and replayed each offline spool to verify all pairs.
+
+| Setting | Live, single writer p95 | Live, twelve writers p95 | Offline start p95 | Offline end p95 |
+|---|---:|---:|---:|---:|
+| Shipped settings | 0.14 ms | 1.32 ms | 6.12 ms | 6.07 ms |
+| SQLite `FULL` and spool file and directory sync | 0.19 ms | 1.15 ms | 27.13 ms | 17.85 ms |
+| Both paths additionally request a device flush | 6.07 ms | 62.84 ms | 40.94 ms | 28.19 ms |
+
+The spool prototype synced each staging file before rename and both the
+destination directory and its parent afterward. The device-flush variant
+also used SQLite `fullfsync=ON` and called `F_FULLFSYNC` on the spool file
+after the directory syncs. A start publishes both a reservation and a
+request, while a matching end replaces the reservation with one request.
+On macOS, ordinary `fsync` can leave the device's write cache volatile.
+See [Apple's `fsync` documentation](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html).
+
+With twelve writers, 4,592 of 4,608 ACK waits exceeded the client’s 25 ms
+socket read timeout in the device-flush variant. The benchmark waited for
+each ACK to measure its latency. Production clients that hit the timeout
+also attempt a spool write, so this measures the pressure on the live ACK
+path while offline publication costs are measured separately.
+
 ## Live prompt reconnect
 
 `LivePrompt.tla` explores two directories, a bounded event mailbox that can
@@ -266,7 +328,7 @@ replacements have restored the original pathname.
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs twenty-two passing configurations with TLC on Linux. The optional
+CI runs twenty-three passing configurations with TLC on Linux. The optional
 counterexample run restores one old behavior at a time and checks that
 TLC reproduces the expected failure.
 

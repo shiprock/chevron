@@ -19,6 +19,7 @@ check() {
 
 counterexample() {
     local model="$1" constant="$2" kind="$3" property="$4" result=0
+    local variant="$model-$constant-$property"
     local message="Error: Invariant $property is violated." expected=12
     if [[ "$kind" == PROPERTY ]]; then
         message="Error: Temporal property $property was violated."
@@ -29,11 +30,11 @@ counterexample() {
         $1 == constant && $2 == "=" { $3 = "FALSE" }
         $1 == "CONSTANT" && $2 == constant && $3 == "=" { $4 = "FALSE" }
         { print }
-    ' "$model.cfg" > "$property.cfg" || return
-    printf '\n%s %s\n' "$kind" "$property" >> "$property.cfg" || return
-    check "$model" "$property" > "$property.log" 2>&1 || result=$?
-    cat "$property.log"
-    [[ "$result" -eq "$expected" ]] && grep -Fq "$message" "$property.log"
+    ' "$model.cfg" > "$variant.cfg" || return
+    printf '\n%s %s\n' "$kind" "$property" >> "$variant.cfg" || return
+    check "$model" "$variant" > "$variant.log" 2>&1 || result=$?
+    cat "$variant.log"
+    [[ "$result" -eq "$expected" ]] && grep -Fq "$message" "$variant.log"
 }
 
 run_checks() {
@@ -42,6 +43,11 @@ run_checks() {
             counterexample DaemonOwnership SocketStop INVARIANT StopTargetsIntendedDaemon &&
             counterexample CommandHistory Durable INVARIANT AcknowledgedSurvives &&
             counterexample CommandHistory Durable INVARIANT UnlinkedSurvives &&
+            counterexample HistoryPowerLoss SyncCommit INVARIANT PowerAckSurvives &&
+            counterexample HistoryPowerLoss SyncCommit INVARIANT PowerReplaySurvives &&
+            counterexample HistoryPowerLoss SyncCommit INVARIANT PowerSpoolSurvives &&
+            counterexample HistoryPowerLoss SyncPayload INVARIANT PowerSpoolSurvives &&
+            counterexample HistoryPowerLoss SyncDirectory INVARIANT PowerSpoolSurvives &&
             counterexample CacheProgress RememberOverflow PROPERTY RequestedRefreshFinishes &&
             counterexample LivePrompt GuardRender INVARIANT NoStalePaint &&
             counterexample EvictionProgress LocalCutoff PROPERTY QuietSnapshotEventuallyInstalls &&
@@ -78,6 +84,7 @@ run_checks() {
             check GitCache GitCacheBranchCycle &&
             check DaemonOwnership DaemonOwnership &&
             check CommandHistory CommandHistory &&
+            check HistoryPowerLoss HistoryPowerLoss &&
             check CacheProgress CacheProgress &&
             check LivePrompt LivePrompt &&
             check EvictionProgress EvictionProgress &&

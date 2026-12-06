@@ -1314,9 +1314,8 @@ pub const CURRENT_SCHEMA_VERSION: &str = "2";
 
 fn apply_schema(conn: &Connection) -> rusqlite::Result<()> {
     // WAL gives concurrent readers + one writer with no journal-file
-    // contention; synchronous=NORMAL gives durability up to the last
-    // checkpoint, which is fine for command history (a crash losing the
-    // last few seconds of commands is acceptable; corruption is not).
+    // contention. synchronous=NORMAL can lose recent commits on power
+    // loss, even though committed events survive a daemon process crash.
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.execute_batch(

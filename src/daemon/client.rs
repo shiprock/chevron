@@ -341,10 +341,11 @@ pub(crate) fn try_publish_event_with_timeout(req: &proto::Request, timeout: Dura
 /// daemon is normally up and answers in well under the budget), and on
 /// any failure hand the event to the spool for the daemon to drain at
 /// startup or on its next watchdog tick. The daemon can persist an end
-/// before its start arrives, so a durably acknowledged end can release
+/// before its start arrives, so an acknowledged end can release
 /// the disk slot reserved for it.
 ///
-/// Returns `true` if the event was delivered or durably queued. With
+/// Returns `true` if the daemon acknowledged the commit or the event was
+/// written to the spool. Both paths cover process restarts. With
 /// `CHEVRON_NO_DAEMON` set the spool is skipped too — nothing would
 /// ever drain it.
 #[must_use]
