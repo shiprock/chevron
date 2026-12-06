@@ -61,6 +61,11 @@ run_checks() {
             counterexample LivePrompt GuardRender INVARIANT NoStalePaint &&
             counterexample LivePrompt GuardCollapse INVARIANT CollapseSurvivesCompletion &&
             counterexample LivePrompt GuardContinuation INVARIANT NoResetDuringContinuation &&
+            counterexample ZshTerminal RestoreOnInterrupt INVARIANT TtyRestored &&
+            counterexample ZshTerminal PreserveTruncatedInput INVARIANT TypeaheadPreserved &&
+            counterexample ZshTerminal SweepLate INVARIANT NoLeakedReport &&
+            counterexample ZshTerminal LingerLate INVARIANT NoLeakedReport &&
+            counterexample ZshTerminal RecheckGeometry INVARIANT RewriteUsesSavedGeometry &&
             counterexample EvictionProgress LocalCutoff PROPERTY QuietSnapshotEventuallyInstalls &&
             counterexample ColdWaiters ReclaimExpired PROPERTY NewCallerReceivesSnapshot &&
             counterexample SpoolProgress SkipFailed PROPERTY LaterCommandsFinish &&
@@ -101,6 +106,7 @@ run_checks() {
             check HistoryMigration HistoryMigration &&
             check CacheProgress CacheProgress &&
             check LivePrompt LivePrompt &&
+            check ZshTerminal ZshTerminal &&
             check EvictionProgress EvictionProgress &&
             check ColdWaiters ColdWaiters &&
             check SpoolProgress SpoolProgress &&

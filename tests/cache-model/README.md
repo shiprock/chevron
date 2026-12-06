@@ -359,6 +359,33 @@ samples still depend on the watcher, and same-branch changes can remain
 cached until invalidation or TTL expiration. The deadline model abstracts
 wall-clock discovery and scheduling costs.
 
+## Zsh cursor reports and transient prompts
+
+`ZshTerminal.tla` follows one command from the preexec cursor query through
+the next prompt. It models a printable burst arriving at the input probe
+or during the read, including a typed `R` that ends the read before the
+terminal's answer. TLC checks that the burst reaches the next prompt in
+order and that an interrupt restores terminal mode. Separate mutations
+remove the preexec sweep and the precmd linger to expose late reports.
+
+| Model action | Shell transition |
+|---|---|
+| `Probe`, `ReceiveReport`, `MissedReport` | `_chevron_query_row` probes pending input in raw mode, reads a cursor report, and reinjects printable input including a consumed delimiter and its tail. |
+| `FinishDrain`, `Interrupt` | The sweep and linger consume responses in their respective raw windows. The Zsh `always` blocks restore terminal settings and close the descriptor. |
+| `FinishCommand`, `Resize`, `FinishRewrite` | `_chevron_precmd` checks saved geometry before its second query. The model also checks a candidate recheck before writing the transient row. |
+
+With `RecheckGeometry` disabled, TLC finds a resize after the second query
+starts and before the rewrite. This matches the current shell code. In an
+isolated PTY run, shrinking from 120 to 60 columns during the delayed
+second query made the rewrite erase the preceding command's line.
+
+The model abstracts terminal bytes, wrap arithmetic, and descriptor ownership.
+It tests one resize after the initial row is saved. Late reports in the
+drain scenarios arrive within the modeled drain window, with silence also
+allowed. The typeahead cases cover a successful report and a delimiter
+truncation. The [shell PTY suite](../shell_pty.rs) exercises real Zsh,
+including late replies, typed input and Ctrl-C.
+
 ## Spool reservations
 
 `SpoolReservations.tla` explores competing starts, a full three-slot
@@ -420,7 +447,7 @@ after registration. Disabling the generation check produces a counterexample.
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs twenty-five passing configurations with TLC on Linux. The optional
+CI runs twenty-six passing configurations with TLC on Linux. The optional
 counterexample run restores one old behavior at a time and checks that
 TLC reproduces the expected failure.
 
