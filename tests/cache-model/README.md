@@ -169,6 +169,27 @@ An unavailable database ends the pass, and the watcher checks the shutdown
 gate per admission. The Rust regressions exercise a rejected first entry
 and two commands with different capture metadata across restarts.
 
+### Legacy database migration
+
+`HistoryMigration.tla` checks a candidate startup policy that retries
+legacy database import after a transient failure. It models a crash before
+or after publication, a preexisting state database, and an event spooled
+while the daemon is unavailable. Once the copy can succeed and startup
+progresses, the legacy history becomes available and the spooled event
+can replay. The model also checks that startup preserves a preexisting
+target and only publishes a verified copy.
+
+The shipped daemon logs an import failure and then creates an empty state
+database. The next startup skips import because the target now exists.
+Disabling `RetryFailedImport` reproduces that sequence in TLC. It also
+reproduces with the shipped CLI when a directory temporarily occupies
+`commands.db.import`. Removing the directory and restarting leaves the
+old rows in the runtime database and the state database empty. The
+candidate exits startup before opening the state database on import
+failure, leaving clients able to spool until a later startup succeeds.
+The model assumes the legacy source remains available and abstracts
+filesystem power loss and the details of spool commit and unlink.
+
 ### Power loss
 
 [`HistoryPowerLoss.tla`](HistoryPowerLoss.tla) follows a command start and
@@ -400,7 +421,7 @@ after registration. Disabling the generation check produces a counterexample.
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs twenty-four passing configurations with TLC on Linux. The optional
+CI runs twenty-five passing configurations with TLC on Linux. The optional
 counterexample run restores one old behavior at a time and checks that
 TLC reproduces the expected failure.
 

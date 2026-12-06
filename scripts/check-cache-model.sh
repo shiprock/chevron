@@ -54,6 +54,9 @@ run_checks() {
             counterexample HistoryBatch KeepValidOnReject INVARIANT MixedCommitReportsValid &&
             counterexample HistoryBatch ExcludeRejectedReceipts INVARIANT RejectedReplayRetained &&
             counterexample HistoryBatch AbortReportsFailure INVARIANT SuccessReceiptsFollowCommit &&
+            counterexample HistoryMigration RetryFailedImport PROPERTY LegacyHistoryRecovers &&
+            counterexample HistoryMigration KeepExistingTarget INVARIANT ExistingTargetRetained &&
+            counterexample HistoryMigration VerifyBeforePublish INVARIANT NoPartialPublication &&
             counterexample CacheProgress RememberOverflow PROPERTY RequestedRefreshFinishes &&
             counterexample LivePrompt GuardRender INVARIANT NoStalePaint &&
             counterexample LivePrompt GuardCollapse INVARIANT CollapseSurvivesCompletion &&
@@ -95,6 +98,7 @@ run_checks() {
             check CommandHistory CommandHistory &&
             check HistoryPowerLoss HistoryPowerLoss &&
             check HistoryBatch HistoryBatch &&
+            check HistoryMigration HistoryMigration &&
             check CacheProgress CacheProgress &&
             check LivePrompt LivePrompt &&
             check EvictionProgress EvictionProgress &&
