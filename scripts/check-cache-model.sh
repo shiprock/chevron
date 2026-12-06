@@ -51,13 +51,19 @@ run_checks() {
             counterexample HistoryBatch WaitForSync INVARIANT AckAfterSync &&
             counterexample HistoryBatch WaitForSync INVARIANT UnlinkAfterSync &&
             counterexample HistoryBatch FixedDeadline PROPERTY CollectionEnds &&
+            counterexample HistoryBatch KeepValidOnReject INVARIANT MixedCommitReportsValid &&
+            counterexample HistoryBatch ExcludeRejectedReceipts INVARIANT RejectedReplayRetained &&
+            counterexample HistoryBatch AbortReportsFailure INVARIANT SuccessReceiptsFollowCommit &&
             counterexample CacheProgress RememberOverflow PROPERTY RequestedRefreshFinishes &&
             counterexample LivePrompt GuardRender INVARIANT NoStalePaint &&
+            counterexample LivePrompt GuardCollapse INVARIANT CollapseSurvivesCompletion &&
+            counterexample LivePrompt GuardContinuation INVARIANT NoResetDuringContinuation &&
             counterexample EvictionProgress LocalCutoff PROPERTY QuietSnapshotEventuallyInstalls &&
             counterexample ColdWaiters ReclaimExpired PROPERTY NewCallerReceivesSnapshot &&
             counterexample SpoolProgress SkipFailed PROPERTY LaterCommandsFinish &&
             counterexample RedrawDelivery KeepRetrying PROPERTY FinalVersionEventuallyPaints &&
             counterexample LiveCache IdleSample PROPERTY FinalEditEventuallyPaints &&
+            counterexample LiveCache GuardWatchGeneration INVARIANT OldWatchCallbackIgnored &&
             counterexample RepositoryIdentity ValidateScan INVARIANT NoMixedScan &&
             counterexample RepositoryIdentity MatchLookup INVARIANT NoWrongLookup &&
             counterexample PromptDeadline DeadlineWins PROPERTY TightBudgetReturns &&

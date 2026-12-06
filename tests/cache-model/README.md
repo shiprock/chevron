@@ -248,8 +248,13 @@ receipts while preserving confirmed storage and synced spool files.
 
 TLC checks that collection ends with a write or outage, that writes
 resolve given a responsive storage layer, and that receipts cannot
-expose an ACK or unlink before stable commit. The mutated model can
-starve a partial batch by renewing its deadline on unrelated traffic.
+expose an ACK or unlink before stable commit. A batch can contain a
+permanently rejected replay entry alongside a valid event. A successful
+outer commit stores and reports the valid event while leaving the rejected
+entry in the spool. An outer abort issues no success receipts. The
+counterexample runs discard the valid event, report success for the rejected
+entry, report success after an abort, or starve a partial batch by renewing
+its deadline on unrelated traffic.
 The spool durability assumptions are the same as in
 [`HistoryPowerLoss.tla`](HistoryPowerLoss.tla).
 
@@ -299,6 +304,13 @@ it can distinguish old work. It abstracts ZLE and PTY behavior and the
 time needed to detect the disconnect. The Rust shell regression delivers
 the old completion after the marker and before the new result to verify
 that it leaves the prompt alone.
+
+A current render can finish after accept-line collapses the prompt and before
+the next precmd advances the cycle. The model checks that the completion
+leaves the collapsed prompt intact. During a PS2 continuation, a current
+completion can update the stored prompt for the next natural repaint. The
+model checks that it skips `reset-prompt`. Each guard has a separate
+counterexample. The PTY suite exercises a live event burst during PS2.
 
 `RedrawDelivery.tla` models a full one-slot mailbox, coalesced hints, a
 debounced render, and an outage that can outlast the old retry budget.
@@ -376,6 +388,13 @@ has reached the cache actor. `WatchReplacement.tla` and the Rust
 reference test cover moving or replacing the Git directory. A late scan
 cannot restore the previous watch or install after two observed
 replacements have restored the original pathname.
+
+`LiveCache.tla` also covers replacement of a live worktree's watch set.
+An edit between dropping the old watch and installing the replacement
+cannot queue a callback. TLC checks that the replacement is installed and
+the final edit eventually paints, with the topology hint and idle heartbeat
+available. A callback queued under the old watch generation must be ignored
+after registration. Disabling the generation check produces a counterexample.
 
 ## Running the checks
 
