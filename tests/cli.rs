@@ -2018,6 +2018,70 @@ fn history_and_spool_in_the_runtime_directory_move_to_the_state_directory() {
     assert!(legacy.exists(), "the original database must be left alone");
 }
 
+#[test]
+fn history_import_retries_after_a_failed_startup() {
+    let runtime = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let state_dir = state.path().to_str().unwrap();
+    seed_commands_db(runtime.path());
+
+    // A directory at the staging path makes VACUUM INTO fail even if the
+    // test runs as root. Opening the target database would still succeed.
+    let staging = state.path().join("commands.db.import");
+    std::fs::create_dir(&staging).unwrap();
+    assert_cmd::Command::from_std(cmd())
+        .args(["daemon", "serve"])
+        .env("CHEVRON_SOCKET_DIR", runtime.path())
+        .env("CHEVRON_STATE_DIR", state.path())
+        .timeout(std::time::Duration::from_secs(5))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("importing history"));
+    assert!(!state.path().join("commands.db").exists());
+    assert!(!runtime.path().join("chevrond.sock").exists());
+    assert!(!runtime.path().join("chevrond.pid").exists());
+
+    let start = cmd()
+        .args(["event", "cmd-start", "sess-retry", "/tmp", "ran offline"])
+        .env("CHEVRON_SOCKET_DIR", runtime.path())
+        .env("CHEVRON_STATE_DIR", state.path())
+        .env_remove("CHEVRON_NO_DAEMON")
+        .assert()
+        .success();
+    let id = String::from_utf8_lossy(&start.get_output().stdout);
+    cmd()
+        .args(["event", "cmd-end", id.trim(), "0", "9"])
+        .env("CHEVRON_SOCKET_DIR", runtime.path())
+        .env("CHEVRON_STATE_DIR", state.path())
+        .env_remove("CHEVRON_NO_DAEMON")
+        .assert()
+        .success();
+
+    let spool = state.path().join("spool");
+    assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 2);
+    std::fs::remove_dir(staging).unwrap();
+    let daemon = DaemonGuard::start_customized(runtime, &[("CHEVRON_STATE_DIR", state_dir)]);
+    daemon
+        .cmd()
+        .arg("history")
+        .env("CHEVRON_STATE_DIR", state.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("cargo check"))
+        .stdout(predicate::str::contains("ran offline"));
+
+    let db = rusqlite::Connection::open(state.path().join("commands.db")).unwrap();
+    let duration: i64 = db
+        .query_row(
+            "SELECT duration_ms FROM commands WHERE id = ?1",
+            [id.trim()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(duration, 9);
+    assert_eq!(std::fs::read_dir(spool).unwrap().count(), 0);
+}
+
 /// The durability net end to end: events published with NO daemon
 /// running land in the spool, and the next daemon startup drains them
 /// into commands.db — history no longer has holes across outages.

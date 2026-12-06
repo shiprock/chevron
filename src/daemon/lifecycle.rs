@@ -233,8 +233,8 @@ fn detach_from_spawner() {
 /// # Errors
 ///
 /// Returns the first I/O error encountered while creating the
-/// directories, binding the socket, writing the pidfile, or spawning
-/// threads.
+/// directories, binding the socket, writing the pidfile, importing
+/// history, or spawning threads.
 pub fn serve() -> io::Result<()> {
     detach_from_spawner();
     let dir = paths::socket_dir();
@@ -276,10 +276,14 @@ pub fn serve() -> io::Result<()> {
     let mut hooks = listener::ServeHooks::detached();
     hooks.wake = Some(install_signal_handlers()?.into());
 
-    // History recorded while the database still lived in the runtime
-    // directory comes along once; a failure leaves it where it is.
+    // Leave the target absent if import fails so the next startup can
+    // retry. Opening an empty database here would suppress later imports.
     if let Err(e) = state::import_legacy_db(&dir, &state_dir) {
-        eprintln!("chevrond: importing history from {}: {e}", dir.display());
+        claim.release();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("importing history from {}: {e}", dir.display()),
+        ));
     }
     // Schema is applied here once at startup; the state actor owns the
     // connection for its lifetime. Schema failures are fatal because

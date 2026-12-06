@@ -1251,8 +1251,8 @@ pub fn open_db(dir: &Path) -> rusqlite::Result<Connection> {
 ///
 /// # Errors
 ///
-/// Whatever stopped the copy. Nothing is left at the target then, and
-/// the caller starts an empty database.
+/// Returns the error that stopped the copy. The target remains absent
+/// so daemon startup can retry the import.
 pub fn import_legacy_db(legacy_dir: &Path, dir: &Path) -> std::io::Result<()> {
     let source = legacy_dir.join(paths::DB_FILE);
     let target = dir.join(paths::DB_FILE);

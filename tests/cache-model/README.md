@@ -171,22 +171,21 @@ and two commands with different capture metadata across restarts.
 
 ### Legacy database migration
 
-`HistoryMigration.tla` checks a candidate startup policy that retries
-legacy database import after a transient failure. It models a crash before
+`HistoryMigration.tla` checks that daemon startup retries legacy database
+import after a transient failure. It models a crash before
 or after publication, a preexisting state database, and an event spooled
 while the daemon is unavailable. Once the copy can succeed and startup
 progresses, the legacy history becomes available and the spooled event
 can replay. The model also checks that startup preserves a preexisting
 target and only publishes a verified copy.
 
-The shipped daemon logs an import failure and then creates an empty state
-database. The next startup skips import because the target now exists.
-Disabling `RetryFailedImport` reproduces that sequence in TLC. It also
-reproduces with the shipped CLI when a directory temporarily occupies
-`commands.db.import`. Removing the directory and restarting leaves the
-old rows in the runtime database and the state database empty. The
-candidate exits startup before opening the state database on import
-failure, leaving clients able to spool until a later startup succeeds.
+Disabling `RetryFailedImport` reproduces the previous behavior. An import
+failure created an empty state database, which caused later startups to skip
+the import. The daemon now exits startup before opening the state database on
+import failure. Clients spool events until a later startup succeeds. The CLI
+regression blocks `commands.db.import` with a directory, verifies startup
+leaves the target absent, and checks that a restart after removing the
+directory restores legacy rows and replays an offline command and its end.
 The model assumes the legacy source remains available and abstracts
 filesystem power loss and the details of spool commit and unlink.
 
