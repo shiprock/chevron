@@ -70,6 +70,10 @@ run_checks() {
             counterexample ZshTerminal SweepLate INVARIANT NoLeakedReport &&
             counterexample ZshTerminal LingerLate INVARIANT NoLeakedReport &&
             counterexample ZshTerminal RecheckGeometry INVARIANT RewriteUsesSavedGeometry &&
+            counterexample ZshCursorCycles SkipRewriteAfterMiss INVARIANT PreserveEarlierRows &&
+            counterexample ZshAcceptLine BreakWrapperCycle PROPERTY EnterFinishes &&
+            counterexample ZshHistory KeepCommandStatus INVARIANT EndKeepsStatus &&
+            counterexample ZshHistory ClearEndedId INVARIANT EndUsesCurrentId &&
             counterexample EvictionProgress LocalCutoff PROPERTY QuietSnapshotEventuallyInstalls &&
             counterexample ColdWaiters ReclaimExpired PROPERTY NewCallerReceivesSnapshot &&
             counterexample SpoolProgress SkipFailed PROPERTY LaterCommandsFinish &&
@@ -112,6 +116,9 @@ run_checks() {
             check CacheProgress CacheProgress &&
             check LivePrompt LivePrompt &&
             check ZshTerminal ZshTerminal &&
+            check ZshCursorCycles ZshCursorCycles &&
+            check ZshAcceptLine ZshAcceptLine &&
+            check ZshHistory ZshHistory &&
             check EvictionProgress EvictionProgress &&
             check ColdWaiters ColdWaiters &&
             check SpoolProgress SpoolProgress &&

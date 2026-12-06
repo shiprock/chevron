@@ -50,7 +50,7 @@ nix build --no-link
   Verify a new regression against pre-fix code in an isolated checkout.
 - CI separately runs the ignored daemon-backed Zsh PTY suite and the
   feature-gated host compose tests. To reproduce locally with Zsh installed, use
-  `cargo test --test shell_pty --locked -- --ignored --test-threads=1` or
+  `cargo test --test shell_pty --locked -- --ignored --test-threads=1 --skip late_report_from_previous_command_preserves_scrollback` or
   `cargo test --features host --test shell_pty --locked host_compose`.
   The [shell regression tests](src/shell/live_regression_tests.rs) also
   exercise interactive Bash with a stub Chevron executable and check exit

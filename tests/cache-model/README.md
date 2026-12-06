@@ -416,6 +416,43 @@ allowed. The typeahead cases cover a successful report and a delimiter
 truncation. The [shell PTY suite](../shell_pty.rs) exercises real Zsh,
 including late replies, typed input and Ctrl-C.
 
+`ZshCursorCycles.tla` extends the report timing across two commands. A
+report from the first command can outlast both its read timeout and its
+precmd sweep, then arrive during the second command's preexec read. The
+report carries a valid earlier row, and a fresh reply to the second
+command's precmd query lets both rows pass the existing range checks.
+With `SkipRewriteAfterMiss = FALSE`, TLC shows the second command erasing
+the first command's line. The positive configuration tests a candidate
+policy that skips the next rewrite after a missed report and still
+recolors when both replies are timely. It covers one late report across
+adjacent commands at stable geometry.
+
+The PTY reproducer delays the first report until the next query and sees
+the second command replace the first command line in scrollback. It is
+ignored by default and excluded from the live-prompt CI job until the
+hook is fixed. Run it directly with
+`cargo test --locked --test shell_pty late_report_from_previous_command_preserves_scrollback -- --ignored`.
+
+## Zsh accept-line and command history
+
+`ZshAcceptLine.tla` models up to four init or plugin loads followed by
+one Enter. `SourceChevron` preserves the saved target on a repeated init,
+and `CallChevron` uses the built-in widget on reentry. TLC checks that
+the wrapper chain terminates, collapses at most once, and accepts the
+line once. It models one plugin that delegates to its saved widget. The
+PTY suite exercises a plugin loaded before Chevron, repeated init, and
+a plugin reloaded after Chevron that creates a wrapper cycle.
+
+`ZshHistory.tla` models up to three prompt cycles. A start that fails or
+is skipped leaves no ID. `Precmd` sends the end for the current ID using
+the command's exit status and clears the ID before the next prompt.
+TLC checks the pairing across ordinary completion, Ctrl-C, and empty
+Enter. The interactive PTY regression uses a stub publisher to verify
+the actual hook arguments for a foreground Ctrl-C, a leading-space
+line, a failed start, and a subsequent command exiting with status 1.
+The model covers commands that return to precmd and assumes that an
+attempted end with a valid ID reaches the publisher.
+
 ## Spool reservations
 
 `SpoolReservations.tla` explores competing starts, a full three-slot

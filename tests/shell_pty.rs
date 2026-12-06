@@ -70,6 +70,9 @@ enum Dsr {
     /// Exercises the precmd-side straggler, which has no sweep point
     /// behind it before ZLE takes the terminal.
     AlternateDelayed(Duration),
+    /// Hold the first report until the next command's preexec query.
+    /// Drop that query's report and answer subsequent queries normally.
+    FirstReportOnSecondQuery,
     /// Answer every query with a fixed payload regardless of the true
     /// cursor position — a lying or malformed report from a broken
     /// emulator or intermediary.
@@ -103,7 +106,7 @@ struct Term {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     // Also keeps the master side of the PTY open for the reader thread.
     master: Box<dyn portable_pty::MasterPty>,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 // ── screen helpers (free functions so wait_for predicates can use them) ─────
@@ -237,6 +240,7 @@ fn pump_output(
     let mut buf = [0u8; 8192];
     let mut pend: Vec<u8> = Vec::new();
     let mut query_no: usize = 0;
+    let mut first_report = None;
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -288,6 +292,15 @@ fn pump_output(
                         };
                         let _ = tx.send((due, resp));
                     }
+                    Dsr::FirstReportOnSecondQuery => match query_no {
+                        1 => first_report = Some(resp),
+                        2 => {
+                            let _ = tx.send((Instant::now(), first_report.take().unwrap()));
+                        }
+                        _ => {
+                            let _ = tx.send((Instant::now(), resp));
+                        }
+                    },
                     Dsr::Static(payload) => {
                         let _ = tx.send((Instant::now(), payload.to_vec()));
                     }
@@ -480,7 +493,7 @@ impl Term {
             writer,
             child,
             master: pair.master,
-            _home: home,
+            home,
         };
         term.wait_for("initial prompt", prompt_ready);
         term
@@ -1294,6 +1307,31 @@ _chevron_query_row() {
         );
         let expected_color = if resized { vt100::Color::Default } else { RED };
         assert_eq!(t.chevron_color_on_nth(1), expected_color, "{}", t.dump());
+    }
+}
+
+#[test]
+#[ignore = "a late Zsh cursor report can overwrite the previous command line"]
+fn late_report_from_previous_command_preserves_scrollback() {
+    if !zsh_available() {
+        return;
+    }
+    let t = Term::spawn_zsh(Dsr::FirstReportOnSecondQuery);
+    t.run("echo first-output");
+    assert_eq!(count_subslices(&t.raw.lock().unwrap(), DSR_QUERY), 1);
+    t.run("echo second-output");
+    let screen = t.with_screen(lines);
+    for expected in [
+        "❯ echo first-output",
+        "first-output",
+        "❯ echo second-output",
+        "second-output",
+    ] {
+        assert!(
+            screen.iter().any(|line| line == expected),
+            "missing {expected:?}\n{}",
+            t.dump()
+        );
     }
 }
 
@@ -3372,6 +3410,54 @@ fn spawn_with_zshrc(rc: &'static str) -> Term {
     )
 }
 
+#[test]
+fn zsh_history_pairs_interrupted_and_failed_commands() {
+    if !zsh_available() {
+        return;
+    }
+    let t = spawn_with_zshrc(
+        r#"
+CHEVRON_HISTORY=1
+chevron() {
+    case "$1:$2" in
+        event:new-session) print -r -- test-session ;;
+        event:cmd-start)
+            print -r -- "start:$5" >> "$HOME/events"
+            case "$5" in
+                'sleep 30') print -r -- interrupted ;;
+                'echo failed-start') return 1 ;;
+                *) print -r -- ordinary ;;
+            esac ;;
+        event:cmd-end) print -r -- "end:$3:$4" >> "$HOME/events" ;;
+        *) command chevron "$@" ;;
+    esac
+}
+eval "$(chevron init zsh)"
+"#,
+    );
+    t.send_line("sleep 30");
+    t.wait_for_child("sleep 30");
+    t.send("\x03");
+    let editor = b"\x1b[?2004h";
+    t.wait_for_raw("editor after Ctrl-C", |raw| {
+        count_subslices(raw, editor) >= 2
+    });
+    t.run(" echo hidden");
+    t.run("echo failed-start");
+    t.run("false");
+    t.send_line("");
+    t.wait_for_raw("editor after an empty line", |raw| {
+        count_subslices(raw, editor) >= 6
+    });
+    let events = std::fs::read_to_string(t.home.path().join("events")).unwrap();
+    assert_eq!(
+        events,
+        "start:sleep 30\nend:interrupted:130\nstart:echo failed-start\nstart:false\nend:ordinary:1\n",
+        "{}",
+        t.dump()
+    );
+}
+
 /// An accept-line widget installed BEFORE chevron's init — what
 /// zsh-autosuggestions, zsh-syntax-highlighting and fzf-tab do, and the
 /// load order the init script itself recommends. The override chained
@@ -4470,7 +4556,7 @@ impl Term {
             writer,
             child,
             master: pair.master,
-            _home: home,
+            home,
         };
         // Wait for chevron's bar (row 1) AND the composited live prompt.
         term.wait_for("initial composited prompt", |s| {
