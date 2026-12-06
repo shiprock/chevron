@@ -60,7 +60,8 @@ run_checks() {
             counterexample BashHistory ConsumeArm INVARIANT AtMostOneStart &&
             counterexample BashHistory ArmAfterHooks INVARIANT EligibleLinesRecorded &&
             counterexample BashHistory ClearPending INVARIANT EndsMatchStarts &&
-            counterexample BashHistory DistinguishHiddenRepeats INVARIANT HiddenLinesStayOut &&
+            counterexample BashHistory RejectAmbiguousRepeats INVARIANT HiddenLinesStayOut &&
+            counterexample BashHistory SampleAfterHooks INVARIANT HiddenLinesStayOut &&
             counterexample CacheProgress RememberOverflow PROPERTY RequestedRefreshFinishes &&
             counterexample LivePrompt GuardRender INVARIANT NoStalePaint &&
             counterexample LivePrompt GuardCollapse INVARIANT CollapseSurvivesCompletion &&
@@ -70,7 +71,7 @@ run_checks() {
             counterexample ZshTerminal SweepLate INVARIANT NoLeakedReport &&
             counterexample ZshTerminal LingerLate INVARIANT NoLeakedReport &&
             counterexample ZshTerminal RecheckGeometry INVARIANT RewriteUsesSavedGeometry &&
-            counterexample ZshCursorCycles SkipRewriteAfterMiss INVARIANT PreserveEarlierRows &&
+            counterexample ZshCursorCycles StopAfterUnresolvedReport INVARIANT PreserveEarlierRows &&
             counterexample ZshAcceptLine BreakWrapperCycle PROPERTY EnterFinishes &&
             counterexample ZshHistory KeepCommandStatus INVARIANT EndKeepsStatus &&
             counterexample ZshHistory ClearEndedId INVARIANT EndUsesCurrentId &&

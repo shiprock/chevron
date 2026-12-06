@@ -1,11 +1,11 @@
 ---- MODULE BashHistory ----
 EXTENDS Naturals, Sequences
 
-CONSTANTS ConsumeArm, ArmAfterHooks, ClearPending, DistinguishHiddenRepeats
-VARIABLES mode, phase, cycle, kind, history, firstCommand, saved, status,
-          armed, pending, starts, ends
-vars == <<mode, phase, cycle, kind, history, firstCommand, saved, status,
-          armed, pending, starts, ends>>
+CONSTANTS ConsumeArm, ArmAfterHooks, ClearPending, RejectAmbiguousRepeats, SampleAfterHooks
+VARIABLES mode, policy, phase, cycle, kind, history, firstCommand, saved, status,
+          armed, pending, starts, ends, unsampledHistory
+vars == <<mode, policy, phase, cycle, kind, history, firstCommand, saved, status,
+          armed, pending, starts, ends, unsampledHistory>>
 
 Texts == {"echo one", "echo two"}
 Kinds == {"saved", "repeat", "hidden-repeat", "hidden-other", "subshell", "empty"}
@@ -13,6 +13,7 @@ MaxCycles == 3
 
 Init ==
     /\ mode \in {"ps0", "legacy"}
+    /\ policy \in {"duplicates-only", "may-hide"}
     /\ phase = "ready"
     /\ cycle = 0
     /\ kind = "empty"
@@ -20,6 +21,7 @@ Init ==
     /\ status = 0
     /\ armed = (mode = "legacy")
     /\ pending = 0 /\ starts = <<>> /\ ends = <<>>
+    /\ unsampledHistory = FALSE
 
 \* "hidden-repeat" executes the same simple command as the previous entry.
 \* Under ignoreboth it and a visible repeat both leave history 1 unchanged.
@@ -27,6 +29,7 @@ Accept ==
     /\ phase = "ready" /\ cycle < MaxCycles
     /\ kind' \in Kinds
     /\ (kind' \in {"repeat", "hidden-repeat"} => history # "")
+    /\ (kind' \in {"hidden-repeat", "hidden-other"} => policy = "may-hide")
     /\ cycle' = cycle + 1
     /\ saved' = (kind' \in {"saved", "subshell"})
     /\ history' \in IF saved' THEN Texts \ {history} ELSE {history}
@@ -36,13 +39,13 @@ Accept ==
     /\ status' \in 0..1
     /\ armed' = IF mode = "ps0" THEN kind' # "empty" ELSE armed
     /\ phase' = IF kind' \in {"subshell", "empty"} THEN "precmd" ELSE "debug"
-    /\ UNCHANGED <<mode, pending, starts, ends>>
+    /\ UNCHANGED <<mode, policy, pending, starts, ends, unsampledHistory>>
 
 ObservedStart ==
     /\ history # ""
-    /\ (saved \/ firstCommand = history)
     /\ kind # "empty"
-    /\ (DistinguishHiddenRepeats => kind # "hidden-repeat")
+    /\ (saved \/ unsampledHistory \/ IF policy = "duplicates-only" THEN TRUE
+                 ELSE ~RejectAmbiguousRepeats /\ firstCommand = history)
 
 EmitStart(record) ==
     IF record
@@ -56,7 +59,7 @@ Debug ==
     /\ EmitStart(armed /\ ObservedStart)
     /\ armed' = (armed /\ ~ConsumeArm)
     /\ phase' = IF phase = "debug" THEN "second-debug" ELSE "precmd"
-    /\ UNCHANGED <<mode, cycle, kind, history, firstCommand, saved, status, ends>>
+    /\ UNCHANGED <<mode, policy, cycle, kind, history, firstCommand, saved, status, ends, unsampledHistory>>
 
 \* PS0 also arms a line that never fires DEBUG in the parent shell.
 Precmd ==
@@ -70,20 +73,23 @@ Precmd ==
     /\ pending' = IF ClearPending THEN 0 ELSE pending
     /\ armed' = (mode = "legacy" /\ ~ArmAfterHooks)
     /\ phase' = "hooks"
-    /\ UNCHANGED <<mode, cycle, kind, history, firstCommand, saved, status>>
+    /\ UNCHANGED <<mode, policy, cycle, kind, history, firstCommand, saved, status, unsampledHistory>>
 
 \* Other PROMPT_COMMAND hooks can consume an arm set too early.
 OtherPromptHook ==
     /\ phase = "hooks"
     /\ armed' = FALSE
     /\ phase' = "tail"
-    /\ UNCHANGED <<mode, cycle, kind, history, firstCommand, saved, status, pending, starts, ends>>
+    /\ unsampledHistory' \in BOOLEAN
+    /\ history' = IF unsampledHistory' THEN "echo imported" ELSE history
+    /\ UNCHANGED <<mode, policy, cycle, kind, firstCommand, saved, status, pending, starts, ends>>
 
 LateArm ==
     /\ phase = "tail"
     /\ armed' = (mode = "legacy" /\ ArmAfterHooks)
     /\ phase' = "ready"
-    /\ UNCHANGED <<mode, cycle, kind, history, firstCommand, saved, status, pending, starts, ends>>
+    /\ unsampledHistory' = (mode = "legacy" /\ ~SampleAfterHooks /\ unsampledHistory)
+    /\ UNCHANGED <<mode, policy, cycle, kind, history, firstCommand, saved, status, pending, starts, ends>>
 
 Next == Accept \/ Debug \/ Precmd \/ OtherPromptHook \/ LateArm
 Spec == Init /\ [][Next]_vars
@@ -103,8 +109,12 @@ EndsMatchStarts ==
 HiddenLinesStayOut ==
     kind \in {"hidden-repeat", "hidden-other", "empty"} => ~StartForLine(cycle)
 
+AmbiguousRepeatsStayOut ==
+    (policy = "may-hide" /\ kind = "repeat") => ~StartForLine(cycle)
+
 EligibleLinesRecorded ==
     (phase = "ready" /\ cycle > 0 /\
-     (kind \in {"saved", "repeat"} \/ (kind = "subshell" /\ mode = "ps0")))
+     (kind = "saved" \/ (kind = "repeat" /\ policy = "duplicates-only") \/
+      (kind = "subshell" /\ mode = "ps0")))
         => StartForLine(cycle)
 ====

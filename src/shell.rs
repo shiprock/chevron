@@ -152,6 +152,9 @@ _chevron_preexec() {
 # in flight — silently eating those bytes loses user input.
 _chevron_query_row() {
     REPLY=""
+    # Cursor reports carry no request ID. Once a drain expires without
+    # the outstanding reply, later responses cannot identify a new query.
+    [[ -z "$_chevron_dsr_inflight" && -z "$_chevron_dsr_untrusted" ]] || return 0
     local fd
     local _chevron_trunc_tail=""
     # The braces are load-bearing: a bare `exec` makes EVERY redirection
@@ -163,7 +166,7 @@ _chevron_query_row() {
     # suppression to the open; the fd allocated by exec persists anyway.
     { exec {fd}< /dev/tty } 2>/dev/null || return
     local _chevron_stty=$(stty -g 2>/dev/null)
-    local resp
+    local resp got_report
     # try/always: a ^C during the exchange — the zselect, the read, or
     # a linger drain; windows up to 600 ms on a slow terminal — unwinds
     # the whole hook chain mid-function. Without the always-block the
@@ -178,9 +181,11 @@ _chevron_query_row() {
         if zselect -t 0 -r $fd 2>/dev/null; then
             return
         fi
+        _chevron_dsr_inflight=1
         printf '\e[6n' > /dev/tty 2>/dev/null
         if IFS= read -u $fd -d 'R' -s -t 0.3 resp 2>/dev/null \
-            && [[ "$resp" == *$'\e['* ]]; then
+            && _chevron_is_cursor_report "$resp"; then
+            got_report=1
             _chevron_dsr_inflight=""
             # Double-reporting emulator stacks answer twice; absorb the
             # trailing duplicate now, while the tty is still raw.
@@ -190,9 +195,8 @@ _chevron_query_row() {
             # arrived — either way the answer lands later, possibly while
             # ZLE owns the terminal, where split arrival across KEYTIMEOUT
             # lets its tail self-insert into the command line as literal
-            # text (`1R`). Flag it; precmd sweeps it out before the editor
-            # runs.
-            _chevron_dsr_inflight=1
+            # text (`1R`). Leave the flag set so precmd can sweep before
+            # the editor runs.
             # Truncation specifically (non-empty, ESC-free buffer = pure
             # typeahead): the REST of the user's burst is still queued
             # behind the delimiter-eaten `R`. Left there it pops out of
@@ -210,6 +214,7 @@ _chevron_query_row() {
                     IFS= read -u $fd -k 1 -s -t 0 _chevron_tail_b 2>/dev/null || break
                     if [[ "$_chevron_tail_b" == $'\e' ]]; then
                         IFS= read -u $fd -d 'R' -s -t 0.1 _chevron_tail_b 2>/dev/null \
+                            && _chevron_is_cursor_report $'\e'"$_chevron_tail_b" \
                             && _chevron_dsr_inflight=""
                         break
                     fi
@@ -221,8 +226,7 @@ _chevron_query_row() {
         # the straggler now, while -echo still holds. Restoring echo first
         # would let the response kernel-echo at the cursor as `^[[68;1R`.
         if [[ -n "$1" && -n "$_chevron_dsr_inflight" ]]; then
-            _chevron_drain_reports $fd "$1"
-            _chevron_dsr_inflight=""
+            _chevron_finish_dsr_drain $fd "$1"
         fi
     } always {
         [[ -n "$_chevron_stty" ]] && stty "$_chevron_stty" 2>/dev/null
@@ -231,8 +235,7 @@ _chevron_query_row() {
     if [[ "$resp" == *$'\e['* ]]; then
         local pre_esc="${resp%$'\e['*}"
         local payload="${resp##*$'\e['}"
-        REPLY="${payload%%;*}"
-        [[ "$REPLY" == <-> ]] || REPLY=""
+        [[ -n "$got_report" ]] && REPLY="${payload%%;*}"
         [[ -n "$pre_esc" && "$pre_esc" != *[^[:print:]$'\t\r\n']* ]] && print -z -- "$pre_esc" 2>/dev/null
     elif [[ -n "$resp" && "$resp$_chevron_trunc_tail" != *[^[:print:]$'\t\r\n']* ]]; then
         # CSI-less buffer: pure typeahead, truncated at a typed `R`. The
@@ -241,6 +244,9 @@ _chevron_query_row() {
         # pushing garbage.
         print -z -- "${resp}R${_chevron_trunc_tail}" 2>/dev/null
     fi
+}
+_chevron_is_cursor_report() {
+    [[ "$1" == *$'\e['<->';'<-> ]]
 }
 # Absorb unsolicited ESC-led reports queued on the tty: duplicate DSR
 # responses from double-reporting emulator stacks (called with the
@@ -256,12 +262,24 @@ _chevron_drain_reports() {
         _chevron_wait=2
         IFS= read -u $fd -k 1 -s -t 0 _chevron_first 2>/dev/null || break
         if [[ "$_chevron_first" == $'\e' ]]; then
-            IFS= read -u $fd -d 'R' -s -t 0.1 _chevron_junk 2>/dev/null
+            if IFS= read -u $fd -d 'R' -s -t 0.1 _chevron_junk 2>/dev/null \
+                && _chevron_is_cursor_report "$_chevron_first$_chevron_junk"; then
+                _chevron_dsr_inflight=""
+            fi
         else
             print -z -- "$_chevron_first" 2>/dev/null
             break
         fi
     done
+}
+_chevron_finish_dsr_drain() {
+    if [[ -n "$1" ]]; then
+        _chevron_drain_reports "$@"
+    fi
+    if [[ -n "$_chevron_dsr_inflight" ]]; then
+        _chevron_dsr_untrusted=1
+        _chevron_dsr_inflight=""
+    fi
 }
 _chevron_precmd() {
     local exit_status=$?
@@ -329,9 +347,8 @@ _chevron_precmd() {
     # a slow link) before ZLE takes the terminal: arriving there, split
     # across KEYTIMEOUT, its tail self-inserts into the command line as
     # literal text (`1R`). By precmd time the straggler has normally
-    # arrived; wait up to 300 ms more for it. Terminals that never
-    # respond pay this wait once per command — CHEVRON_TRANSIENT=0 is
-    # the escape hatch for those.
+    # arrived; wait up to 300 ms more for it. If the reply is still
+    # outstanding, keep the transient prompt neutral for this session.
     if [[ -n "$_chevron_dsr_inflight" && "${CHEVRON_TRANSIENT:-1}" != "0" ]]; then
         local _chevron_sweep_fd
         # Braced for the same reason as _chevron_query_row's open: a bare
@@ -343,13 +360,14 @@ _chevron_precmd() {
             # would otherwise leave the terminal raw with echo off.
             {
                 stty -echo -icanon min 0 time 0 2>/dev/null
-                _chevron_drain_reports $_chevron_sweep_fd 30
+                _chevron_finish_dsr_drain $_chevron_sweep_fd 30
             } always {
                 [[ -n "$_chevron_sweep_stty" ]] && stty "$_chevron_sweep_stty" 2>/dev/null
                 exec {_chevron_sweep_fd}<&-
             }
+        else
+            _chevron_finish_dsr_drain
         fi
-        _chevron_dsr_inflight=""
     fi
     # A resize between preexec and precmd invalidates the saved row AND
     # the wrap-span math: reflowing terminals (tmux, kitty, ghostty)
@@ -910,42 +928,6 @@ _chevron_preexec() {
     fi
     : "$1"
 }
-# True when history entry $1 is the line bash is running right now —
-# asked only when the line was not saved and HISTCONTROL/HISTIGNORE
-# leave two readings: it repeats the previous entry (ignoredups), or
-# the user kept it out of history (leading space). All there is to go
-# on is $BASH_COMMAND: the line's first simple command, as bash prints
-# it — aliases expanded, whitespace normalized, and nothing at all for
-# the reserved words in front of it. A bare prefix test against the
-# typed text therefore dropped every repeated alias (`ll`), `if`/`while`
-# line and oddly spaced command from the history.
-_chevron_is_repeat() {
-    local line=$1 first=$BASH_COMMAND word def delim='[[:space:];|&<>()]' n=0
-    if [[ "$first" == _chevron_precmd ]]; then
-        # No command of this shell ran (see _chevron_preexec).
-        [[ "$line" == "("* || "$line" == "function "* || "$line" == *"()"* ]]
-        return
-    fi
-    while [[ "$line" == "if "* || "$line" == "while "* || "$line" == "until "* \
-          || "$line" == "time "* || "$line" == "! "* || "$line" == "{ "* ]]; do
-        line=${line#* }
-        line=${line#"${line%%[![:space:]]*}"}
-    done
-    # Expand aliases the way bash did. `alias NAME` prints the value in
-    # the shell's own reusable quoting, which is what makes the eval
-    # safe (and, unlike BASH_ALIASES, it exists in bash 3.2).
-    while (( n++ < 8 )); do
-        word=${line%%$delim*}
-        [[ -n "$word" ]] && def=$(alias -- "$word" 2>/dev/null) || break
-        eval "def=${def#*=}"
-        line=$def${line#"$word"}
-        # `alias ls='ls -F'`: bash expands a name once, not forever.
-        [[ "${line%%$delim*}" == "$word" ]] && break
-    done
-    line=${line//[[:space:]]/}
-    first=${first//[[:space:]]/}
-    [[ "$line" == "$first"* ]]
-}
 # Command lifecycle hook (chevron-1yn). The command text is the line as
 # typed, from bash's own history: $BASH_COMMAND holds only the first
 # simple command and has lost any leading space, which is the opt-out
@@ -966,17 +948,15 @@ _chevron_publish_start() {
     # `history -n` or `-c; -r` in there cannot skew it, and after bash
     # loaded HISTFILE, which it does only once the rc files are done).
     if [[ -z "$num" || -z "${_chevron_hist_next-}" ]] || (( num < _chevron_hist_next )); then
-        # The line was not saved, so `history 1` is still an earlier
-        # entry. Either the line repeats it (ignoredups: record it) or
-        # the user kept it out of history (leading space, HISTIGNORE:
-        # stay out too). When HISTCONTROL allows both readings, only a
-        # line that is running the entry's first command is a repeat.
-        local dups= hidden=${HISTIGNORE-}
-        case ":${HISTCONTROL-}:" in *:ignoreboth:*|*:ignorespace:*) hidden=1 ;; esac
-        case ":${HISTCONTROL-}:" in *:ignoreboth:*|*:ignoredups:*|*:erasedups:*) dups=1 ;; esac
-        if [[ -z "$dups" ]] || { [[ -n "$hidden" ]] && ! _chevron_is_repeat "$text"; }; then
-            text=
-        fi
+        # Duplicate handling can leave the newest history number unchanged.
+        # With ignorespace or HISTIGNORE a hidden line can have the same
+        # BASH_COMMAND as a visible repeat, so skip the ambiguous entry.
+        [[ -z "${HISTIGNORE-}" ]] || return 0
+        case ":${HISTCONTROL-}:" in
+            *:ignoreboth:*|*:ignorespace:*) return 0 ;;
+            *:ignoredups:*|*:erasedups:*) ;;
+            *) return 0 ;;
+        esac
     fi
     if [[ -n "$text" && "$text" != " "* ]]; then
         _chevron_cmd_id=$(chevron event cmd-start "${_chevron_session_id-}" "$PWD" "$text")
@@ -1043,12 +1023,6 @@ _chevron_precmd() {
     if ! shopt -q promptvars; then
         # With expansion disabled, only Bash's prompt backslash decoder runs.
         _chevron_ps1_body=${_chevron_bash_body//\\/\\\\}
-        # ...and PS1 cannot take that note: derive the number here.
-        local _chevron_last
-        _chevron_last=$(HISTTIMEFORMAT= builtin history 1)
-        _chevron_last=${_chevron_last#"${_chevron_last%%[![:space:]]*}"}
-        _chevron_last=${_chevron_last%%[!0-9]*}
-        _chevron_hist_next=$(( ${_chevron_last:-0} + 1 ))
     fi
     if [[ "${CHEVRON_OSC133:-1}" != "0" ]]; then
         PS1=$'\\[\e]133;A\a\\]'"$_chevron_ps1_body"$' \\[\e]133;B\a\\]'
@@ -1079,8 +1053,18 @@ _chevron_precmd() {
 # the user's was ever recorded or timed. What this path cannot see:
 # OSC 133 C, and lines that are only a subshell.
 _chevron_late_arm() {
-    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )) \
-        || ! shopt -q promptvars; then
+    if ! shopt -q promptvars; then
+        # PS1 cannot take the history number. Sample after existing
+        # prompt hooks, which may import or add history of their own.
+        local _chevron_last
+        _chevron_last=$(HISTTIMEFORMAT= builtin history 1)
+        _chevron_last=${_chevron_last#"${_chevron_last%%[![:space:]]*}"}
+        _chevron_last=${_chevron_last%%[!0-9]*}
+        _chevron_hist_next=$(( ${_chevron_last:-0} + 1 ))
+        _chevron_armed=2
+        return
+    fi
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
         _chevron_armed=2
     fi
 }
@@ -1849,9 +1833,11 @@ mod tests {
             body.contains(r#"payload="${resp##*$'\e['}""#),
             "payload must come from the last CSI in the buffer"
         );
+        assert!(body.contains(r#"_chevron_is_cursor_report "$resp""#));
+        let validator = body_of(&out, "_chevron_is_cursor_report() {");
         assert!(
-            body.contains(r#"[[ "$REPLY" == <-> ]] || REPLY="""#),
-            "row must be validated as numeric"
+            validator.contains(r"*$'\e['<->';'<->"),
+            "row and column must be numeric"
         );
         assert!(
             body.contains(r#""$pre_esc" != *[^[:print:]$'\t\r\n']*"#),
@@ -1865,13 +1851,13 @@ mod tests {
         // land while ZLE owns the terminal, where split arrival across
         // KEYTIMEOUT self-inserts its tail (`1R`) into the command
         // line (caught by CI's slow runners, invisible locally). The
-        // timeout branch must flag it for precmd's sweep; a successful
-        // read must clear the flag and absorb same-instant duplicates.
+        // request must be flagged before reading so a timeout or
+        // interrupt leaves it pending for the sweep.
         let out = init_zsh();
         let body = body_of(&out, "_chevron_query_row() {");
         assert!(
             body.contains("_chevron_dsr_inflight=1"),
-            "timeout branch must flag the in-flight response"
+            "a request must flag its in-flight response"
         );
         assert!(
             body.contains(r#"_chevron_dsr_inflight="""#),
@@ -1892,7 +1878,7 @@ mod tests {
             "precmd must check for an in-flight response"
         );
         assert!(
-            body.contains("_chevron_drain_reports $_chevron_sweep_fd 30"),
+            body.contains("_chevron_finish_dsr_drain $_chevron_sweep_fd 30"),
             "sweep must wait up to 300 ms for the straggler"
         );
     }

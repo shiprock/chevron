@@ -530,32 +530,50 @@ fn bash_leading_space_commands_are_not_recorded() {
             !log.contains("secret"),
             "{bash} HISTCONTROL={histcontrol}\n{log}"
         );
+        let expected = if histcontrol == "ignoreboth" {
+            vec!["echo public", "exit"]
+        } else {
+            vec!["echo public", "echo public", "exit"]
+        };
         assert_eq!(
             started(&log),
-            ["echo public", "echo public", "exit"],
-            "{bash} HISTCONTROL={histcontrol}: a repeated command is still recorded\n{log}"
+            expected,
+            "{bash} HISTCONTROL={histcontrol}\n{log}"
         );
     }
 }
 
 #[test]
-#[ignore = "known Bash history bug under HISTCONTROL=ignoreboth"]
-fn bash_leading_space_repeat_is_not_recorded() {
+fn bash_ambiguous_history_does_not_reuse_the_previous_entry() {
     let mut failures = Vec::new();
     for (bash, _) in bashes() {
         for rc in ["", "shopt -u promptvars"] {
-            for (repeat, expected_count) in [("echo public", 2), (" echo public", 1)] {
+            for (control, ignore, repeat, expected_count) in [
+                ("ignoreboth", "", " echo public", 1),
+                ("ignoreboth", "", "echo public", 1),
+                ("ignoredups:ignorespace", "", " echo public", 1),
+                (
+                    "ignoredups",
+                    "echo public;*",
+                    "echo public; echo private",
+                    1,
+                ),
+                ("ignoredups", "", " echo public", 1),
+                ("ignoredups", "", "echo public", 2),
+                ("erasedups", "", "echo public", 2),
+                ("erasedups:ignorespace", "", " echo public", 1),
+            ] {
                 let (_, _, log) = bash_session(
                     &bash,
                     rc,
                     &format!("echo public\n{repeat}\n"),
-                    &[("HISTCONTROL", "ignoreboth")],
+                    &[("HISTCONTROL", control), ("HISTIGNORE", ignore)],
                 );
                 let commands = started(&log);
                 if commands.len() != expected_count || commands.iter().any(|&s| s != "echo public")
                 {
                     failures.push(format!(
-                        "{bash} rc={rc:?} input={repeat:?} recorded {commands:?}"
+                        "{bash} rc={rc:?} HISTCONTROL={control} HISTIGNORE={ignore:?} input={repeat:?} recorded {commands:?}"
                     ));
                 }
             }
@@ -679,11 +697,8 @@ fn bash_records_lines_that_run_no_command_in_the_shell_itself() {
     }
 }
 
-/// With `ignoreboth` an unsaved line is either hidden or a repeat, and
-/// only `$BASH_COMMAND` can tell which: the first simple command, alias
-/// expanded and re-spaced, without the reserved words in front of it.
-/// Compared raw against the typed line, every repeated alias, `if` line
-/// and oddly spaced command went unrecorded.
+/// With only `ignoredups`, an unsaved line repeats the last entry.
+/// Reuse the full history text for aliases and compound commands.
 #[test]
 fn bash_repeated_lines_are_recorded_whatever_their_shape() {
     for (bash, _) in bashes() {
@@ -704,7 +719,7 @@ fn bash_repeated_lines_are_recorded_whatever_their_shape() {
             &bash,
             "alias ll='ls -d .'\nalias ls='ls -d'",
             &input,
-            &[("HISTCONTROL", "ignoreboth")],
+            &[("HISTCONTROL", "ignoredups")],
         );
         let mut expected: Vec<&str> = lines.iter().flat_map(|line| [*line, *line]).collect();
         expected.push("exit");
@@ -726,6 +741,19 @@ fn bash_first_hidden_line_is_not_recorded_as_the_history_files_last_entry() {
             &[("HISTCONTROL", "ignoreboth")],
         );
         assert_eq!(started(&log), ["echo shown", "exit"], "{bash}:\n{log}");
+    }
+}
+
+#[test]
+fn bash_without_promptvars_skips_history_added_by_an_earlier_prompt_hook() {
+    for (bash, _) in bashes() {
+        let (_, _, log) = bash_session(
+            &bash,
+            "shopt -u promptvars\nPROMPT_COMMAND='if [[ -z $seeded ]]; then history -s echo imported; seeded=1; fi'",
+            " echo hidden\necho visible\n",
+            &[("HISTCONTROL", "ignoreboth")],
+        );
+        assert_eq!(started(&log), ["echo visible"], "{bash}:\n{log}");
     }
 }
 

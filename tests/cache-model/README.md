@@ -185,18 +185,18 @@ commands that return to a prompt.
 | `Precmd` | `_chevron_precmd` publishes the end and clears its ID. With PS0, the DEBUG callback at `_chevron_precmd` can first publish the start for a subshell-only line. |
 | `OtherPromptHook`, `LateArm` | An existing prompt hook runs before `_chevron_late_arm`, so it cannot consume the next line's legacy arm. |
 
-The positive configuration assumes the hook can distinguish a suppressed
-leading-space repeat from a visible duplicate. The current Bash hook has
-the same observations for both under `HISTCONTROL=ignoreboth`. They leave
-the previous history entry in place and expose the same first command in
-`BASH_COMMAND`. Setting `DistinguishHiddenRepeats = FALSE` reproduces the
-current decision and violates `HiddenLinesStayOut`.
-
-The interactive Bash regression checks the two inputs in separate sessions
-with ordinary PS0 handling and with `promptvars` disabled. It reproduces
-the extra start on current code and stays ignored in the default suite
-until the hook is fixed. Run it directly with
-`cargo test --locked --lib bash_leading_space_repeat_is_not_recorded -- --ignored`.
+Under `HISTCONTROL=ignoreboth`, a leading-space repeat and a visible
+duplicate can both leave the previous Bash history entry in place and
+expose the same first command in `BASH_COMMAND`. Chevron skips both in
+this case. It still records saved lines and repeats when Bash only
+applies `ignoredups` or `erasedups`. A nonempty `HISTIGNORE` or an active `ignorespace`
+also prevents reuse of an old entry. Setting
+`RejectAmbiguousRepeats = FALSE` reproduces the old decision and violates
+`HiddenLinesStayOut`. With `promptvars` disabled, the legacy hook samples
+the history number after earlier prompt hooks have finished. Disabling
+`SampleAfterHooks` lets a hidden line publish an imported history entry.
+Interactive regressions exercise both arming paths and the timing of
+history additions by another prompt hook.
 
 ### Legacy database migration
 
@@ -416,22 +416,19 @@ allowed. The typeahead cases cover a successful report and a delimiter
 truncation. The [shell PTY suite](../shell_pty.rs) exercises real Zsh,
 including late replies, typed input and Ctrl-C.
 
-`ZshCursorCycles.tla` extends the report timing across two commands. A
-report from the first command can outlast both its read timeout and its
-precmd sweep, then arrive during the second command's preexec read. The
-report carries a valid earlier row, and a fresh reply to the second
-command's precmd query lets both rows pass the existing range checks.
-With `SkipRewriteAfterMiss = FALSE`, TLC shows the second command erasing
-the first command's line. The positive configuration tests a candidate
-policy that skips the next rewrite after a missed report and still
-recolors when both replies are timely. It covers one late report across
-adjacent commands at stable geometry.
+`ZshCursorCycles.tla` covers a report from one command outlasting its
+read timeout and drain, then arriving during the next command's preexec
+read. The report carries a valid earlier row. A fresh reply to the next
+precmd query can let both rows pass the range checks.
 
-The PTY reproducer delays the first report until the next query and sees
-the second command replace the first command line in scrollback. It is
-ignored by default and excluded from the live-prompt CI job until the
-hook is fixed. Run it directly with
-`cargo test --locked --test shell_pty late_report_from_previous_command_preserves_scrollback -- --ignored`.
+Chevron stops sending cursor queries for the rest of the Zsh session
+when a report remains outstanding after the bounded drain. Transient
+prompts still collapse and retain their neutral color. If the drain
+receives the outstanding reply, later commands can recolor. With
+`StopAfterUnresolvedReport = FALSE`, TLC shows an erase outside the
+active command's rows. PTY tests exercise an unresolved preexec or
+precmd reply across three commands and verify that recoloring resumes
+when the late report arrives within the drain window.
 
 ## Zsh accept-line and command history
 

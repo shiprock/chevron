@@ -82,6 +82,16 @@ eval "$(chevron init bash)"
 chevron init fish | source
 ```
 
+In Bash, Chevron keeps leading-space commands out of its history. When
+`HISTCONTROL=ignoreboth` or `HISTIGNORE` prevents Bash from saving a line,
+Chevron skips the entry if it would have to infer the command from an
+older history entry. Bash duplicate handling alone still allows repeats
+to be recorded.
+
+In Zsh, a cursor reply that stays outstanding after the drain leaves
+transient prompts neutral for the rest of that shell session. The prompts
+still collapse to a single chevron.
+
 ### Diagnose your setup
 
 ```bash

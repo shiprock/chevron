@@ -51,6 +51,8 @@ enum Dsr {
     /// Values above the init script's 300 ms `read -t` budget force the
     /// query-timeout path.
     Delayed(Duration),
+    /// Delay one numbered reply. All other queries get immediate replies.
+    DelayedQuery(usize, Duration),
     /// Never respond, like a terminal that doesn't implement DSR.
     Silent,
     /// Deliver the response one byte at a time with a gap between
@@ -70,9 +72,9 @@ enum Dsr {
     /// Exercises the precmd-side straggler, which has no sweep point
     /// behind it before ZLE takes the terminal.
     AlternateDelayed(Duration),
-    /// Hold the first report until the next command's preexec query.
+    /// Hold a report until the next command's preexec query.
     /// Drop that query's report and answer subsequent queries normally.
-    FirstReportOnSecondQuery,
+    ReportOnNextQuery(usize),
     /// Answer every query with a fixed payload regardless of the true
     /// cursor position — a lying or malformed report from a broken
     /// emulator or intermediary.
@@ -240,7 +242,7 @@ fn pump_output(
     let mut buf = [0u8; 8192];
     let mut pend: Vec<u8> = Vec::new();
     let mut query_no: usize = 0;
-    let mut first_report = None;
+    let mut held_report = None;
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -265,6 +267,11 @@ fn pump_output(
                     }
                     Dsr::Delayed(d) => {
                         let _ = tx.send((Instant::now() + d, resp));
+                    }
+                    Dsr::DelayedQuery(query, d) => {
+                        let due =
+                            Instant::now() + if query_no == query { d } else { Duration::ZERO };
+                        let _ = tx.send((due, resp));
                     }
                     Dsr::Fragmented(step) => {
                         let mut due = Instant::now();
@@ -292,10 +299,10 @@ fn pump_output(
                         };
                         let _ = tx.send((due, resp));
                     }
-                    Dsr::FirstReportOnSecondQuery => match query_no {
-                        1 => first_report = Some(resp),
-                        2 => {
-                            let _ = tx.send((Instant::now(), first_report.take().unwrap()));
+                    Dsr::ReportOnNextQuery(query) => match query_no {
+                        n if n == query => held_report = Some(resp),
+                        n if n == query + 1 => {
+                            let _ = tx.send((Instant::now(), held_report.take().unwrap()));
                         }
                         _ => {
                             let _ = tx.send((Instant::now(), resp));
@@ -1311,26 +1318,54 @@ _chevron_query_row() {
 }
 
 #[test]
-#[ignore = "a late Zsh cursor report can overwrite the previous command line"]
 fn late_report_from_previous_command_preserves_scrollback() {
     if !zsh_available() {
         return;
     }
-    let t = Term::spawn_zsh(Dsr::FirstReportOnSecondQuery);
-    t.run("echo first-output");
-    assert_eq!(count_subslices(&t.raw.lock().unwrap(), DSR_QUERY), 1);
-    t.run("echo second-output");
-    let screen = t.with_screen(lines);
-    for expected in [
-        "❯ echo first-output",
-        "first-output",
-        "❯ echo second-output",
-        "second-output",
-    ] {
-        assert!(
-            screen.iter().any(|line| line == expected),
-            "missing {expected:?}\n{}",
+    for missed in [1, 2] {
+        let t = Term::spawn_zsh(Dsr::ReportOnNextQuery(missed));
+        t.run("echo first-output");
+        assert_eq!(count_subslices(&t.raw.lock().unwrap(), DSR_QUERY), missed);
+        t.run("echo second-output");
+        t.run("echo third-output");
+        let screen = t.with_screen(lines);
+        for expected in [
+            "❯ echo first-output",
+            "first-output",
+            "❯ echo second-output",
+            "second-output",
+            "❯ echo third-output",
+            "third-output",
+        ] {
+            assert!(
+                screen.iter().any(|line| line == expected),
+                "query {missed} timed out, missing {expected:?}\n{}",
+                t.dump()
+            );
+        }
+        assert_eq!(count_subslices(&t.raw.lock().unwrap(), DSR_QUERY), missed);
+    }
+}
+
+#[test]
+fn cursor_reports_resume_after_the_late_reply_is_drained() {
+    if !zsh_available() {
+        return;
+    }
+    for missed in [1, 2] {
+        let t = Term::spawn_zsh(Dsr::DelayedQuery(missed, Duration::from_millis(425)));
+        t.run("echo first-output");
+        t.run("echo second-output");
+        assert_eq!(
+            t.chevron_color_on_nth(0),
+            vt100::Color::Default,
+            "{}",
             t.dump()
+        );
+        assert_eq!(t.chevron_color_on_nth(1), GREEN, "{}", t.dump());
+        assert_eq!(
+            count_subslices(&t.raw.lock().unwrap(), DSR_QUERY),
+            missed + 2
         );
     }
 }

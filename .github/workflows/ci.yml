@@ -147,8 +147,7 @@ jobs:
           set -e
           for i in 1 2 3; do
             echo "::group::live e2e run $i/3"
-            cargo test --test shell_pty -- --ignored --test-threads=1 \
-              --skip late_report_from_previous_command_preserves_scrollback
+            cargo test --test shell_pty -- --ignored --test-threads=1
             echo "::endgroup::"
           done
       # Compose-mode host transient e2e (Inc 4, chevron-dw5.3.5): a real zsh
