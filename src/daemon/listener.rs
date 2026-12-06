@@ -355,7 +355,11 @@ fn discover_worktree(cwd: &Path) -> Option<(Repository, PathBuf, PathBuf)> {
     Some((repo, workdir, git_dir))
 }
 
-fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>, wait: Duration) -> Response {
+pub(super) fn handle_prompt_status(
+    cwd: &Path,
+    state_tx: &Sender<StateMsg>,
+    wait: Duration,
+) -> Response {
     let deadline = Instant::now() + wait;
     let Some((repo, workdir, git_dir)) = discover_worktree(cwd) else {
         return Response::Status(None);

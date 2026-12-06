@@ -59,7 +59,11 @@ run_checks() {
             counterexample WatchCoverage RespectBudget INVARIANT Bounded &&
             counterexample WatchCoverage Replan PROPERTY NewDirEventuallyWatched &&
             counterexample WatchReplacement KeepDiscovery INVARIANT WatchTracksDiscovery &&
-            counterexample WatchReplacement VerifyEpoch INVARIANT NoObsoleteSnapshot
+            counterexample WatchReplacement VerifyEpoch INVARIANT NoObsoleteSnapshot &&
+            counterexample StalledRefresh ShareRequests INVARIANT UniqueRefresh &&
+            counterexample StalledRefresh HonorBudget PROPERTY CallerEventuallyGetsReply &&
+            counterexample LateRefresh RewatchOnDispatch INVARIANT InvalidatedScanRejected &&
+            counterexample LateRefresh OrderResults INVARIANT NoRegression
     else
         check GitCache GitCache &&
             check GitCache GitCacheEviction &&
@@ -77,7 +81,10 @@ run_checks() {
             check PromptDeadline PromptDeadline &&
             check SpoolCapacity SpoolCapacity &&
             check WatchCoverage WatchCoverage &&
-            check WatchReplacement WatchReplacement
+            check WatchReplacement WatchReplacement &&
+            check StalledRefresh StalledRefreshOne &&
+            check StalledRefresh StalledRefresh &&
+            check LateRefresh LateRefresh
     fi
 }
 

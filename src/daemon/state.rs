@@ -101,6 +101,9 @@ struct GitRefresh {
     tx: Sender<StateMsg>,
 }
 
+#[cfg(test)]
+type AfterScan = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
 struct ColdWaiter {
     deadline: Instant,
     reply: Sender<RepoStatus>,
@@ -224,6 +227,8 @@ struct State {
     /// One entry for each queued or running worktree, including warm refreshes
     /// without a cold caller. This also deduplicates requests in constant time.
     refresh_waiters: HashMap<PathBuf, Vec<ColdWaiter>>,
+    #[cfg(test)]
+    after_scan: Option<AfterScan>,
     /// Git metadata watch registration, keyed by worktree.
     watches: HashMap<PathBuf, GitWatch>,
     worktree_watches: Option<WorktreeWatches>,
@@ -267,6 +272,8 @@ impl State {
             refreshing: HashSet::new(),
             refresh_queue: VecDeque::new(),
             refresh_waiters: HashMap::new(),
+            #[cfg(test)]
+            after_scan: None,
             watches: HashMap::new(),
             worktree_watches: None,
             last_query: HashMap::new(),
@@ -300,7 +307,7 @@ impl State {
         let observed = Instant::now();
         let hit = self.get(workdir, git_dir, ttl);
         let _ = reply.send(hit);
-        self.ensure_watch(git_dir, workdir, observed);
+        self.observe_git_dir(git_dir, workdir, observed);
     }
 
     fn is_fresh(&self, workdir: &Path, entry: &CacheEntry, now: Instant, ttl: Duration) -> bool {
@@ -356,7 +363,7 @@ impl State {
     }
 
     fn queue_refresh(&mut self, mut refresh: GitRefresh, snapshot_ready: Option<ColdWaiter>) {
-        self.ensure_watch(&refresh.git_dir, &refresh.workdir, Instant::now());
+        self.observe_git_dir(&refresh.git_dir, &refresh.workdir, Instant::now());
         let (waiters, already_scheduled) = match self.refresh_waiters.entry(refresh.workdir.clone())
         {
             Entry::Occupied(entry) => (entry.into_mut(), true),
@@ -392,7 +399,12 @@ impl State {
             else {
                 break;
             };
+            // Queued work may have lost its watch to LRU eviction. Protect
+            // its invalidation history again before handing it to a worker.
+            self.ensure_watch(&git_dir, &workdir, Instant::now());
             let refresh_key = workdir.clone();
+            #[cfg(test)]
+            let after_scan = self.after_scan.clone();
             let worker = std::thread::Builder::new()
                 .name("chevrond-git-refresh".into())
                 .spawn(move || {
@@ -411,6 +423,10 @@ impl State {
                     }))
                     .ok()
                     .flatten();
+                    #[cfg(test)]
+                    if let Some(after_scan) = after_scan {
+                        after_scan(&workdir);
+                    }
                     let _ = tx.send(StateMsg::PromptRefreshDone {
                         workdir,
                         git_dir,
@@ -542,6 +558,27 @@ impl State {
             self.evict_lru();
         }
         self.register_watch(git_dir, workdir, now);
+    }
+
+    fn observe_git_dir(&mut self, git_dir: &Path, workdir: &Path, now: Instant) {
+        if self
+            .watches
+            .get(workdir)
+            .is_none_or(|watch| watch.git_dir != git_dir)
+            && self.refresh_waiters.contains_key(workdir)
+            && !self.refreshing.contains(workdir)
+            && let Some(job) = self
+                .refresh_queue
+                .iter_mut()
+                .find(|job| job.workdir == workdir)
+            && job.git_dir != git_dir
+        {
+            // Keep the FIFO position while replacing the discovery data.
+            // This also survives another eviction before dispatch.
+            job.git_dir = git_dir.to_path_buf();
+            job.repo = None;
+        }
+        self.ensure_watch(git_dir, workdir, now);
     }
 
     fn invalidate_for_event_paths(&mut self, paths: &[PathBuf]) {
@@ -988,22 +1025,13 @@ pub(super) fn worktree_watch_dirs_for_repo(
 /// for the lifetime of the call.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run(rx: Receiver<StateMsg>, tx: Sender<StateMsg>, ttl: Duration, db: Connection) {
-    let watcher = make_watcher(&tx);
-    let worktree_watches = WorktreeWatches::spawn(tx);
-    run_inner(rx, watcher, worktree_watches, ttl, db);
+    let mut state = State::new(make_watcher(&tx), db);
+    state.worktree_watches = WorktreeWatches::spawn(tx);
+    run_inner(rx, ttl, state);
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_inner(
-    rx: Receiver<StateMsg>,
-    watcher: Option<RecommendedWatcher>,
-    worktree_watches: Option<WorktreeWatches>,
-    ttl: Duration,
-    db: Connection,
-) {
-    let mut state = State::new(watcher, db);
-    state.worktree_watches = worktree_watches;
-
+fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
     loop {
         // Check deadlines even under continuous traffic: waiting for an idle
         // timeout alone can starve the final notification indefinitely.
@@ -1359,12 +1387,15 @@ pub fn spawn_no_watcher(
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("chevrond-state-unwatched".into())
-        .spawn(move || run_inner(rx, None, None, ttl, db))?;
+        .spawn(move || run_inner(rx, ttl, State::new(None, db)))?;
     Ok((tx, handle))
 }
 
 #[cfg(test)]
 mod model_tests;
+
+#[cfg(test)]
+mod stalled_worker_tests;
 
 #[cfg(test)]
 mod tests {

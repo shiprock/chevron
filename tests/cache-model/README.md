@@ -79,6 +79,26 @@ an older caller times out, the next caller reclaims its slot and receives
 the result if the scan finishes before the new deadline. The Rust
 regression fills all 16 slots and verifies delivery to the new caller.
 
+`StalledRefresh.tla` runs with one and four deliberately stalled worker
+slots. With one or more healthy slots, fair dispatch and completion let a
+quiet repo make progress even while busy repos keep requesting work.
+With all four slots stalled, caller deadlines still produce branch
+replies and retries share a single queue entry. Releasing a slot resumes
+FIFO dispatch. The model treats release as an external event, so
+eventual scan completion requires some worker capacity. In Rust there
+is no timeout on the libgit2 scan itself. The Rust tests gate real worker
+threads immediately after reading a snapshot and release them through
+channels, while callers use the normal listener request handlers.
+
+`LateRefresh.tla` models a queued repo losing its metadata watch to LRU
+eviction and an older worker returning after a standalone scan has already
+installed a newer result. The actor restores the watch before dispatch,
+then checks both observed invalidations and scan order on completion.
+Rust regressions check rejected pre-invalidation results, a relocated Git
+directory that survives another eviction before dispatch, and a late
+clean result arriving after the standalone path cached an untracked
+file.
+
 ## Daemon ownership
 
 `DaemonOwnership.tla` explores two competing daemons, one runtime lock
@@ -209,7 +229,7 @@ replacements have restored the original pathname.
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs seventeen passing configurations with TLC on Linux. The optional
+CI runs twenty passing configurations with TLC on Linux. The optional
 counterexample run restores one old behavior at a time and checks that
 TLC reproduces the expected failure.
 
