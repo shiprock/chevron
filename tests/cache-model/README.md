@@ -8,7 +8,7 @@ configuration in `GitCache.cfg`.
 
 | Invariant | What it checks |
 |---|---|
-| `RefreshBounds` | A worktree has at most one queued or running refresh. The worker pool and queue stay bounded. |
+| `RefreshBounds` | A worktree has at most one queued or running refresh. The worker pool stays within its limit. |
 | `NoRegression` | A later completion cannot install a snapshot older than the last installed snapshot. |
 | `NoInvalidatedInstall` | A scan begun before an observed invalidation cannot install a snapshot. |
 | `NoObsoleteInstall` | A scan begun before an eviction cannot reinstall observations whose invalidation record was discarded. |
@@ -16,7 +16,7 @@ configuration in `GitCache.cfg`.
 | `WaitersHaveWork` | Each pending prompt is backed by a queued or active refresh, and shutdown releases all pending prompts. |
 
 The normal model covers two worktrees, two shells, pools of one and two
-background workers, one queued refresh, and one competing standalone scan.
+background workers, one queued refresh per worktree, and one competing standalone scan.
 The clock has three values. The eviction model adds one eviction and uses one
 shell and two clock values to bound the search. The branch-cycle configuration
 allows two invalidations per worktree, including a switch away from and back
@@ -46,19 +46,25 @@ responsibilities.
 
 ## Cache progress
 
-`CacheProgress.tla` models a FIFO queue, one worker, a quiet repo, and two
-busy repos that can submit refreshes indefinitely. A quiet refresh that
-gets into the queue eventually finishes if dispatch and worker completion
-make progress. A quiet repo that keeps retrying also finishes if it
-eventually wins an admission opportunity.
+`CacheProgress.tla` models a FIFO queue, one worker, and three busy repos
+that can submit refreshes indefinitely. The first request for a quiet
+repo gets a FIFO position, even with every worker busy. TLC checks that
+it eventually finishes if dispatch and worker completion make progress.
+Later requests join behind it or share an existing refresh.
 
-That second result needs strong fairness for admission. With only worker
-fairness, TLC can cycle indefinitely while alternating busy repos take
-each free slot. The Rust queue rejects requests at capacity and maintains
-FIFO order for admitted work. It gives retries no per-repo admission
-guarantee. The model treats a completed refresh attempt as progress.
-A usable snapshot still requires a successful scan that survives
+In Rust, each queued worktree uses a path record and can keep up to 16
+cold waiters. The four-worker cap stays in place. A worker reopens a
+queued repo when its turn comes, so the daemon holds no open repository
+handle for that queued work. Memory for pending work grows with the
+number of distinct worktrees waiting. The first-prompt deadline still
+applies and a usable snapshot requires a successful scan that survives
 invalidation.
+
+The counterexample run restores the old capacity rejection in the
+model. Even with workers finishing and the quiet repo retrying, the
+busy repos can claim every slot. The Rust regression queues 40 repos
+ahead of a linked worktree and resubmits each busy repo as it finishes.
+The linked worktree finishes before any of those retries.
 
 ## Daemon ownership
 
@@ -128,8 +134,8 @@ Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
 CI runs the seven passing configurations with TLC on Linux. The optional
 counterexample run relaxes one guard at a time and checks that TLC detects
-the four historical ownership and history failures, a starvation trace
-without fair admission, and a stale redraw without its render guard.
+the four historical ownership and history failures, starvation under
+the former queue policy, and a stale redraw without its render guard.
 
 ```bash
 bash scripts/check-cache-model.sh /path/to/tla2tools.jar

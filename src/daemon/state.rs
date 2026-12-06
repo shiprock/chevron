@@ -27,7 +27,7 @@
 //! default). To stay well under any limit, [`MAX_WATCHES`] caps the
 //! watched set; LRU eviction reclaims slots when a new repo wants in.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{PoisonError, RwLock};
@@ -46,9 +46,8 @@ use crate::segments::git::RepoStatus;
 /// within one frame.
 pub const TTL: Duration = Duration::from_millis(100);
 
-// Bound both scanning pressure and the number of repositories waiting to scan.
+// Bound the number of concurrent Git scans and cold callers per worktree.
 const MAX_REFRESHES: usize = 4;
-const MAX_QUEUED_REFRESHES: usize = 32;
 const MAX_COLD_WAITERS: usize = 16;
 const STALE_MARKER_AGE: Duration = Duration::from_secs(1);
 const MAX_STALE_AGE: Duration = Duration::from_secs(30);
@@ -107,7 +106,8 @@ struct CacheEntry {
 struct GitRefresh {
     workdir: PathBuf,
     git_dir: PathBuf,
-    repo: git2::Repository,
+    // Reuse discovery on the immediate path. Queued work keeps only paths.
+    repo: Option<git2::Repository>,
     tx: Sender<StateMsg>,
 }
 
@@ -215,7 +215,9 @@ struct State {
     cache: HashMap<PathBuf, CacheEntry>,
     refreshing: HashSet<PathBuf>,
     refresh_queue: VecDeque<GitRefresh>,
-    cold_waiters: HashMap<PathBuf, Vec<Sender<RepoStatus>>>,
+    /// One entry for each queued or running worktree, including warm refreshes
+    /// without a cold caller. This also deduplicates requests in constant time.
+    refresh_waiters: HashMap<PathBuf, Vec<Sender<RepoStatus>>>,
     /// `git_dir → workdir`. Keyed by gitdir so FS events (which arrive
     /// with paths inside the gitdir) can resolve back to the workdir.
     watches: HashMap<PathBuf, PathBuf>,
@@ -258,7 +260,7 @@ impl State {
             cache: HashMap::new(),
             refreshing: HashSet::new(),
             refresh_queue: VecDeque::new(),
-            cold_waiters: HashMap::new(),
+            refresh_waiters: HashMap::new(),
             watches: HashMap::new(),
             last_query: HashMap::new(),
             last_invalidated: HashMap::new(),
@@ -333,25 +335,28 @@ impl State {
         }
     }
 
-    fn queue_refresh(&mut self, refresh: GitRefresh, snapshot_ready: Option<Sender<RepoStatus>>) {
-        let already_scheduled = self.refreshing.contains(&refresh.workdir)
-            || self
-                .refresh_queue
-                .iter()
-                .any(|queued| queued.workdir == refresh.workdir);
-        if !already_scheduled && self.refresh_queue.len() >= MAX_QUEUED_REFRESHES {
-            return;
-        }
-        if let Some(sender) = snapshot_ready {
-            let waiters = self
-                .cold_waiters
-                .entry(refresh.workdir.clone())
-                .or_default();
-            if waiters.len() < MAX_COLD_WAITERS {
-                waiters.push(sender);
-            }
+    fn queue_refresh(
+        &mut self,
+        mut refresh: GitRefresh,
+        snapshot_ready: Option<Sender<RepoStatus>>,
+    ) {
+        let (waiters, already_scheduled) = match self.refresh_waiters.entry(refresh.workdir.clone())
+        {
+            Entry::Occupied(entry) => (entry.into_mut(), true),
+            Entry::Vacant(entry) => (entry.insert(Vec::new()), false),
+        };
+        if let Some(sender) = snapshot_ready
+            && waiters.len() < MAX_COLD_WAITERS
+        {
+            waiters.push(sender);
         }
         if !already_scheduled {
+            // Reserve a FIFO position even while every worker is busy.
+            // Reopen from the recorded Git directory on the worker when
+            // this request reaches the front.
+            if self.refreshing.len() >= MAX_REFRESHES {
+                refresh.repo = None;
+            }
             self.refresh_queue.push_back(refresh);
             self.start_refreshes();
         }
@@ -362,7 +367,7 @@ impl State {
             let Some(GitRefresh {
                 workdir,
                 git_dir,
-                mut repo,
+                repo,
                 tx,
             }) = self.refresh_queue.pop_front()
             else {
@@ -375,9 +380,19 @@ impl State {
                 .spawn(move || {
                     let computed_at = Instant::now();
                     let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        RepoStatus::compute(&mut repo)
+                        let mut repo = if let Some(repo) = repo {
+                            repo
+                        } else {
+                            let repo = git2::Repository::open(&git_dir).ok()?;
+                            if repo.workdir()?.canonicalize().ok()? != workdir {
+                                return None;
+                            }
+                            repo
+                        };
+                        Some(RepoStatus::compute(&mut repo))
                     }))
-                    .ok();
+                    .ok()
+                    .flatten();
                     let _ = tx.send(StateMsg::PromptRefreshDone {
                         workdir,
                         git_dir,
@@ -388,7 +403,7 @@ impl State {
             if worker.is_ok() {
                 self.refreshing.insert(refresh_key);
             } else {
-                self.cold_waiters.remove(&refresh_key);
+                self.refresh_waiters.remove(&refresh_key);
             }
         }
     }
@@ -401,7 +416,7 @@ impl State {
         status: Option<RepoStatus>,
     ) {
         self.refreshing.remove(&workdir);
-        let waiters = self.cold_waiters.remove(&workdir);
+        let waiters = self.refresh_waiters.remove(&workdir);
         if let Some(status) = status {
             let now = Instant::now();
             let redraw = self.cache.get(&workdir).is_none_or(|entry| {
@@ -910,7 +925,7 @@ fn run_inner(
                         GitRefresh {
                             workdir,
                             git_dir,
-                            repo,
+                            repo: Some(repo),
                             tx,
                         },
                         snapshot_ready,
@@ -1292,7 +1307,7 @@ mod tests {
                 GitRefresh {
                     workdir: tmp.path().to_path_buf(),
                     git_dir: repo.path().to_path_buf(),
-                    repo: git2::Repository::open(tmp.path()).unwrap(),
+                    repo: Some(git2::Repository::open(tmp.path()).unwrap()),
                     tx: tx.clone(),
                 },
                 Some(reply),
@@ -1310,6 +1325,79 @@ mod tests {
         for receiver in receivers {
             assert_eq!(receiver.try_recv().unwrap(), status);
         }
+    }
+
+    #[test]
+    fn saturated_refresh_workers_preserve_fifo_for_a_new_worktree() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let occupied: Vec<_> = (0..MAX_REFRESHES)
+            .map(|id| PathBuf::from(format!("running-{id}")))
+            .collect();
+        state.refreshing.extend(occupied.iter().cloned());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let busy: Vec<_> = (0..40)
+            .map(|id| {
+                let path = root.join(format!("busy-{id}"));
+                git2::Repository::init(&path).unwrap();
+                path
+            })
+            .collect();
+        let offer = |state: &mut State, workdir: &Path, waiter| {
+            let repo = git2::Repository::open(workdir).unwrap();
+            state.queue_refresh(
+                GitRefresh {
+                    workdir: workdir.to_path_buf(),
+                    git_dir: repo.path().to_path_buf(),
+                    repo: Some(repo),
+                    tx: tx.clone(),
+                },
+                waiter,
+            );
+        };
+
+        for path in &busy {
+            offer(&mut state, path, None);
+        }
+        let main = root.join("main");
+        std::fs::create_dir(&main).unwrap();
+        let repo = crate::segments::testutil::init_repo(&main);
+        let quiet = root.join("quiet");
+        repo.worktree("quiet", &quiet, None).unwrap();
+        let (waiter, result) = mpsc::channel();
+        offer(&mut state, &quiet, Some(waiter));
+        assert_eq!(state.refresh_queue.len(), busy.len() + 1);
+        assert!(state.refresh_queue.iter().all(|job| job.repo.is_none()));
+
+        // Free one worker. After each busy scan, offer that repo again
+        // while all workers are occupied. Retries must join behind quiet.
+        state.refreshing.remove(&occupied[0]);
+        state.start_refreshes();
+        for expected in busy.iter().chain(std::iter::once(&quiet)) {
+            let msg = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let StateMsg::PromptRefreshDone {
+                workdir,
+                git_dir,
+                computed_at,
+                status,
+            } = msg
+            else {
+                panic!("expected a refresh completion");
+            };
+            assert_eq!(&workdir, expected);
+            state.finish_refresh(workdir, &git_dir, computed_at, status);
+            state.start_refreshes();
+            if expected != &quiet {
+                offer(&mut state, expected, None);
+            }
+        }
+        let status = result
+            .try_recv()
+            .expect("quiet worktree never got its scan");
+        assert_eq!(status.branch, "quiet");
+        assert_eq!(state.refreshing.len(), MAX_REFRESHES);
     }
 
     /// Test-only TTL. Production [`TTL`] is 100 ms, but unit tests incur

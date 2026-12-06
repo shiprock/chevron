@@ -1,7 +1,7 @@
 ----------------------------- MODULE GitCache -----------------------------
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
-CONSTANTS Worktrees, Clients, TimeLimit, EpochLimit, Workers, QueueLimit,
+CONSTANTS Worktrees, Clients, TimeLimit, EpochLimit, Workers,
           FreshAge, StaleAge, WaitAge, NoValue, EvictionLimit
 Heads == {"main", "topic"}
 
@@ -52,18 +52,15 @@ Fresh(w) ==
 Ask(c, w) ==
     /\ open
     /\ waiting[c] = NoValue
-    /\ LET accepted == w \in (Queued \cup Running) \/ Len(queue) < QueueLimit
-           deadline == now + WaitAge
-       IN
-         /\ queue' = IF ~Fresh(w) /\ accepted /\ w \notin (Queued \cup Running)
+    /\ LET deadline == now + WaitAge IN
+         /\ queue' = IF ~Fresh(w) /\ w \notin (Queued \cup Running)
                      THEN Append(queue, w) ELSE queue
          /\ waiting' = [waiting EXCEPT ![c] =
-                IF ~Usable(w) /\ accepted THEN AtRequest(w, head[w]) ELSE NoValue]
+                IF Usable(w) THEN NoValue ELSE AtRequest(w, head[w])]
          /\ lastReplies' =
                 IF Usable(w) THEN {Reply(w, head[w], deadline,
                                         IF Fresh(w) THEN "fresh" ELSE "cached", cache[w])}
-                ELSE IF accepted THEN {}
-                ELSE {Reply(w, head[w], deadline, "branch", NoValue)}
+                ELSE {}
     /\ UNCHANGED <<now, head, epoch, cache, newest, workers, standalone, open>>
 
 Start ==
@@ -180,7 +177,6 @@ Spec == Init /\ [][Next]_vars
 
 RefreshBounds ==
     /\ Cardinality(Running) <= workerLimit
-    /\ Len(queue) <= QueueLimit
     /\ Len(queue) = Cardinality(Queued)
     /\ Running \cap Queued = {}
 

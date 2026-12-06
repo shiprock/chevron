@@ -25,7 +25,7 @@ counterexample() {
         expected=13
     fi
     awk -v constant="$constant" '
-        /^INVARIANTS?$|^PROPERTIES$/ { exit }
+        /^INVARIANTS?$|^PROPERT(Y|IES)$/ { exit }
         $1 == constant && $2 == "=" { $3 = "FALSE" }
         { print }
     ' "$model.cfg" > "$property.cfg" || return
@@ -41,7 +41,7 @@ run_checks() {
             counterexample DaemonOwnership SocketStop INVARIANT StopTargetsIntendedDaemon &&
             counterexample CommandHistory Durable INVARIANT AcknowledgedSurvives &&
             counterexample CommandHistory Durable INVARIANT UnlinkedSurvives &&
-            counterexample CacheProgress FairAdmission PROPERTY RetryingRefreshFinishes &&
+            counterexample CacheProgress RememberOverflow PROPERTY RequestedRefreshFinishes &&
             counterexample LivePrompt GuardRender INVARIANT NoStalePaint
     else
         check GitCache GitCache &&
