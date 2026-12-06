@@ -63,7 +63,11 @@ run_checks() {
             counterexample StalledRefresh ShareRequests INVARIANT UniqueRefresh &&
             counterexample StalledRefresh HonorBudget PROPERTY CallerEventuallyGetsReply &&
             counterexample LateRefresh RewatchOnDispatch INVARIANT InvalidatedScanRejected &&
-            counterexample LateRefresh OrderResults INVARIANT NoRegression
+            counterexample LateRefresh OrderResults INVARIANT NoRegression &&
+            counterexample SpoolReservations ReserveAtStart INVARIANT ReservedUntilEndOrLease &&
+            counterexample SpoolReservations PreserveOnRestart INVARIANT ReservedUntilEndOrLease &&
+            counterexample SpoolReservations ConsumeSlot INVARIANT ProtectedEndFits &&
+            counterexample SpoolReservations ReapExpired PROPERTY AbandonedSlotsExpire
     else
         check GitCache GitCache &&
             check GitCache GitCacheEviction &&
@@ -84,7 +88,8 @@ run_checks() {
             check WatchReplacement WatchReplacement &&
             check StalledRefresh StalledRefreshOne &&
             check StalledRefresh StalledRefresh &&
-            check LateRefresh LateRefresh
+            check LateRefresh LateRefresh &&
+            check SpoolReservations SpoolReservations
     fi
 }
 

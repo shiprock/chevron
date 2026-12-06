@@ -1957,32 +1957,28 @@ fn history_and_spool_in_the_runtime_directory_move_to_the_state_directory() {
     let state = TempDir::new().unwrap();
     let state_dir = state.path().to_str().unwrap().to_string();
     seed_commands_db(runtime.path());
-    let start = cmd()
-        .args([
-            "event",
-            "cmd-start",
-            "sess-old",
-            "/tmp",
-            "spooled",
-            "before",
-        ])
-        .env("CHEVRON_SOCKET_DIR", runtime.path())
-        .env_remove("CHEVRON_NO_DAEMON")
-        .output()
-        .unwrap();
-    assert!(start.status.success());
-    assert_eq!(
-        std::fs::read_dir(runtime.path().join("spool"))
-            .unwrap()
-            .count(),
-        1,
-        "fixture: the event should sit in the old spool"
-    );
-    let id = String::from_utf8(start.stdout).unwrap().trim().to_string();
+    // Write a one-file start as a pre-reservation client would have done.
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAA";
+    let request =
+        chevron::daemon::proto::Request::CmdStart(chevron::daemon::proto::CmdStartEvent {
+            id: id.to_string(),
+            session_id: "sess-old".into(),
+            hostname: "old-shell".into(),
+            cwd: "/tmp".into(),
+            cmd: "spooled before".into(),
+            started_at_ms: 1,
+        });
+    let legacy_spool = runtime.path().join("spool");
+    std::fs::create_dir(&legacy_spool).unwrap();
+    std::fs::write(
+        legacy_spool.join("00000000000000000000-legacy-begin-1.req"),
+        chevron::daemon::proto::encode_request(&request),
+    )
+    .unwrap();
     // Startup drains the current spool first, so this end reaches the
     // actor before the corresponding start from the legacy directory.
     cmd()
-        .args(["event", "cmd-end", &id, "0", "17"])
+        .args(["event", "cmd-end", id, "0", "17"])
         .env("CHEVRON_SOCKET_DIR", runtime.path())
         .env("CHEVRON_STATE_DIR", &state_dir)
         .env_remove("CHEVRON_NO_DAEMON")
@@ -2014,7 +2010,7 @@ fn history_and_spool_in_the_runtime_directory_move_to_the_state_directory() {
     let duration: i64 = db
         .query_row(
             "SELECT duration_ms FROM commands WHERE id = ?1",
-            [&id],
+            [id],
             |r| r.get(0),
         )
         .unwrap();
@@ -2099,6 +2095,50 @@ fn events_spool_without_a_daemon_and_ingest_on_startup() {
         0,
         "drained entries must be unlinked\n"
     );
+}
+
+#[test]
+fn live_end_releases_the_reservation_after_a_spooled_start() {
+    let dir = TempDir::new().unwrap();
+    let start = cmd()
+        .args([
+            "event",
+            "cmd-start",
+            "sess-restart",
+            "/tmp",
+            "spooled-start",
+        ])
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .env_remove("CHEVRON_NO_DAEMON")
+        .output()
+        .unwrap();
+    assert!(start.status.success());
+    let id = String::from_utf8(start.stdout).unwrap().trim().to_string();
+    let spool = dir.path().join("spool");
+    assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 2);
+
+    let daemon = DaemonGuard::start_in(dir);
+    let db = rusqlite::Connection::open(daemon.socket_dir().join("commands.db")).unwrap();
+    wait_until("start to commit while its reservation remains", 5, || {
+        db.query_row("SELECT 1 FROM commands WHERE id = ?1", [&id], |_| Ok(()))
+            .is_ok()
+            && std::fs::read_dir(&spool).is_ok_and(|entries| entries.count() == 1)
+    });
+
+    daemon
+        .cmd()
+        .args(["event", "cmd-end", &id, "0", "43"])
+        .assert()
+        .success();
+    let duration: u64 = db
+        .query_row(
+            "SELECT duration_ms FROM commands WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(duration, 43);
+    assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
 }
 
 // ── history (chevron-1yn.2) ─────────────────────────────────────────────────

@@ -115,8 +115,8 @@ pub struct CmdStartEvent {
 }
 
 /// `CMD_END` payload. `id` refers to a previously-published
-/// [`CmdStartEvent`]; if the daemon never saw the start (e.g. the shell
-/// hook fired into a then-dead daemon), the update is a silent no-op.
+/// [`CmdStartEvent`]. If the end arrives first, the daemon stages it
+/// until it can apply it to the corresponding start.
 ///
 /// `output_bytes` and `output_truncated` are Phase 4 additions
 /// (chevron-1yn.4). When `chevron capture` wraps a command, it sets

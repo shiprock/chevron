@@ -15,103 +15,194 @@
 //! OR IGNORE and `CMD_END` is a keyed update, so an event that was both
 //! delivered and spooled (the ack was lost in flight) lands once.
 //!
-//! File names are `<nanos>-<event-id>-<kind>-<pid>.req`, built so plain
-//! lexical order is replay order: the zero-padded nanosecond timestamp
-//! leads, and the kind words are chosen so `begin` sorts before
-//! `finish` — an instant command whose start and end land on the same
-//! timestamp still replays in pair order (a ULID prefix flunked this:
-//! within one millisecond its tail is random, and an end replayed
-//! before its start no-ops against the missing row forever). The event
-//! id lets `cmd-end` detect that its `cmd-start` is still queued and
-//! follow it into the spool rather than racing ahead over the wire;
-//! the pid is a pure uniquifier across concurrent shells.
+//! A spooled start occupies one slot for the request and reserves another
+//! for its matching end. A reservation is a marker at
+//! the same path the queued end will use. Atomic rename replaces it without
+//! needing a free slot. A live end releases the marker after a durable ACK.
+//! Reservations expire after seven days so abandoned commands release space.
 
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::state::{HistoryWrite, Intake, LifecycleEvent, StateMsg};
 use super::{paths, proto};
 
-/// Upper bound on queued spool entries. A command can use two entries.
-/// Once the spool fills, new events are dropped until replay frees space.
+/// Combined cap on queued requests and reserved ends.
 const SPOOL_CAP: usize = 1024;
-
-/// Extension for complete, replayable entries. In-flight writes use
-/// `.tmp` and are ignored by the reader until renamed.
 const ENTRY_EXT: &str = "req";
+const SLOT_EXT: &str = "slot";
+const RESERVATION_LEASE: Duration = Duration::from_hours(24 * 7);
+const SLOT_PREFIX: &str = "reserved-";
+const MARKER_PREFIX: &str = "CHEVRON_RESERVED ";
 
-/// Write `req` to the spool. Returns `true` if the entry was durably
-/// queued. `false` means the event is lost, exactly as before the spool
-/// existed: the spool is over cap, the request isn't a lifecycle event,
-/// or the filesystem said no.
+/// Queue a lifecycle request when live delivery fails.
+#[must_use]
 pub fn spool_event(req: &proto::Request) -> bool {
-    let (event_id, kind) = match req {
-        proto::Request::CmdStart(e) => (&e.id, "begin"),
-        proto::Request::CmdEnd(e) => (&e.id, "finish"),
-        _ => return false,
-    };
-    let dir = paths::spool_dir();
-    if fs::create_dir_all(&dir).is_err() {
-        return false;
-    }
-    // Owner-only, like the socket dir: entries carry command lines. A
-    // chmod failure means the dir isn't ours (e.g. a squatter
-    // pre-created the /tmp fallback socket dir) — drop the event
-    // rather than write command lines into a directory we don't
-    // control.
-    let Ok(meta) = fs::metadata(&dir) else {
-        return false;
-    };
-    let mut perms = meta.permissions();
-    perms.set_mode(0o700);
-    if fs::set_permissions(&dir, perms).is_err() {
-        return false;
-    }
-    // Replay only removes entries. Writers must hold this lock from the
-    // capacity check through publication of the complete entry.
-    let lock_path = paths::state_dir().join("spool-write.lock");
-    let Ok(_writer) = super::lifecycle::lock_exclusive(&lock_path, libc::LOCK_EX) else {
-        return false;
-    };
-    if entries(&dir).len() >= SPOOL_CAP {
-        return false;
-    }
-    // Defensive: the event id lands in a file name. ULIDs are plain
-    // Crockford base32, but a hand-crafted id must not traverse paths.
-    let safe_id: String = event_id
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let name = format!(
-        "{nanos:020}-{safe_id}-{kind}-{}.{ENTRY_EXT}",
-        std::process::id()
-    );
-    let tmp = dir.join(format!("{name}.tmp"));
-    let mut line = proto::encode_request(req);
-    line.push('\n');
-    if fs::write(&tmp, line).is_err() {
-        return false;
-    }
-    fs::rename(&tmp, dir.join(name)).is_ok()
+    spool_event_in(&paths::spool_dir(), req, SPOOL_CAP, SystemTime::now())
 }
 
-/// Whether a `CMD_START` for `event_id` is still queued. `cmd-end`
-/// consults this before publishing: an end delivered live while its
-/// start sits in the spool would no-op against the missing row, and
-/// the pair would never complete once the start replays.
-#[must_use]
-pub fn has_spooled_start(event_id: &str) -> bool {
-    let needle = format!("-{event_id}-begin-");
-    entries(&paths::spool_dir()).iter().any(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().contains(&needle))
-    })
+fn spool_event_in(dir: &Path, req: &proto::Request, cap: usize, now: SystemTime) -> bool {
+    let (id, kind) = match req {
+        proto::Request::CmdStart(event) => (&event.id, "begin"),
+        proto::Request::CmdEnd(event) => (&event.id, "finish"),
+        _ => return false,
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(dir) else {
+        return false;
+    };
+    let mut permissions = meta.permissions();
+    permissions.set_mode(0o700);
+    if fs::set_permissions(dir, permissions).is_err() {
+        return false;
+    }
+
+    // Serialize the capacity check, publication, and reservation changes.
+    // Replay can unlink ordinary requests independently after commit.
+    let Ok(_writer) = lock_writers(dir) else {
+        return false;
+    };
+    let slot = reservation_path(dir, id);
+    let marker = format!("{MARKER_PREFIX}{id}");
+    let extra_reservation = match fs::read_to_string(&slot) {
+        Ok(content) if content == marker => {
+            if kind == "finish" {
+                return write_event(dir, &slot, req).is_ok();
+            }
+            false
+        }
+        Ok(content) => {
+            if kind == "begin"
+                && !matches!(
+                    proto::decode_request(content.lines().next().unwrap_or("")),
+                    Ok(proto::Request::CmdEnd(end)) if end.id == *id
+                )
+            {
+                return false;
+            }
+            false
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => kind == "begin",
+        Err(_) => return false,
+    };
+    let needed = 1 + usize::from(extra_reservation);
+    let Ok(files) = read_entries(dir) else {
+        return false;
+    };
+    let mut occupied = files.len();
+    if occupied.saturating_add(needed) > cap {
+        for path in &files {
+            if path != &slot && expire_reservation(path, now) {
+                occupied -= 1;
+            }
+            if occupied.saturating_add(needed) <= cap {
+                break;
+            }
+        }
+        if occupied.saturating_add(needed) > cap {
+            return false;
+        }
+    }
+
+    // Publish the reservation first. A process crash between renames can
+    // leave an orphaned marker, which expires like any abandoned command.
+    if extra_reservation && write_record(dir, &slot, &marker).is_err() {
+        return false;
+    }
+    let safe_id: String = id.chars().filter(char::is_ascii_alphanumeric).collect();
+    let nanos = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let path = dir.join(format!(
+        "{nanos:020}-{safe_id}-{kind}-{}.{ENTRY_EXT}",
+        std::process::id()
+    ));
+    if write_event(dir, &path, req).is_ok() {
+        true
+    } else {
+        if extra_reservation {
+            let _ = fs::remove_file(slot);
+        }
+        false
+    }
+}
+
+fn reservation_path(dir: &Path, id: &str) -> PathBuf {
+    // Hex preserves the exact ID even on a case-insensitive filesystem.
+    let mut name = String::from(SLOT_PREFIX);
+    for byte in id.bytes() {
+        let _ = write!(name, "{byte:02x}");
+    }
+    dir.join(format!("{name}.{SLOT_EXT}"))
+}
+
+fn write_event(dir: &Path, path: &Path, req: &proto::Request) -> io::Result<()> {
+    let mut line = proto::encode_request(req);
+    line.push('\n');
+    write_record(dir, path, &line)
+}
+
+fn write_record(dir: &Path, path: &Path, content: &str) -> io::Result<()> {
+    // All writers use the same staging file under the lock. Even repeated
+    // crashes can leave only one staging file, invisible to replay.
+    let tmp = dir.join(".write.tmp");
+    let result = fs::write(&tmp, content).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn lock_writers(dir: &Path) -> io::Result<File> {
+    super::lifecycle::lock_exclusive(&dir.with_file_name("spool-write.lock"), libc::LOCK_EX)
+}
+
+fn is_reservation_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == SLOT_EXT)
+}
+
+fn is_reservation(path: &Path, content: &str) -> bool {
+    is_reservation_path(path) && content.starts_with(MARKER_PREFIX)
+}
+
+fn lease_elapsed(path: &Path, now: SystemTime) -> bool {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= RESERVATION_LEASE)
+}
+
+/// Called under the writer lock. A completed request can occupy a former
+/// reservation path, so age and the filename alone never justify unlinking.
+fn expire_reservation(path: &Path, now: SystemTime) -> bool {
+    if !is_reservation_path(path) || !lease_elapsed(path, now) {
+        return false;
+    }
+    fs::read_to_string(path)
+        .is_ok_and(|content| is_reservation(path, &content) && fs::remove_file(path).is_ok())
+}
+
+/// A live end has already been committed. Release only its empty slot,
+/// leaving any request that concurrently consumed it available for replay.
+pub(super) fn release_reservation(id: &str) {
+    release_reservation_in(&paths::spool_dir(), id);
+}
+
+fn release_reservation_in(dir: &Path, id: &str) {
+    let path = reservation_path(dir, id);
+    if path.is_file()
+        && let Ok(_writer) = lock_writers(dir)
+        && fs::read_to_string(&path).is_ok_and(|content| content == format!("{MARKER_PREFIX}{id}"))
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Drain the spool into the state actor, oldest first. Called by the
@@ -130,12 +221,22 @@ pub fn ingest(state_tx: &Sender<StateMsg>, intake: &Intake) -> usize {
 /// chevron from before the state directory left in the runtime
 /// directory.
 #[must_use]
-pub fn ingest_from(dir: &std::path::Path, state_tx: &Sender<StateMsg>, intake: &Intake) -> usize {
+pub fn ingest_from(dir: &Path, state_tx: &Sender<StateMsg>, intake: &Intake) -> usize {
     let mut sent = 0;
+    let now = SystemTime::now();
     for path in entries(dir) {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
+        if is_reservation(&path, &content) {
+            if lease_elapsed(&path, now)
+                && let Ok(_writer) = lock_writers(dir)
+            {
+                // A writer may have consumed the marker since it was read.
+                expire_reservation(&path, now);
+            }
+            continue;
+        }
         let event = match proto::decode_request(content.lines().next().unwrap_or("")) {
             Ok(proto::Request::CmdStart(e)) => Some(LifecycleEvent::Start(e)),
             Ok(proto::Request::CmdEnd(e)) => Some(LifecycleEvent::End(e)),
@@ -164,19 +265,25 @@ pub fn ingest_from(dir: &std::path::Path, state_tx: &Sender<StateMsg>, intake: &
     sent
 }
 
-/// Complete spool entries, sorted so lexical (= chronological, thanks
-/// to the leading zero-padded timestamp) order drives replay.
-fn entries(dir: &std::path::Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut v: Vec<PathBuf> = rd
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == ENTRY_EXT))
-        .collect();
-    v.sort();
-    v
+/// Published requests and markers. The timestamped files sort ahead
+/// of reserved ends, so old starts retain their replay order.
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    read_entries(dir).unwrap_or_default()
+}
+
+fn read_entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == ENTRY_EXT || extension == SLOT_EXT)
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -184,7 +291,6 @@ mod tests {
     use super::*;
     use crate::daemon::state;
     use serial_test::serial;
-    use std::path::Path;
     use std::sync::mpsc;
     use tempfile::TempDir;
 
@@ -259,7 +365,10 @@ mod tests {
             .unwrap();
             let (tx, join) = state::spawn_no_watcher(state::TTL, db).unwrap();
             assert_eq!(ingest(&tx, &Intake::default()), 1);
-            let remaining = entries(&paths::spool_dir());
+            let remaining: Vec<_> = entries(&paths::spool_dir())
+                .into_iter()
+                .filter(|path| !is_reservation_path(path))
+                .collect();
             assert_eq!(remaining.len(), 1);
             assert!(
                 remaining[0]
@@ -274,7 +383,11 @@ mod tests {
             let (tx, join) =
                 state::spawn_no_watcher(state::TTL, state::open_memory_db().unwrap()).unwrap();
             assert_eq!(ingest(&tx, &Intake::default()), 1);
-            assert!(entries(&paths::spool_dir()).is_empty());
+            assert!(
+                entries(&paths::spool_dir())
+                    .iter()
+                    .all(|path| is_reservation_path(path))
+            );
             tx.send(StateMsg::Shutdown).unwrap();
             join.join().unwrap();
         });
@@ -307,15 +420,27 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn has_spooled_start_matches_only_its_id() {
+    fn live_ack_releases_only_the_matching_unconsumed_slot() {
         let tmp = TempDir::new().unwrap();
-        with_spool_dir(tmp.path(), || {
-            assert!(!has_spooled_start("01BX5ZZKBKACTAV9WEVGEMMVRZ"));
-            assert!(spool_event(&start_event("01BX5ZZKBKACTAV9WEVGEMMVRZ")));
-            assert!(has_spooled_start("01BX5ZZKBKACTAV9WEVGEMMVRZ"));
-            assert!(!has_spooled_start("01BX5ZZKBKACTAV9WEVGEMMVRA"));
-        });
+        let dir = tmp.path().join("spool");
+        let now = SystemTime::now();
+        assert!(spool_event_in(&dir, &start_event("a"), 4, now));
+        assert!(spool_event_in(
+            &dir,
+            &start_event("A"),
+            4,
+            now + Duration::from_nanos(1)
+        ));
+        release_reservation_in(&dir, "a");
+        assert!(!reservation_path(&dir, "a").exists());
+        let slot = reservation_path(&dir, "A");
+        assert!(slot.exists());
+        assert!(spool_event_in(&dir, &end_event("A"), 4, now));
+        release_reservation_in(&dir, "A");
+        let saved = fs::read_to_string(slot).unwrap();
+        assert!(
+            matches!(proto::decode_request(saved.trim_end()), Ok(proto::Request::CmdEnd(end)) if end.id == "A")
+        );
     }
 
     #[test]
@@ -369,6 +494,117 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_starts_reserve_space_for_the_accepted_command() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("spool");
+        let gate = std::sync::Barrier::new(8);
+        let winners: Vec<_> = std::thread::scope(|scope| {
+            let attempts: Vec<_> = (0..8)
+                .map(|i| {
+                    let (gate, dir) = (&gate, &dir);
+                    scope.spawn(move || {
+                        let id = format!("cmd{i}");
+                        gate.wait();
+                        spool_event_in(dir, &start_event(&id), 3, SystemTime::now()).then_some(id)
+                    })
+                })
+                .collect();
+            attempts
+                .into_iter()
+                .filter_map(|attempt| attempt.join().unwrap())
+                .collect()
+        });
+        assert_eq!(winners.len(), 1);
+        assert_eq!(entries(&dir).len(), 2);
+        let now = SystemTime::now();
+        assert!(spool_event_in(&dir, &end_event("ordinary"), 3, now));
+        assert!(!spool_event_in(&dir, &end_event("other"), 3, now));
+        assert!(spool_event_in(&dir, &end_event(&winners[0]), 3, now));
+        assert_eq!(entries(&dir).len(), 3);
+    }
+
+    #[test]
+    fn reservation_survives_start_replay_and_restart() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("spool");
+        let now = SystemTime::now();
+        assert!(spool_event_in(
+            &dir,
+            &start_event("runs-across-restart"),
+            3,
+            now
+        ));
+        let (tx, join) =
+            state::spawn_no_watcher(state::TTL, state::open_db(tmp.path()).unwrap()).unwrap();
+        assert_eq!(ingest_from(&dir, &tx, &Intake::default()), 1);
+        assert_eq!(
+            entries(&dir),
+            vec![reservation_path(&dir, "runs-across-restart")]
+        );
+        tx.send(StateMsg::Shutdown).unwrap();
+        join.join().unwrap();
+
+        assert!(spool_event_in(&dir, &start_event("newer"), 3, now));
+        assert_eq!(entries(&dir).len(), 3);
+        assert!(spool_event_in(
+            &dir,
+            &end_event("runs-across-restart"),
+            3,
+            now
+        ));
+        assert_eq!(entries(&dir).len(), 3);
+        let (tx, join) =
+            state::spawn_no_watcher(state::TTL, state::open_db(tmp.path()).unwrap()).unwrap();
+        assert_eq!(ingest_from(&dir, &tx, &Intake::default()), 2);
+        tx.send(StateMsg::Shutdown).unwrap();
+        join.join().unwrap();
+
+        let db = state::open_db(tmp.path()).unwrap();
+        let duration: u64 = db
+            .query_row(
+                "SELECT duration_ms FROM commands WHERE id = 'runs-across-restart'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(duration, 1);
+    }
+
+    #[test]
+    fn expired_reservations_free_capacity_without_unlinking_completed_ends() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("spool");
+        let now = SystemTime::now();
+        assert!(spool_event_in(&dir, &start_event("z-abandoned"), 4, now));
+        assert!(spool_event_in(&dir, &start_event("a-finished"), 4, now));
+        assert!(spool_event_in(&dir, &end_event("a-finished"), 4, now));
+        let abandoned = reservation_path(&dir, "z-abandoned");
+        let finished = reservation_path(&dir, "a-finished");
+        let old = now - RESERVATION_LEASE - Duration::from_secs(1);
+        for path in [&abandoned, &finished] {
+            File::open(path).unwrap().set_modified(old).unwrap();
+        }
+        assert!(spool_event_in(&dir, &end_event("unrelated"), 4, now));
+        assert!(!abandoned.exists());
+        assert!(finished.exists());
+        assert_eq!(entries(&dir).len(), 4);
+    }
+
+    #[test]
+    fn replay_reclaims_an_expired_marker_left_before_start_publication() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("spool");
+        fs::create_dir(&dir).unwrap();
+        let marker = reservation_path(&dir, "writer-crashed");
+        fs::write(&marker, format!("{MARKER_PREFIX}writer-crashed")).unwrap();
+        let old = SystemTime::now() - RESERVATION_LEASE - Duration::from_secs(1);
+        File::open(&marker).unwrap().set_modified(old).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        assert_eq!(ingest_from(&dir, &tx, &Intake::default()), 0);
+        assert!(!marker.exists());
+    }
+
+    #[test]
     #[serial]
     fn poisoned_entries_are_unlinked_not_replayed() {
         let tmp = TempDir::new().unwrap();
@@ -387,7 +623,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn tmp_files_are_invisible_to_reader_and_matcher() {
+    fn tmp_files_are_invisible_to_replay() {
         let tmp = TempDir::new().unwrap();
         with_spool_dir(tmp.path(), || {
             let dir = paths::spool_dir();
@@ -399,7 +635,7 @@ mod tests {
             .unwrap();
             let (tx, _rx) = mpsc::channel();
             assert_eq!(ingest(&tx, &Intake::default()), 0);
-            assert!(!has_spooled_start("id"));
+            assert!(entries(&dir).is_empty());
         });
     }
 }

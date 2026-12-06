@@ -194,8 +194,29 @@ processing its subscription. The identity model uses distinct sampled
 identities. Two transitions away from and back to the same HEAD between
 samples still depend on the watcher, and same-branch changes can remain
 cached until invalidation or TTL expiration. The deadline model abstracts
-wall-clock discovery and scheduling costs. Spool capacity still applies to
-events individually, so a full spool can accept a start and refuse its end.
+wall-clock discovery and scheduling costs.
+
+## Spool reservations
+
+`SpoolReservations.tla` explores competing starts, a full three-slot
+spool, a publisher crash between reserving and publishing a start,
+and a daemon restart before the matching end. A new start must have
+room for its request and a disk-backed reservation. A matching spooled
+end replaces that marker at the same path, preserving capacity. A live
+end can commit before its start is replayed. Its durable receipt releases
+the marker, while a previously materialized end remains available for
+replay. The model checks capacity, preservation of accepted ends, and
+eventual expiry of abandoned reservations when time and cleanup progress.
+
+Rust uses the same filesystem writer lock for publication and cleanup.
+Replay unlinks a request after commit and rechecks expired markers under
+the writer lock before unlinking. Reservations become reclaimable after
+seven days from creation. A command that runs longer can still use its
+slot until cleanup reclaims it. If the daemon stays down, writers can
+reclaim expired markers when they need space. Existing `.req` files
+still replay. The new `.slot` files survive an older daemon, which
+ignores them until an updated daemon can read them. The model covers
+process restarts with the same state directory and reservation-aware writers.
 
 ## Watch coverage
 
@@ -229,7 +250,7 @@ replacements have restored the original pathname.
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs twenty passing configurations with TLC on Linux. The optional
+CI runs twenty-one passing configurations with TLC on Linux. The optional
 counterexample run restores one old behavior at a time and checks that
 TLC reproduces the expected failure.
 
