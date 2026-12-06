@@ -1,5 +1,5 @@
 //! State actor — owns the per-workdir `RepoStatus` cache plus an
-//! filesystem watcher over each repo's gitdir.
+//! filesystem watchers for Git metadata and live worktrees.
 //!
 //! Single thread, message-driven via `std::sync::mpsc`. The state thread
 //! never scans Git. Synchronous status handlers fill their own cache misses.
@@ -8,18 +8,9 @@
 //!
 //! ## Phase 2: FS-watch invalidation
 //!
-//! On `Insert`, the state thread registers a recursive `notify` watch on
-//! the repo's gitdir (the path returned by `repo.path()` — handles
-//! submodules and worktrees, where `.git` is a file pointing elsewhere).
-//! When any path under that gitdir changes, the watcher callback sends
-//! [`StateMsg::FsEvent`] with the changed paths. The state thread walks
-//! each path's ancestors, finds the registered gitdir, and marks the
-//! cache entry outdated. The next request triggers a fresh libgit2 walk.
-//!
-//! Working-tree edits (vim saves, build artifacts) don't touch the
-//! gitdir, so they aren't caught by the watcher. A short TTL ([`TTL`],
-//! 100 ms) bounds their staleness window — short enough that no human
-//! notices the lag between save and prompt redraw.
+//! Git directory watches route private metadata to one worktree and shared
+//! refs to every cached linked worktree. A separate thread manages bounded,
+//! non-recursive watches for live worktree edits.
 //!
 //! ## Bounded watch set
 //!
@@ -39,11 +30,10 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::paths;
 use super::proto::{CmdEndEvent, CmdStartEvent, EventPayload, Response};
+use super::worktree_watch::WorktreeWatches;
 use crate::segments::git::RepoStatus;
 
-/// Cache freshness window. Tight enough that working-tree edits not
-/// covered by the gitdir watcher (vim saves, etc.) reach the prompt
-/// within one frame.
+/// Cache freshness window for changes that arrive without watcher events.
 pub const TTL: Duration = Duration::from_millis(100);
 
 // Bound the number of concurrent Git scans and cold callers per worktree.
@@ -177,11 +167,12 @@ pub enum StateMsg {
         status: RepoStatus,
         computed_at: Instant,
     },
-    /// Path(s) changed inside a watched gitdir. The state thread walks
-    /// each path's ancestors to find the registered gitdir, then invalidates
-    /// that workdir's cache entry. Sent by the notify watcher callback;
-    /// also useful for hand-driven tests.
+    /// Paths changed inside watched Git metadata. The actor routes shared
+    /// changes to each worktree that uses them.
     FsEvent(Vec<PathBuf>),
+    /// The backend reported omitted paths, so all metadata may be stale.
+    FsRescan,
+    WorktreeChanged(PathBuf),
     /// Persist a lifecycle event and optionally notify its producer after commit.
     Lifecycle {
         event: LifecycleEvent,
@@ -194,6 +185,7 @@ pub enum StateMsg {
     /// register).
     Subscribe {
         subscriber: Subscriber,
+        watch_cwd: Option<PathBuf>,
         reply: Sender<u64>,
     },
     /// Remove a subscription when its relay exits, even if no matching
@@ -232,9 +224,9 @@ struct State {
     /// One entry for each queued or running worktree, including warm refreshes
     /// without a cold caller. This also deduplicates requests in constant time.
     refresh_waiters: HashMap<PathBuf, Vec<ColdWaiter>>,
-    /// `git_dir → workdir`. Keyed by gitdir so FS events (which arrive
-    /// with paths inside the gitdir) can resolve back to the workdir.
-    watches: HashMap<PathBuf, PathBuf>,
+    /// Git metadata watch registration, keyed by worktree.
+    watches: HashMap<PathBuf, GitWatch>,
+    worktree_watches: Option<WorktreeWatches>,
     /// `workdir → last query time`. Drives LRU eviction.
     last_query: HashMap<PathBuf, Instant>,
     /// `workdir → last FS-event invalidation`. A status whose compute
@@ -276,6 +268,7 @@ impl State {
             refresh_queue: VecDeque::new(),
             refresh_waiters: HashMap::new(),
             watches: HashMap::new(),
+            worktree_watches: None,
             last_query: HashMap::new(),
             last_invalidated: HashMap::new(),
             last_eviction: None,
@@ -295,6 +288,19 @@ impl State {
             .get(workdir)
             .filter(|e| e.git_dir == git_dir && self.is_fresh(workdir, e, now, ttl))
             .map(|e| e.status.clone())
+    }
+
+    fn query_status(
+        &mut self,
+        workdir: &Path,
+        git_dir: &Path,
+        ttl: Duration,
+        reply: &Sender<Option<RepoStatus>>,
+    ) {
+        let observed = Instant::now();
+        let hit = self.get(workdir, git_dir, ttl);
+        let _ = reply.send(hit);
+        self.ensure_watch(git_dir, workdir, observed);
     }
 
     fn is_fresh(&self, workdir: &Path, entry: &CacheEntry, now: Instant, ttl: Duration) -> bool {
@@ -350,6 +356,7 @@ impl State {
     }
 
     fn queue_refresh(&mut self, mut refresh: GitRefresh, snapshot_ready: Option<ColdWaiter>) {
+        self.ensure_watch(&refresh.git_dir, &refresh.workdir, Instant::now());
         let (waiters, already_scheduled) = match self.refresh_waiters.entry(refresh.workdir.clone())
         {
             Entry::Occupied(entry) => (entry.into_mut(), true),
@@ -385,7 +392,6 @@ impl State {
             else {
                 break;
             };
-            self.ensure_watch(&git_dir, &workdir);
             let refresh_key = workdir.clone();
             let worker = std::thread::Builder::new()
                 .name("chevrond-git-refresh".into())
@@ -494,16 +500,22 @@ impl State {
         self.last_query.insert(workdir.to_path_buf(), now);
         // Computes run off-thread, so results arrive out of order with
         // FS events and with each other. Keep only a result that is
-        // newer than both the last invalidation and the cached entry.
+        // newer than both the last invalidation and the cached entry, and
+        // never let a completion change the actor's Git directory mapping.
         let outdated = self
-            .last_invalidated
+            .watches
             .get(workdir)
-            .is_some_and(|inv| *inv >= computed_at)
+            .is_some_and(|watch| watch.git_dir != git_dir)
+            || self
+                .last_invalidated
+                .get(workdir)
+                .is_some_and(|inv| *inv >= computed_at)
             || self
                 .cache
                 .get(workdir)
                 .is_some_and(|e| e.computed_at > computed_at);
         if !outdated {
+            self.ensure_watch(git_dir, workdir, now);
             self.cache.insert(
                 workdir.to_path_buf(),
                 CacheEntry {
@@ -514,19 +526,22 @@ impl State {
                 },
             );
         }
-        self.ensure_watch(git_dir, workdir);
         !outdated
     }
 
-    fn ensure_watch(&mut self, git_dir: &Path, workdir: &Path) {
-        if !self.watches.contains_key(git_dir) {
-            self.last_query
-                .insert(workdir.to_path_buf(), Instant::now());
-            if self.watches.len() >= MAX_WATCHES {
-                self.evict_lru();
-            }
-            self.register_watch(git_dir, workdir);
+    fn ensure_watch(&mut self, git_dir: &Path, workdir: &Path, now: Instant) {
+        if self
+            .watches
+            .get(workdir)
+            .is_some_and(|watch| watch.git_dir == git_dir)
+        {
+            return;
         }
+        self.last_query.insert(workdir.to_path_buf(), now);
+        if !self.watches.contains_key(workdir) && self.watches.len() >= MAX_WATCHES {
+            self.evict_lru();
+        }
+        self.register_watch(git_dir, workdir, now);
     }
 
     fn invalidate_for_event_paths(&mut self, paths: &[PathBuf]) {
@@ -534,27 +549,27 @@ impl State {
     }
 
     fn invalidate_at(&mut self, paths: &[PathBuf], now: Instant) {
-        // Coalesce: a single git operation often fires many FS events
-        // (HEAD, refs, index, ORIG_HEAD, …). Collect the distinct
-        // workdirs affected and broadcast once per workdir instead of
-        // once per path. The cache invalidation itself is per-path
-        // (and idempotent) but the subscriber notification benefits
-        // from deduping.
-        let mut affected: Vec<PathBuf> = Vec::new();
-        for p in paths {
-            if let Some((git_dir, workdir)) = resolve_watch(&self.watches, p) {
-                // Only classify paths inside the matched gitdir. An ancestor
-                // of the repository can legitimately be named fsmonitor--daemon.
-                if p.strip_prefix(git_dir).is_ok_and(is_transient_gitdir_path) {
-                    continue;
-                }
-                let workdir = workdir.clone();
-                if !affected.contains(&workdir) {
-                    affected.push(workdir);
-                }
-            }
-        }
+        let affected: Vec<_> = self
+            .watches
+            .iter()
+            .filter(|(_, watch)| paths.iter().any(|path| watch.matches(path)))
+            .map(|(workdir, _)| workdir.clone())
+            .collect();
         for workdir in affected {
+            self.invalidate_worktree(workdir, now);
+        }
+    }
+
+    fn invalidate_watches(&mut self) {
+        let now = Instant::now();
+        let workdirs: Vec<_> = self.watches.keys().cloned().collect();
+        for workdir in workdirs {
+            self.invalidate_worktree(workdir, now);
+        }
+    }
+
+    fn invalidate_worktree(&mut self, workdir: PathBuf, now: Instant) {
+        if self.watches.contains_key(&workdir) {
             self.last_invalidated.insert(workdir.clone(), now);
             self.broadcast_git_paced(workdir, now);
         }
@@ -607,19 +622,43 @@ impl State {
         !self.pending_broadcasts.is_empty()
     }
 
-    fn register_watch(&mut self, git_dir: &Path, workdir: &Path) {
-        // Track the logical watch unconditionally so LRU bookkeeping works
-        // even if the real notify watcher is unavailable (e.g. when
-        // construction failed at startup, or in tests that disable it).
-        // A subsequent `Insert` for the same gitdir is a no-op via the
-        // outer `contains_key` guard.
-        self.watches
-            .insert(git_dir.to_path_buf(), workdir.to_path_buf());
-        if let Some(w) = self.watcher.as_mut() {
-            // Gitdir may be a file (submodule / worktree) or missing
-            // entirely; failure here is non-fatal because the cache
-            // still works via TTL.
-            let _ = w.watch(git_dir, RecursiveMode::Recursive);
+    fn register_watch(&mut self, git_dir: &Path, workdir: &Path, now: Instant) {
+        let new = GitWatch::new(git_dir);
+        let old = self.watches.remove(workdir);
+        if let Some(watcher) = self.watcher.as_mut() {
+            for path in new.roots() {
+                if !self
+                    .watches
+                    .values()
+                    .any(|watch| watch.roots().any(|root| root == path))
+                    && !old
+                        .as_ref()
+                        .is_some_and(|watch| watch.roots().any(|root| root == path))
+                {
+                    let _ = watcher.watch(path, RecursiveMode::Recursive);
+                }
+            }
+        }
+        self.watches.insert(workdir.to_path_buf(), new);
+        if let Some(old) = old {
+            if old.git_dir != git_dir {
+                self.last_invalidated.insert(workdir.to_path_buf(), now);
+            }
+            self.unwatch_unused(&old);
+        }
+    }
+
+    fn unwatch_unused(&mut self, old: &GitWatch) {
+        if let Some(watcher) = self.watcher.as_mut() {
+            for path in old.roots() {
+                if !self
+                    .watches
+                    .values()
+                    .any(|watch| watch.roots().any(|root| root == path))
+                {
+                    let _ = watcher.unwatch(path);
+                }
+            }
         }
     }
 
@@ -628,25 +667,15 @@ impl State {
             .last_query
             .iter()
             .filter(|(path, _)| {
-                !self.refreshing.contains(*path)
-                    && self.watches.values().any(|workdir| workdir == *path)
+                !self.refreshing.contains(*path) && self.watches.contains_key(*path)
             })
             .min_by_key(|(_, t)| **t)
             .map(|(k, _)| k.clone())
         else {
             return;
         };
-        // Find the gitdir entry pointing at this workdir.
-        let stale_git_dir = self
-            .watches
-            .iter()
-            .find(|(_, w)| **w == stale_workdir)
-            .map(|(g, _)| g.clone());
-        if let (Some(git_dir), Some(w)) = (stale_git_dir.as_ref(), self.watcher.as_mut()) {
-            let _ = w.unwatch(git_dir);
-        }
-        if let Some(g) = stale_git_dir {
-            self.watches.remove(&g);
+        if let Some(watch) = self.watches.remove(&stale_workdir) {
+            self.unwatch_unused(&watch);
         }
         self.cache.remove(&stale_workdir);
         self.last_eviction = Some(Instant::now());
@@ -789,6 +818,28 @@ impl State {
         id
     }
 
+    fn remove_subscriber(&mut self, id: u64) {
+        self.subscribers.remove(&id);
+        if let Some(watches) = &self.worktree_watches {
+            watches.remove(id);
+        }
+    }
+
+    fn subscribe(
+        &mut self,
+        subscriber: Subscriber,
+        watch_cwd: Option<PathBuf>,
+        reply: &Sender<u64>,
+    ) {
+        let id = self.add_subscriber(subscriber);
+        // The listener sends its ACK only after the subscription exists.
+        if reply.send(id).is_err() {
+            self.remove_subscriber(id);
+        } else if let (Some(watches), Some(cwd)) = (&self.worktree_watches, watch_cwd) {
+            watches.add(id, cwd);
+        }
+    }
+
     /// Broadcast `payload` to subscribers whose directory scope matches.
     /// Lazy-prunes subscribers whose receiver has been
     /// dropped (relay thread exited because the socket closed). Full
@@ -814,7 +865,7 @@ impl State {
             }
         }
         for id in dead {
-            self.subscribers.remove(&id);
+            self.remove_subscriber(id);
         }
     }
 }
@@ -835,41 +886,69 @@ fn subscriber_matches(sub: &Subscriber, payload: &EventPayload) -> bool {
     }
 }
 
-/// Walk `path`'s ancestors looking for a gitdir registered in `watches`.
-/// Returns the gitdir and corresponding workdir if found. O(depth) — typical
-/// gitdir paths are 3–5 components, so this is a handful of hash lookups.
-fn resolve_watch<'a>(
-    watches: &'a HashMap<PathBuf, PathBuf>,
-    path: &Path,
-) -> Option<(&'a PathBuf, &'a PathBuf)> {
-    let mut ancestor = Some(path);
-    while let Some(p) = ancestor {
-        if let Some(watch) = watches.get_key_value(p) {
-            return Some(watch);
-        }
-        ancestor = p.parent();
-    }
-    None
+/// A linked worktree has private HEAD/index paths and shared refs. Keep
+/// recursive watch roots separate from the paths that affect each worktree.
+struct GitWatch {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
 }
 
-/// Directories under `workdir` to watch for working-tree liveness
-/// (chevron-95q). A gitignore-aware walk that skips `.git` and any directory
-/// libgit2 reports ignored (`node_modules/`, `target/`, …) so a worktree
-/// watch doesn't blow `fs.inotify.max_user_watches` on big trees — the hard
-/// part the feature is named for.
-///
-/// Returns `None` (→ watch the gitdir only, fall back to the TTL for
-/// working-tree edits) when the repo can't be opened or the non-ignored
-/// directory count exceeds `limit`. The returned set always includes
-/// `workdir` itself; callers watch each entry NON-recursively and resolve
-/// events back to `workdir` via its root key in the watch map.
-///
-/// This is the gitignore-filtering primitive for the worktree watch; the
-/// wiring into `register_watch`/`evict_lru` (with the watch budget and
-/// unwatch-on-eviction bookkeeping) is tracked on chevron-95q.
+impl GitWatch {
+    fn new(git_dir: &Path) -> Self {
+        let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+            .ok()
+            .and_then(|path| {
+                git_dir
+                    .join(path.trim_end_matches(['\r', '\n']))
+                    .canonicalize()
+                    .ok()
+            })
+            .unwrap_or_else(|| git_dir.to_path_buf());
+        Self {
+            git_dir: git_dir.to_path_buf(),
+            common_dir,
+        }
+    }
+
+    fn roots(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.common_dir.as_path())
+            .chain((!self.git_dir.starts_with(&self.common_dir)).then_some(self.git_dir.as_path()))
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        if let Ok(relative) = path.strip_prefix(&self.git_dir) {
+            return !is_transient_gitdir_path(relative)
+                && (self.git_dir != self.common_dir || !relative.starts_with("worktrees"));
+        }
+        path.strip_prefix(&self.common_dir).is_ok_and(|relative| {
+            !is_transient_gitdir_path(relative)
+                && (relative.as_os_str().is_empty()
+                    || relative.starts_with("refs")
+                    || relative.starts_with("info/grafts")
+                    || matches!(
+                        relative.to_str(),
+                        Some("packed-refs" | "config" | "shallow")
+                    ))
+        })
+    }
+}
+
+/// Enumerate non-ignored directories without following symlinks. Include the
+/// root, and signal that the worktree exceeds the budget with `None`.
 #[must_use]
 pub fn worktree_watch_dirs(workdir: &Path, limit: usize) -> Option<Vec<PathBuf>> {
     let repo = git2::Repository::open(workdir).ok()?;
+    worktree_watch_dirs_for_repo(&repo, workdir, limit)
+}
+
+pub(super) fn worktree_watch_dirs_for_repo(
+    repo: &git2::Repository,
+    workdir: &Path,
+    limit: usize,
+) -> Option<Vec<PathBuf>> {
+    if limit == 0 {
+        return None;
+    }
     let dotgit = std::ffi::OsStr::new(".git");
     let mut dirs = vec![workdir.to_path_buf()];
     let mut stack = vec![workdir.to_path_buf()];
@@ -910,17 +989,20 @@ pub fn worktree_watch_dirs(workdir: &Path, limit: usize) -> Option<Vec<PathBuf>>
 #[allow(clippy::needless_pass_by_value)]
 pub fn run(rx: Receiver<StateMsg>, tx: Sender<StateMsg>, ttl: Duration, db: Connection) {
     let watcher = make_watcher(&tx);
-    run_inner(rx, watcher, ttl, db);
+    let worktree_watches = WorktreeWatches::spawn(tx);
+    run_inner(rx, watcher, worktree_watches, ttl, db);
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_inner(
     rx: Receiver<StateMsg>,
     watcher: Option<RecommendedWatcher>,
+    worktree_watches: Option<WorktreeWatches>,
     ttl: Duration,
     db: Connection,
 ) {
     let mut state = State::new(watcher, db);
+    state.worktree_watches = worktree_watches;
 
     loop {
         // Check deadlines even under continuous traffic: waiting for an idle
@@ -949,10 +1031,7 @@ fn run_inner(
                 workdir,
                 git_dir,
                 reply,
-            } => {
-                let hit = state.get(&workdir, &git_dir, ttl);
-                let _ = reply.send(hit);
-            }
+            } => state.query_status(&workdir, &git_dir, ttl, &reply),
             StateMsg::GetPromptStatus {
                 workdir,
                 git_dir,
@@ -1004,19 +1083,20 @@ fn run_inner(
             StateMsg::FsEvent(paths) => {
                 state.invalidate_for_event_paths(&paths);
             }
+            StateMsg::FsRescan => state.invalidate_watches(),
+            StateMsg::WorktreeChanged(workdir) => {
+                state.invalidate_worktree(workdir, Instant::now());
+            }
             StateMsg::Lifecycle { event, committed } => {
                 state.persist_lifecycle(&event, committed);
             }
-            StateMsg::Subscribe { subscriber, reply } => {
-                let id = state.add_subscriber(subscriber);
-                // Confirm registration before the listener ACKs the client.
-                // A failed reply must not leave an unreachable subscription.
-                if reply.send(id).is_err() {
-                    state.subscribers.remove(&id);
-                }
-            }
+            StateMsg::Subscribe {
+                subscriber,
+                watch_cwd,
+                reply,
+            } => state.subscribe(subscriber, watch_cwd, &reply),
             StateMsg::Unsubscribe(id) => {
-                state.subscribers.remove(&id);
+                state.remove_subscriber(id);
             }
             StateMsg::Shutdown => {
                 state.persist_queued_lifecycle(&rx);
@@ -1026,21 +1106,26 @@ fn run_inner(
     }
 }
 
-fn forward_fs_event(tx: &Sender<StateMsg>, event: notify::Event) {
+pub(super) fn is_fs_change(event: &notify::Event) -> bool {
     use notify::event::{AccessKind, AccessMode};
     // Linux reports opens while libgit2 reads the index and refs. Treating
     // those reads as changes makes every prompt render schedule another one.
     // Opening for write is not itself a change either; keep the subsequent
     // modify/close-write events so actual writes still invalidate promptly.
-    if matches!(
+    !matches!(
         event.kind,
         notify::EventKind::Access(
             AccessKind::Open(_) | AccessKind::Read | AccessKind::Close(AccessMode::Read)
         )
-    ) {
-        return;
+    )
+}
+
+fn forward_fs_event(tx: &Sender<StateMsg>, event: notify::Event) {
+    if event.need_rescan() {
+        let _ = tx.send(StateMsg::FsRescan);
+    } else if is_fs_change(&event) {
+        let _ = tx.send(StateMsg::FsEvent(event.paths));
     }
-    let _ = tx.send(StateMsg::FsEvent(event.paths));
 }
 
 /// Build a `notify` watcher whose events feed back into the state
@@ -1274,7 +1359,7 @@ pub fn spawn_no_watcher(
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("chevrond-state-unwatched".into())
-        .spawn(move || run_inner(rx, None, ttl, db))?;
+        .spawn(move || run_inner(rx, None, None, ttl, db))?;
     Ok((tx, handle))
 }
 
@@ -1314,6 +1399,35 @@ mod tests {
                 .get(workdir, &workdir.join("new.git"), test_ttl())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn old_completion_cannot_take_back_the_metadata_watch() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = Path::new("/repo");
+        let original = workdir.join("old.git");
+        let replacement = workdir.join("new.git");
+        let started = Instant::now();
+        state.register_watch(&original, workdir, started);
+        let switched = started + Duration::from_millis(1);
+        state.register_watch(&replacement, workdir, switched);
+        assert!(!state.insert_at(workdir, &original, fixture("main"), started, switched));
+        assert_eq!(state.watches[workdir].git_dir, replacement);
+        let scanned = switched + Duration::from_millis(1);
+        state.invalidate_at(
+            &[replacement.join("HEAD")],
+            scanned + Duration::from_millis(1),
+        );
+        assert!(!state.insert_at(
+            workdir,
+            &replacement,
+            fixture("main"),
+            scanned,
+            scanned + Duration::from_millis(2),
+        ));
+        let restored = scanned + Duration::from_millis(3);
+        state.register_watch(&original, workdir, restored);
+        assert!(!state.insert_at(workdir, &original, fixture("main"), started, restored));
     }
 
     #[test]
@@ -1704,29 +1818,53 @@ mod tests {
     }
 
     #[test]
-    fn resolve_watch_walks_ancestors() {
-        let mut watches = HashMap::new();
-        watches.insert(PathBuf::from("/r/.git"), PathBuf::from("/r"));
+    fn git_watch_matches_metadata_paths() {
+        let watch = GitWatch::new(Path::new("/r/.git"));
+        assert!(watch.matches(Path::new("/r/.git")));
+        assert!(watch.matches(Path::new("/r/.git/HEAD")));
+        assert!(watch.matches(Path::new("/r/.git/refs/heads/master")));
+        assert!(!watch.matches(Path::new("/other/.git/HEAD")));
+        assert!(!watch.matches(Path::new("/r/src/main.rs")));
+    }
 
-        // Direct match on the gitdir itself.
+    #[test]
+    fn linked_worktrees_share_ref_invalidation_and_keep_private_heads() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        let linked = tmp.path().join("linked");
+        let repo = crate::segments::testutil::init_repo(&main);
+        repo.worktree("linked", &linked, None).unwrap();
+        let worktree_repo = git2::Repository::open(&linked).unwrap();
+        let git_dir = repo.path().canonicalize().unwrap();
+        let linked_git = worktree_repo.path().canonicalize().unwrap();
+        let (tx, _events) = mpsc::channel();
+        let mut state = State::new(make_watcher(&tx), open_memory_db().unwrap());
+        let start = Instant::now();
+        assert!(state.insert(&main, &git_dir, fixture("main"), start));
+        assert!(state.insert(&linked, &linked_git, fixture("linked"), start));
+
+        state.invalidate_for_event_paths(&[linked_git.join("HEAD")]);
+        assert!(state.get(&main, &git_dir, test_ttl()).is_some());
+        assert!(state.get(&linked, &linked_git, test_ttl()).is_none());
+        let refreshed = Instant::now();
+        assert!(state.insert(&linked, &linked_git, fixture("linked"), refreshed));
+        state.invalidate_for_event_paths(&[git_dir.join("refs/remotes/origin/main")]);
+        assert!(state.get(&main, &git_dir, test_ttl()).is_none());
+        assert!(state.get(&linked, &linked_git, test_ttl()).is_none());
         assert_eq!(
-            resolve_watch(&watches, Path::new("/r/.git")),
-            Some((&PathBuf::from("/r/.git"), &PathBuf::from("/r")))
+            state.watches[&linked].roots().collect::<Vec<_>>(),
+            vec![git_dir.as_path()]
         );
-        // Path inside the gitdir.
-        assert_eq!(
-            resolve_watch(&watches, Path::new("/r/.git/HEAD")),
-            Some((&PathBuf::from("/r/.git"), &PathBuf::from("/r")))
-        );
-        // Deeper path.
-        assert_eq!(
-            resolve_watch(&watches, Path::new("/r/.git/refs/heads/master")),
-            Some((&PathBuf::from("/r/.git"), &PathBuf::from("/r")))
-        );
-        // Path outside the gitdir.
-        assert_eq!(resolve_watch(&watches, Path::new("/other/.git/HEAD")), None);
-        // Workdir path (without `.git`) — also outside the gitdir.
-        assert_eq!(resolve_watch(&watches, Path::new("/r/src/main.rs")), None);
+        // Evict the main worktree while the linked worktree still uses
+        // the same native recursive watch.
+        state
+            .last_query
+            .insert(main.clone(), make_past(Duration::from_secs(1)));
+        state.evict_lru();
+        assert!(!state.watches.contains_key(&main));
+        let watched = state.watcher.as_ref().unwrap().watched_paths().unwrap();
+        assert_eq!(watched.len(), 1);
+        assert_eq!(watched[0].path, git_dir);
     }
 
     // ── Phase 1 (chevron-1yn.1): command lifecycle persistence ───────────
@@ -1999,6 +2137,7 @@ mod tests {
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(StateMsg::Subscribe {
             subscriber,
+            watch_cwd: None,
             reply: reply_tx,
         })
         .map_err(|e| e.to_string())?;

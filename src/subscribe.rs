@@ -85,7 +85,7 @@ enum Action {
 /// - 2: initial connect/handshake failure (no daemon at startup)
 #[must_use]
 pub fn run(args: &[String]) -> i32 {
-    let spec = match parse_args(args) {
+    let mut spec = match parse_args(args) {
         Ok(c) => c,
         Err(msg) => {
             eprintln!("chevron subscribe: {msg}");
@@ -97,6 +97,9 @@ pub fn run(args: &[String]) -> i32 {
     let shell = parent_id();
     let shell_subscription = std::env::var_os("CHEVRON_SUBSCRIBE_RECONNECT").is_some()
         && std::env::var_os("CHEVRON_NO_DAEMON").is_none();
+    if shell_subscription {
+        spec.watch_cwd = std::env::current_dir().ok();
+    }
     let mut ever_subscribed = false;
     let mut failed_attempts = 0u32;
     loop {

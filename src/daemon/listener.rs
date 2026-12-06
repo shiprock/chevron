@@ -217,6 +217,7 @@ pub fn handle_connection(
                             cwd_filter: spec.cwd,
                             shell_cwd: spec.shell_cwd,
                         },
+                        watch_cwd: spec.watch_cwd,
                         reply: reply_tx,
                     })
                     .is_err()

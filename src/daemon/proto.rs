@@ -152,6 +152,8 @@ pub struct SubscribeSpec {
     /// Physical shell cwd: accept events from this directory or its ancestors.
     /// Separate from exact `cwd` so older daemons ignore it and send all events.
     pub shell_cwd: Option<PathBuf>,
+    /// Directory to watch for an interactive shell, independently of event scope.
+    pub watch_cwd: Option<PathBuf>,
 }
 
 /// `EVENT` payload. Topic is intentionally a free-form string
@@ -311,6 +313,9 @@ fn encode_subscribe(s: &SubscribeSpec) -> String {
     }
     if let Some(cwd) = &s.shell_cwd {
         write_kv_str(&mut out, "shell_cwd", &cwd.to_string_lossy());
+    }
+    if let Some(cwd) = &s.watch_cwd {
+        write_kv_str(&mut out, "watch_cwd", &cwd.to_string_lossy());
     }
     out
 }
@@ -525,6 +530,7 @@ fn decode_cmd_start(rest: &str) -> Result<CmdStartEvent, ProtoError> {
 fn decode_subscribe(rest: &str) -> Result<SubscribeSpec, ProtoError> {
     let mut cwd: Option<String> = None;
     let mut shell_cwd: Option<String> = None;
+    let mut watch_cwd: Option<String> = None;
     for tok in rest.split_ascii_whitespace() {
         let (k, v) = tok
             .split_once('=')
@@ -535,12 +541,14 @@ fn decode_subscribe(rest: &str) -> Result<SubscribeSpec, ProtoError> {
         match k {
             "cwd" => cwd = Some(percent_decode(v)?),
             "shell_cwd" => shell_cwd = Some(percent_decode(v)?),
+            "watch_cwd" => watch_cwd = Some(percent_decode(v)?),
             _ => {}
         }
     }
     Ok(SubscribeSpec {
         cwd: cwd.map(PathBuf::from),
         shell_cwd: shell_cwd.map(PathBuf::from),
+        watch_cwd: watch_cwd.map(PathBuf::from),
     })
 }
 
@@ -1401,6 +1409,17 @@ mod tests {
         });
         let encoded = encode_request(&req);
         assert_eq!(encoded, "SUBSCRIBE shell_cwd=/repo/sub%20dir%25");
+        assert_eq!(decode_request(&encoded).unwrap(), req);
+    }
+
+    #[test]
+    fn subscription_can_watch_its_worktree_while_receiving_all_events() {
+        let req = Request::Subscribe(SubscribeSpec {
+            watch_cwd: Some(PathBuf::from("/repo/sub dir")),
+            ..SubscribeSpec::default()
+        });
+        let encoded = encode_request(&req);
+        assert_eq!(encoded, "SUBSCRIBE watch_cwd=/repo/sub%20dir");
         assert_eq!(decode_request(&encoded).unwrap(), req);
     }
 

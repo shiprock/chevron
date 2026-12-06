@@ -115,9 +115,10 @@ changes — a background `git fetch` lands, a build finishes in another pane,
 a teammate's push arrives — without you pressing Enter. A background
 `chevron subscribe` helper streams events from chevrond over its socket and
 redraws the prompt in place; it reconnects on its own if the daemon
-restarts. During idle periods, the daemon's one-minute heartbeat also
-resamples Git status so a file edit outside the Git directory can appear
-without a keystroke.
+restarts. Live subscriptions watch working-tree edits as well as Git
+metadata. The daemon watches up to eight live worktrees, with at most 128
+non-ignored directories each. Larger worktrees get a root-only watch. The
+one-minute idle heartbeat resamples edits that fall outside these watches.
 
 Live refresh is opt-in and needs the `daemon` feature, which ships in the
 default build. Set `[shell] live = true` in your Chevron config or export

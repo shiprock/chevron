@@ -53,7 +53,13 @@ run_checks() {
             counterexample RepositoryIdentity MatchLookup INVARIANT NoWrongLookup &&
             counterexample PromptDeadline DeadlineWins PROPERTY TightBudgetReturns &&
             counterexample PromptDeadline DeadlineWins INVARIANT NoLateFullReply &&
-            counterexample SpoolCapacity Serialized INVARIANT BoundedSpool
+            counterexample SpoolCapacity Serialized INVARIANT BoundedSpool &&
+            counterexample WatchCoverage FanOut INVARIANT Routing &&
+            counterexample WatchCoverage KeepShared INVARIANT WatchRetained &&
+            counterexample WatchCoverage RespectBudget INVARIANT Bounded &&
+            counterexample WatchCoverage Replan PROPERTY NewDirEventuallyWatched &&
+            counterexample WatchReplacement KeepDiscovery INVARIANT WatchTracksDiscovery &&
+            counterexample WatchReplacement VerifyEpoch INVARIANT NoObsoleteSnapshot
     else
         check GitCache GitCache &&
             check GitCache GitCacheEviction &&
@@ -69,7 +75,9 @@ run_checks() {
             check LiveCache LiveCache &&
             check RepositoryIdentity RepositoryIdentity &&
             check PromptDeadline PromptDeadline &&
-            check SpoolCapacity SpoolCapacity
+            check SpoolCapacity SpoolCapacity &&
+            check WatchCoverage WatchCoverage &&
+            check WatchReplacement WatchReplacement
     fi
 }
 

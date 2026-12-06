@@ -4179,6 +4179,33 @@ fn live_event_during_ps2_continuation_is_harmless() {
         });
 }
 
+#[test]
+#[cfg(feature = "daemon")]
+fn live_prompt_redraws_new_nested_worktree_edits() {
+    let fx = LiveFixture::spawn_mode("export CHEVRON_HISTORY=0\n", true);
+    let mut repo = git2::Repository::open(&fx.home).unwrap();
+    let previous = chevron::segments::git::RepoStatus::compute(&mut repo).untracked;
+    let dir = fx.home.join("new-source/nested");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("first"), "first").unwrap();
+    let first = format!(" {}+ ", previous + 1);
+    fx.term.wait_for("first edit in a new directory", |s| {
+        lines(s).iter().any(|line| line.contains(&first))
+    });
+    // Git counts a wholly untracked directory as one entry. Track the
+    // first file so the next file changes the visible status.
+    git_in(&fx.home, &["add", "new-source/nested/first"]);
+    git_in(&fx.home, &["commit", "-qm", "track first file"]);
+    fx.term.wait_for("tracked first file", |s| {
+        lines(s).iter().all(|line| !line.contains(&first))
+    });
+    // This write is below the root watch's depth.
+    std::fs::write(dir.join("second"), "second").unwrap();
+    fx.term.wait_for("second edit under the new watch", |s| {
+        lines(s).iter().any(|line| line.contains(&first))
+    });
+}
+
 /// The production idle heartbeat refreshes an edit with no watcher event.
 #[test]
 #[ignore = "waits for the production daemon heartbeat"]
