@@ -53,6 +53,20 @@ pub struct RepoStatus {
 }
 
 impl RepoStatus {
+    /// Discard a scan if HEAD changes between its initial and final samples.
+    pub(crate) fn compute_stable(repo: &mut Repository) -> Option<Self> {
+        Self::scan_with_head_check(repo, Self::compute)
+    }
+
+    fn scan_with_head_check(
+        repo: &mut Repository,
+        scan: impl FnOnce(&mut Repository) -> Self,
+    ) -> Option<Self> {
+        let before = head_identity(repo)?;
+        let status = scan(repo);
+        (head_identity(repo)? == before).then_some(status)
+    }
+
     /// Resolve the branch and repository name without scanning the index or worktree.
     pub(crate) fn branch_only(repo: &Repository) -> Self {
         let (branch, detached) = branch_info(repo);
@@ -95,6 +109,22 @@ impl RepoStatus {
             > 0
             || self.state.is_some()
     }
+}
+
+fn head_identity(repo: &Repository) -> Option<(Vec<u8>, Option<git2::Oid>)> {
+    let head = repo.find_reference("HEAD").ok()?;
+    let name = head.symbolic_target_bytes().unwrap_or(head.name_bytes());
+    let target = match head.resolve() {
+        Ok(resolved) => resolved.target(),
+        Err(error)
+            if error.code() == git2::ErrorCode::NotFound
+                && head.symbolic_target_bytes().is_some() =>
+        {
+            None
+        }
+        Err(_) => return None,
+    };
+    Some((name.to_vec(), target))
 }
 
 fn repo_short_name(repo: &Repository) -> String {
@@ -414,6 +444,23 @@ mod tests {
     use crate::segments::testutil::init_repo;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn scan_crossing_a_head_change_is_discarded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repo = crate::segments::testutil::init_repo(tmp.path());
+        assert!(RepoStatus::compute_stable(&mut repo).is_some());
+        let status = RepoStatus::scan_with_head_check(&mut repo, |repo| {
+            let before = RepoStatus::compute(repo);
+            repo.set_head("refs/heads/different").unwrap();
+            before
+        });
+        assert!(status.is_none());
+        assert_eq!(
+            RepoStatus::compute_stable(&mut repo).unwrap().branch,
+            "different"
+        );
+    }
 
     #[test]
     fn unborn_branch_reports_its_name_not_head() {

@@ -4179,6 +4179,30 @@ fn live_event_during_ps2_continuation_is_harmless() {
         });
 }
 
+/// The production idle heartbeat refreshes an edit with no watcher event.
+#[test]
+#[ignore = "waits for the production daemon heartbeat"]
+#[cfg(feature = "daemon")]
+fn live_prompt_redraws_unwatched_edit_on_idle_heartbeat() {
+    let fx = LiveFixture::spawn_with("export CHEVRON_HISTORY=0\n");
+    let mut repo = git2::Repository::open(&fx.home).unwrap();
+    let previous = chevron::segments::git::RepoStatus::compute(&mut repo).untracked;
+    let expected = format!(" {}+ ", previous + 1);
+    assert!(!fx.screen_has(&expected));
+    // The fixture has no filesystem watcher. A heartbeat must discover the
+    // edit without a keystroke or any injected event.
+    std::fs::write(fx.home.join("edited-while-idle"), "new contents").unwrap();
+    let deadline = Instant::now() + listener::HEARTBEAT_INTERVAL + Duration::from_secs(10);
+    while !fx.screen_has(&expected) {
+        assert!(
+            Instant::now() < deadline,
+            "missing {expected:?}\n{}",
+            fx.term.dump()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The reconnect marker refreshes an idle prompt after a daemon restart.
 #[test]
 #[ignore = "daemon-backed live-loop e2e; shake out in CI (chevron-ffu.5)"]

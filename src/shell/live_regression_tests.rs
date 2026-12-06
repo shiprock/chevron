@@ -96,6 +96,22 @@ print -r -- "$PROMPT"
 }
 
 #[test]
+fn live_heartbeat_requests_a_redraw() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}\n{}",
+        live_functions(),
+        r"
+_chevron_start_async() { print RENDER; }
+EPOCHREALTIME=10
+exec 3< <(print -r -- 'PING 1000')
+_chevron_live_callback 3
+"
+    );
+    assert_eq!(zsh(&script, tmp.path()), "RENDER\n");
+}
+
+#[test]
 fn live_event_cwd_preserves_literal_backslash() {
     let tmp = tempfile::tempdir().unwrap();
     // Positive control rules out a broken harness or ordinary percent decoding.

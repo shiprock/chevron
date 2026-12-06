@@ -159,11 +159,29 @@ recovery and progress for event reads, retries, and renders. The PTY
 regression changes branches while the daemon is down and waits for a redraw
 with no post-restart event or keystroke.
 
+## Idle Git changes, scan identity, and overload
+
+| Model | What it checks | Rust correspondence |
+|---|---|---|
+| `LiveCache.tla` | After the final edit, expiration, repeated sampling, and successful refresh eventually paint the new version. An edit can occur without a watcher hint and a render can sample before a scan completes. | The live subscriber forwards the daemon's idle heartbeat to Zsh. A prompt sample beyond the TTL queues a refresh, and a changed completion broadcasts a second hint. The PTY regression uses the production heartbeat and creates an untracked file with the watcher disabled. |
+| `RepositoryIdentity.tla` | A visible identity change during a scan causes rejection, and a cache lookup rejects a mismatched identity. | Daemon scans compare symbolic HEAD and its resolved target before and after computing. Standalone `STATUS` cache hits now check the discovered Git directory and branch. The regressions change HEAD between samples and change the expected Git directory at the same worktree path. |
+| `PromptDeadline.tla` | A caller still in the actor queue or waiting for a worker can fall back at its deadline. Full replies fit the caller's budget. | The listener uses one absolute deadline for the actor response and scan completion. The regression leaves the request queued until after the listener returns its branch. |
+| `SpoolCapacity.tla` | Two writers near a two-entry cap can publish at most the remaining capacity, with replay freeing slots concurrently. | Writers hold a filesystem lock from the count through rename. Replay removes entries independently. The Rust regression races eight writers for one slot at the full-size cap. |
+
+The idle fallback uses the existing one-minute heartbeat. Freshness still
+depends on successful Git reads, actor and shell scheduling, and the shell
+processing its subscription. The identity model uses distinct sampled
+identities. Two transitions away from and back to the same HEAD between
+samples still depend on the watcher, and same-branch changes can remain
+cached until invalidation or TTL expiration. The deadline model abstracts
+wall-clock discovery and scheduling costs. Spool capacity still applies to
+events individually, so a full spool can accept a start and refuse its end.
+
 ## Running the checks
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs eleven passing configurations with TLC on Linux. The optional
+CI runs fifteen passing configurations with TLC on Linux. The optional
 counterexample run restores one old behavior at a time and checks that
 TLC reproduces the expected failure.
 

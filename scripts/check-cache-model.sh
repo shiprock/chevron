@@ -25,7 +25,7 @@ counterexample() {
         expected=13
     fi
     awk -v constant="$constant" '
-        /^INVARIANTS?$|^PROPERT(Y|IES)$/ { exit }
+        /^INVARIANTS?([[:space:]]|$)|^PROPERT(Y|IES)([[:space:]]|$)/ { exit }
         $1 == constant && $2 == "=" { $3 = "FALSE" }
         $1 == "CONSTANT" && $2 == constant && $3 == "=" { $4 = "FALSE" }
         { print }
@@ -47,7 +47,13 @@ run_checks() {
             counterexample EvictionProgress LocalCutoff PROPERTY QuietSnapshotEventuallyInstalls &&
             counterexample ColdWaiters ReclaimExpired PROPERTY NewCallerReceivesSnapshot &&
             counterexample SpoolProgress SkipFailed PROPERTY LaterCommandsFinish &&
-            counterexample RedrawDelivery KeepRetrying PROPERTY FinalVersionEventuallyPaints
+            counterexample RedrawDelivery KeepRetrying PROPERTY FinalVersionEventuallyPaints &&
+            counterexample LiveCache IdleSample PROPERTY FinalEditEventuallyPaints &&
+            counterexample RepositoryIdentity ValidateScan INVARIANT NoMixedScan &&
+            counterexample RepositoryIdentity MatchLookup INVARIANT NoWrongLookup &&
+            counterexample PromptDeadline DeadlineWins PROPERTY TightBudgetReturns &&
+            counterexample PromptDeadline DeadlineWins INVARIANT NoLateFullReply &&
+            counterexample SpoolCapacity Serialized INVARIANT BoundedSpool
     else
         check GitCache GitCache &&
             check GitCache GitCacheEviction &&
@@ -59,7 +65,11 @@ run_checks() {
             check EvictionProgress EvictionProgress &&
             check ColdWaiters ColdWaiters &&
             check SpoolProgress SpoolProgress &&
-            check RedrawDelivery RedrawDelivery
+            check RedrawDelivery RedrawDelivery &&
+            check LiveCache LiveCache &&
+            check RepositoryIdentity RepositoryIdentity &&
+            check PromptDeadline PromptDeadline &&
+            check SpoolCapacity SpoolCapacity
     fi
 }
 

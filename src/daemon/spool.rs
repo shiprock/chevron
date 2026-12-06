@@ -35,11 +35,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::state::{HistoryWrite, Intake, LifecycleEvent, StateMsg};
 use super::{paths, proto};
 
-/// Upper bound on queued spool entries. With no daemon ever running
-/// (or one that can't start), the spool would otherwise grow one file
-/// per command forever; past the cap new events degrade to the old
-/// drop-silently behaviour. 1024 commands is hours of typing — far
-/// more than any realistic daemon outage.
+/// Upper bound on queued spool entries. A command can use two entries.
+/// Once the spool fills, new events are dropped until replay frees space.
 const SPOOL_CAP: usize = 1024;
 
 /// Extension for complete, replayable entries. In-flight writes use
@@ -73,6 +70,12 @@ pub fn spool_event(req: &proto::Request) -> bool {
     if fs::set_permissions(&dir, perms).is_err() {
         return false;
     }
+    // Replay only removes entries. Writers must hold this lock from the
+    // capacity check through publication of the complete entry.
+    let lock_path = paths::state_dir().join("spool-write.lock");
+    let Ok(_writer) = super::lifecycle::lock_exclusive(&lock_path, libc::LOCK_EX) else {
+        return false;
+    };
     if entries(&dir).len() >= SPOOL_CAP {
         return false;
     }
@@ -329,6 +332,39 @@ mod tests {
                 !spool_event(&start_event("01BX5ZZKBKACTAV9WEVGEMMVRZ")),
                 "a full spool must degrade to the old drop behaviour"
             );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn concurrent_writers_share_the_last_slot() {
+        let tmp = TempDir::new().unwrap();
+        with_spool_dir(tmp.path(), || {
+            let dir = paths::spool_dir();
+            fs::create_dir_all(&dir).unwrap();
+            for i in 1..SPOOL_CAP {
+                fs::write(dir.join(format!("{i:08}-x-start.req")), "x\n").unwrap();
+            }
+            let start = std::sync::Barrier::new(8);
+            let admitted = std::thread::scope(|scope| {
+                let writes: Vec<_> = (0..8)
+                    .map(|i| {
+                        let start = &start;
+                        scope.spawn(move || {
+                            let event = end_event(&format!("cmd{i}"));
+                            start.wait();
+                            spool_event(&event)
+                        })
+                    })
+                    .collect();
+                writes
+                    .into_iter()
+                    .map(|writer| writer.join().unwrap())
+                    .filter(|&ok| ok)
+                    .count()
+            });
+            assert_eq!(admitted, 1);
+            assert_eq!(entries(&dir).len(), SPOOL_CAP);
         });
     }
 

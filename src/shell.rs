@@ -727,9 +727,8 @@ _chevron_live_callback() {
         _chevron_live_render
         return
     fi
-    # The subscriber filters PINGs out, so we should only see EVENT
-    # lines here — but guard defensively in case of future changes.
-    [[ "$line" != EVENT* ]] && return
+    # Idle heartbeats also sample status for edits outside the Git watch.
+    [[ "$line" != EVENT* && "$line" != PING\ * ]] && return
     # Defense in depth for older daemons that ignore shell_cwd, and for
     # events already queued when a directory change replaces the subscription.
     if [[ "${CHEVRON_LIVE_SCOPE:-cwd}" != all && "$line" == *cwd=* ]]; then

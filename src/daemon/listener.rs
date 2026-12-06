@@ -377,12 +377,14 @@ fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>, wait: Duration)
         .is_ok()
         && let Ok(status) =
             response.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        && Instant::now() < deadline
     {
         if status != Response::Refreshing(None) {
             return status;
         }
         if let Ok(status) =
             snapshot.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            && Instant::now() < deadline
             && status.branch == branch.branch
             && status.detached == branch.detached
         {
@@ -404,20 +406,24 @@ pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
     let Some((mut repo, workdir, git_dir)) = discover_worktree(cwd) else {
         return Response::Status(None);
     };
+    let branch = RepoStatus::branch_only(&repo);
 
     // Cache lookup.
     let (reply_tx, reply_rx) = mpsc::channel();
     if state_tx
         .send(StateMsg::Get {
             workdir: workdir.clone(),
+            git_dir: git_dir.clone(),
             reply: reply_tx,
         })
         .is_err()
     {
         // State thread is gone; degrade gracefully by computing here. The
         // result won't be cached, but the client still gets a correct answer.
-        let status = RepoStatus::compute(&mut repo);
-        return Response::Status(Some(status));
+        return RepoStatus::compute_stable(&mut repo).map_or_else(
+            || Response::Branch(RepoStatus::branch_only(&repo)),
+            |status| Response::Status(Some(status)),
+        );
     }
 
     // Short timeout: the state thread is local and synchronous; if it's not
@@ -426,7 +432,10 @@ pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
         .recv_timeout(Duration::from_millis(100))
         .ok()
         .flatten();
-    if let Some(status) = hit {
+    if let Some(status) = hit
+        && status.branch == branch.branch
+        && status.detached == branch.detached
+    {
         return Response::Status(Some(status));
     }
 
@@ -434,7 +443,9 @@ pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
     // START: a change landing mid-compute may not be reflected in it,
     // and the actor compares this against its invalidation times.
     let computed_at = Instant::now();
-    let status = RepoStatus::compute(&mut repo);
+    let Some(status) = RepoStatus::compute_stable(&mut repo) else {
+        return Response::Branch(RepoStatus::branch_only(&repo));
+    };
     let _ = state_tx.send(StateMsg::Insert {
         workdir,
         git_dir,
@@ -799,6 +810,28 @@ mod tests {
                 assert!(requested_at.elapsed() >= wait);
             }
         }
+    }
+
+    #[test]
+    fn queued_prompt_can_return_branch_before_the_actor_reads_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let (tx, rx) = mpsc::channel();
+        let wait = Duration::from_millis(20);
+        let start = Instant::now();
+        assert_eq!(
+            handle_prompt_status(tmp.path(), &tx, wait),
+            Response::Branch(RepoStatus::branch_only(&repo))
+        );
+        assert!(start.elapsed() >= wait);
+        let StateMsg::GetPromptStatus {
+            reply, deadline, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected the request to remain queued for background warming");
+        };
+        assert!(Instant::now() >= deadline);
+        assert!(reply.send(Response::Refreshing(None)).is_err());
     }
 
     #[test]

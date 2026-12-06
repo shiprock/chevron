@@ -147,6 +147,7 @@ pub enum StateMsg {
     /// entry exists and is within `ttl`; `None` for miss or stale.
     Get {
         workdir: PathBuf,
+        git_dir: PathBuf,
         reply: Sender<Option<RepoStatus>>,
     },
     GetPromptStatus {
@@ -287,12 +288,12 @@ impl State {
         }
     }
 
-    fn get(&mut self, workdir: &Path, ttl: Duration) -> Option<RepoStatus> {
+    fn get(&mut self, workdir: &Path, git_dir: &Path, ttl: Duration) -> Option<RepoStatus> {
         let now = Instant::now();
         self.last_query.insert(workdir.to_path_buf(), now);
         self.cache
             .get(workdir)
-            .filter(|e| self.is_fresh(workdir, e, now, ttl))
+            .filter(|e| e.git_dir == git_dir && self.is_fresh(workdir, e, now, ttl))
             .map(|e| e.status.clone())
     }
 
@@ -400,7 +401,7 @@ impl State {
                             }
                             repo
                         };
-                        Some(RepoStatus::compute(&mut repo))
+                        RepoStatus::compute_stable(&mut repo)
                     }))
                     .ok()
                     .flatten();
@@ -944,8 +945,12 @@ fn run_inner(
             }
         };
         match msg {
-            StateMsg::Get { workdir, reply } => {
-                let hit = state.get(&workdir, ttl);
+            StateMsg::Get {
+                workdir,
+                git_dir,
+                reply,
+            } => {
+                let hit = state.get(&workdir, &git_dir, ttl);
                 let _ = reply.send(hit);
             }
             StateMsg::GetPromptStatus {
@@ -1298,6 +1303,20 @@ mod tests {
     }
 
     #[test]
+    fn status_cache_misses_when_the_worktree_points_to_a_different_gitdir() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = Path::new("/repo");
+        let old_git_dir = workdir.join("old.git");
+        state.insert(workdir, &old_git_dir, fixture("main"), Instant::now());
+        assert!(state.get(workdir, &old_git_dir, test_ttl()).is_some());
+        assert!(
+            state
+                .get(workdir, &workdir.join("new.git"), test_ttl())
+                .is_none()
+        );
+    }
+
+    #[test]
     fn prompt_only_reuses_snapshots_for_the_same_gitdir() {
         let mut state = State::new(None, open_memory_db().unwrap());
         let workdir = PathBuf::from("/repo");
@@ -1314,7 +1333,7 @@ mod tests {
             Response::Refreshing(None)
         );
         state.invalidate_for_event_paths(&[git_dir.join("HEAD")]);
-        assert!(state.get(&workdir, test_ttl()).is_none());
+        assert!(state.get(&workdir, &git_dir, test_ttl()).is_none());
         assert_eq!(
             state.prompt_status(&workdir, &git_dir, ("main", false), test_ttl()),
             Response::Refreshing(Some(status))
@@ -1509,6 +1528,7 @@ mod tests {
     fn query(tx: &Sender<StateMsg>, workdir: PathBuf) -> Option<RepoStatus> {
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(StateMsg::Get {
+            git_dir: workdir.join(".git"),
             workdir,
             reply: reply_tx,
         })
@@ -1599,6 +1619,7 @@ mod tests {
         insert(&tx, &workdir, &git_dir, "master");
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(StateMsg::Get {
+            git_dir: workdir.join(".git"),
             workdir,
             reply: reply_tx,
         })
@@ -1618,6 +1639,7 @@ mod tests {
         let (reply_tx, reply_rx) = mpsc::channel();
         drop(reply_rx);
         tx.send(StateMsg::Get {
+            git_dir: PathBuf::from("/x/.git"),
             workdir: PathBuf::from("/x"),
             reply: reply_tx,
         })
@@ -2204,7 +2226,7 @@ mod tests {
         state.insert(&workdir, &git_dir, fixture("master"), Instant::now());
         state.invalidate_for_event_paths(&[git_dir.join("HEAD")]);
         assert!(
-            state.get(&workdir, test_ttl()).is_none(),
+            state.get(&workdir, &git_dir, test_ttl()).is_none(),
             "real HEAD change must invalidate"
         );
         assert!(
@@ -2228,13 +2250,16 @@ mod tests {
         state.invalidate_for_event_paths(&[git_dir.join("index")]);
         state.insert(&workdir, &git_dir, fixture("stale"), compute_started);
         assert!(
-            state.get(&workdir, test_ttl()).is_none(),
+            state.get(&workdir, &git_dir, test_ttl()).is_none(),
             "a result computed before the invalidation must not be cached"
         );
 
         // A compute started after the invalidation is current.
         state.insert(&workdir, &git_dir, fixture("fresh"), Instant::now());
-        assert_eq!(state.get(&workdir, test_ttl()).unwrap().branch, "fresh");
+        assert_eq!(
+            state.get(&workdir, &git_dir, test_ttl()).unwrap().branch,
+            "fresh"
+        );
     }
 
     /// Two concurrent handlers: the slower one started first and must
@@ -2248,7 +2273,10 @@ mod tests {
         let newer = older + Duration::from_millis(5);
         state.insert(&workdir, &git_dir, fixture("newer"), newer);
         state.insert(&workdir, &git_dir, fixture("older"), older);
-        assert_eq!(state.get(&workdir, test_ttl()).unwrap().branch, "newer");
+        assert_eq!(
+            state.get(&workdir, &git_dir, test_ttl()).unwrap().branch,
+            "newer"
+        );
     }
 
     #[test]

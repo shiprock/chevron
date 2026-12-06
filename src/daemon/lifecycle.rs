@@ -390,7 +390,7 @@ fn lock_ownership() -> io::Result<File> {
     lock_exclusive(&paths::ownership_lock_path(), libc::LOCK_EX)
 }
 
-fn lock_exclusive(path: &Path, flags: libc::c_int) -> io::Result<File> {
+pub(super) fn lock_exclusive(path: &Path, flags: libc::c_int) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .read(true)

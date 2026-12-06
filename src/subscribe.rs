@@ -3,8 +3,8 @@
 //!
 //! Opens a persistent UDS connection to chevrond, completes the HELLO
 //! handshake, sends `SUBSCRIBE`, then echoes each incoming `EVENT`
-//! line to stdout verbatim. `PING` keepalives are consumed silently
-//! so the shell-side `zle -F` handler only wakes for real events.
+//! line to stdout. Standalone subscriptions consume `PING` silently.
+//! Live shells use it to sample state when no event arrived.
 //!
 //! Lifecycle is bounded by the parent process: once the spawning
 //! shell is gone the helper exits — on a failed write to its stdout,
@@ -20,12 +20,9 @@
 //!
 //! A daemon restart (`chevron daemon stop`/`start`, crash + respawn,
 //! upgrade) closes the subscriber socket. Rather than exit and leave the
-//! shell dark until a new session, the helper reconnects with bounded
-//! exponential backoff: the budget resets on every successful
-//! subscription, so a flapping daemon recovers each time, while a
-//! permanently-dead one is abandoned after the budget is spent so it
-//! doesn't pin the process. The shell's `zle -F` pipe stays open across
-//! the whole dance — it only sees EOF if the helper finally gives up.
+//! shell dark until a new session, the helper reconnects with exponential
+//! backoff capped at two seconds. A live shell retries while its parent
+//! is alive. Standalone subscriptions have a finite attempt budget.
 //!
 //! ## Why a separate process
 //!
@@ -107,7 +104,7 @@ pub fn run(args: &[String]) -> i32 {
             return 0;
         }
         let resumed = shell_subscription && (ever_subscribed || failed_attempts != 0);
-        let outcome = connect_and_relay(spec.clone(), shell, resumed);
+        let outcome = connect_and_relay(spec.clone(), shell, shell_subscription, resumed);
         match next_action(
             &outcome,
             &mut ever_subscribed,
@@ -185,7 +182,12 @@ fn backoff_delay(attempt: u32) -> Option<Duration> {
 /// reconnect. Stays quiet on failure (the caller owns user-facing
 /// messaging) so reconnect attempts don't spam stderr. `shell` is the
 /// pid of the process that started the helper.
-fn connect_and_relay(spec: proto::SubscribeSpec, shell: u32, reconnected: bool) -> Outcome {
+fn connect_and_relay(
+    spec: proto::SubscribeSpec,
+    shell: u32,
+    live_shell: bool,
+    reconnected: bool,
+) -> Outcome {
     let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
         return Outcome::ConnectFailed;
     };
@@ -255,10 +257,6 @@ fn connect_and_relay(spec: proto::SubscribeSpec, shell: u32, reconnected: bool) 
         if parent_id() != shell {
             return Outcome::ShellGone;
         }
-        // Parse the line. We only forward EVENT lines to stdout;
-        // PING/ERR/HELLO are consumed silently. This way the shell's
-        // zle -F handler wakes only on real state changes — keepalive
-        // noise doesn't trigger spurious redraws.
         let Ok(resp) = proto::decode_response(&line) else {
             // Malformed line — log to stderr (visible only when the
             // helper isn't backgrounded) and keep going. The protocol
@@ -266,7 +264,9 @@ fn connect_and_relay(spec: proto::SubscribeSpec, shell: u32, reconnected: bool) 
             eprintln!("chevron subscribe: malformed line: {line:?}");
             continue;
         };
-        if matches!(resp, proto::Response::Event(_)) {
+        if matches!(resp, proto::Response::Event(_))
+            || (live_shell && matches!(resp, proto::Response::Ping(_)))
+        {
             // Re-emit the canonical encoded form (trims any leading
             // whitespace / spurious CR that BufReader preserves).
             if writeln!(stdout, "{}", proto::encode_response(&resp)).is_err() {
@@ -277,7 +277,6 @@ fn connect_and_relay(spec: proto::SubscribeSpec, shell: u32, reconnected: bool) 
                 return Outcome::ShellGone;
             }
         }
-        // Else: PING / unexpected — discard.
     }
 }
 
