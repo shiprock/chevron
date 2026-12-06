@@ -231,6 +231,59 @@ each ACK to measure its latency. Production clients that hit the timeout
 also attempt a spool write, so this measures the pressure on the live ACK
 path while offline publication costs are measured separately.
 
+### Batching history commits
+
+[`HistoryBatch.tla`](HistoryBatch.tla) models a bounded batch of live and
+replayed events. The first admission sets a deadline. A full batch or
+the deadline starts the transaction, and a successful storage flush
+releases its completion receipts. A failed transaction leaves replay
+files eligible to retry. Power loss clears the pending batch and its
+receipts while preserving confirmed storage and synced spool files.
+
+| Model action | Prototype behavior |
+|---|---|
+| `Admit`, `Tick`, `OtherTraffic` | The actor collects history events while handling other messages. It checks the fixed deadline before every receive, including during sustained traffic. |
+| `Begin`, `Commit`, `Abort` | The actor applies the batch in one SQLite transaction and releases successful receipts only after commit. Each event uses a savepoint so a rejected row can roll back locally. |
+| `Ack`, `Unlink`, `PowerCut` | Live ACKs and replay unlinks require receipts. The power cut discards a transaction that has yet to flush, leaving its replay files available after restart. |
+
+TLC checks that collection ends with a write or outage, that writes
+resolve given a responsive storage layer, and that receipts cannot
+expose an ACK or unlink before stable commit. The mutated model can
+starve a partial batch by renewing its deadline on unrelated traffic.
+The spool durability assumptions are the same as in
+[`HistoryPowerLoss.tla`](HistoryPowerLoss.tla).
+
+#### Real client benchmark
+
+An isolated release build on Apple Silicon macOS used the real
+`chevron event cmd-start` and `cmd-end` subprocesses, including launch,
+the 25 ms socket read timeout, and any fallback writes. The experiment
+compared three collection windows with a cap of sixteen events per batch.
+Durability variants used SQLite WAL `synchronous=FULL` and `fullfsync=ON`.
+Their fallback spools synced the file and directories and requested a
+device flush after publication, as in the power-loss benchmark.
+
+Across three runs per setting, the measured workload was 480 serial
+events and 2,304 events with twelve concurrent writers. The client
+reported each invocation of the actual fallback path. All writes reported
+success, every command pair was present after restart and replay, and
+replay cleared the spool.
+
+| Live write setting | Serial client p95 | Twelve writers client p95 | Fallbacks with twelve writers | Mean events per batch commit |
+|---|---:|---:|---:|---:|
+| Shipped settings | 5.21 ms | 21.07 ms | 0 / 2,304 | |
+| Device flush per event | 9.96 ms | 310.00 ms | 516 / 2,304 | |
+| Device flush per batch, 1 ms window | 11.91 ms | 17.88 ms | 0 / 2,304 | 2.61 |
+| Device flush per batch, 4 ms window | 17.11 ms | 20.31 ms | 0 / 2,304 | 3.05 |
+| Device flush per batch, 8 ms window | 23.15 ms | 27.95 ms | 0 / 2,304 | 3.36 |
+
+The 1 ms window had the lowest client p95 among the batch settings at
+both concurrency levels. Per-event device flushes caused 516 fallback
+writes under load, where both the ACK wait and spool publication
+contributed to client latency. The measurements cover steady-state live
+publishing. The prototype used the existing serial spool replay at
+startup, where each replayed event waits for its own commit receipt.
+
 ## Live prompt reconnect
 
 `LivePrompt.tla` explores two directories, a bounded event mailbox that can
@@ -328,7 +381,7 @@ replacements have restored the original pathname.
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs twenty-three passing configurations with TLC on Linux. The optional
+CI runs twenty-four passing configurations with TLC on Linux. The optional
 counterexample run restores one old behavior at a time and checks that
 TLC reproduces the expected failure.
 

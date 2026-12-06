@@ -48,6 +48,9 @@ run_checks() {
             counterexample HistoryPowerLoss SyncCommit INVARIANT PowerSpoolSurvives &&
             counterexample HistoryPowerLoss SyncPayload INVARIANT PowerSpoolSurvives &&
             counterexample HistoryPowerLoss SyncDirectory INVARIANT PowerSpoolSurvives &&
+            counterexample HistoryBatch WaitForSync INVARIANT AckAfterSync &&
+            counterexample HistoryBatch WaitForSync INVARIANT UnlinkAfterSync &&
+            counterexample HistoryBatch FixedDeadline PROPERTY CollectionEnds &&
             counterexample CacheProgress RememberOverflow PROPERTY RequestedRefreshFinishes &&
             counterexample LivePrompt GuardRender INVARIANT NoStalePaint &&
             counterexample EvictionProgress LocalCutoff PROPERTY QuietSnapshotEventuallyInstalls &&
@@ -85,6 +88,7 @@ run_checks() {
             check DaemonOwnership DaemonOwnership &&
             check CommandHistory CommandHistory &&
             check HistoryPowerLoss HistoryPowerLoss &&
+            check HistoryBatch HistoryBatch &&
             check CacheProgress CacheProgress &&
             check LivePrompt LivePrompt &&
             check EvictionProgress EvictionProgress &&
