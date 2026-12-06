@@ -3560,7 +3560,7 @@ fn git_in(dir: &std::path::Path, args: &[&str]) {
 use chevron::daemon::{
     lifecycle, listener,
     proto::{CmdEndEvent, CmdStartEvent},
-    state::{self, StateMsg},
+    state::{self, LifecycleEvent, StateMsg},
 };
 #[cfg(feature = "daemon")]
 use std::os::unix::net::UnixListener;
@@ -3758,24 +3758,24 @@ impl LiveFixture {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = format!("evt{}", SEQ.fetch_add(1, Ordering::Relaxed));
         self.state_tx
-            .send(StateMsg::CmdStart(CmdStartEvent {
+            .send(StateMsg::from(LifecycleEvent::Start(CmdStartEvent {
                 id: id.clone(),
                 session_id: "test".to_string(),
                 hostname: "test".to_string(),
                 cwd: cwd.to_path_buf(),
                 cmd: "true".to_string(),
                 started_at_ms: 0,
-            }))
+            })))
             .unwrap();
         self.state_tx
-            .send(StateMsg::CmdEnd(CmdEndEvent {
+            .send(StateMsg::from(LifecycleEvent::End(CmdEndEvent {
                 id,
                 finished_at_ms: 0,
                 duration_ms: 0,
                 exit_status: 0,
                 output_bytes: None,
                 output_truncated: None,
-            }))
+            })))
             .unwrap();
     }
 

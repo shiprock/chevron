@@ -18,12 +18,11 @@ configuration in `GitCache.cfg`.
 The normal model covers two worktrees, two shells, pools of one and two
 background workers, one queued refresh, and one competing standalone scan.
 The clock has three values. The eviction model adds one eviction and uses one
-shell and two clock values to bound the search. Each worktree can receive one
-invalidation with or without a branch change. These bounds let the checker
-explore event order without modeling actual
-milliseconds, Git, filesystem event delivery, socket scheduling, or thread
-startup. The model checks safety. Refresh completion itself depends on the
-worker and filesystem making progress.
+shell and two clock values to bound the search. The branch-cycle configuration
+allows two invalidations per worktree, including a switch away from and back
+to the original branch while a scan is in flight. The models explore event
+order using virtual time. Integration tests exercise Git, filesystem event
+delivery, sockets, and startup timing.
 
 ### Correspondence with the cache actor
 
@@ -45,75 +44,92 @@ reference implementation of those snapshot rules. Git's filesystem reads,
 the watcher, and the socket and thread scheduling remain integration-test
 responsibilities.
 
+## Cache progress
+
+`CacheProgress.tla` models a FIFO queue, one worker, a quiet repo, and two
+busy repos that can submit refreshes indefinitely. A quiet refresh that
+gets into the queue eventually finishes if dispatch and worker completion
+make progress. A quiet repo that keeps retrying also finishes if it
+eventually wins an admission opportunity.
+
+That second result needs strong fairness for admission. With only worker
+fairness, TLC can cycle indefinitely while alternating busy repos take
+each free slot. The Rust queue rejects requests at capacity and maintains
+FIFO order for admitted work. It gives retries no per-repo admission
+guarantee. The model treats a completed refresh attempt as progress.
+A usable snapshot still requires a successful scan that survives
+invalidation.
+
 ## Daemon ownership
 
-`DaemonOwnership.tla` explores two daemon processes competing for the same
-paths, one lock unlink, one socket unlink by a cleaner, a crash or orderly
-exit per process, and one stop command. `FileReferences` checks that the lock
-and published paths refer to daemons that reached the corresponding startup
-stage. `StableLockOwnership` checks exclusivity while the original lock path
-stays in place.
+`DaemonOwnership.tla` explores two competing daemons, one runtime lock
+unlink, one socket unlink, and one stop request. The runtime flock
+deduplicates daemons. A separate flock in the persistent state directory
+serializes startup, renewal, and cleanup across runtime lock inode changes.
+The stop request is sent on an already connected socket. Its recipient is
+the daemon that accepted the connection, even if the path is rebound.
 
 | Model action | Rust transition |
 |---|---|
-| `Acquire`, `PublishSocket`, `PublishPid` | `serve` acquires the flock, replaces the stale socket path, and writes its PID. |
-| `RemoveLock`, `RemoveSocket`, `Renew` | External cleanup can unlink either path. The watchdog calls `Claim::renew` to check the socket identity and reacquire a missing lock. |
-| `CheckRelease`, `UnlinkSocket`, `Exit` | `Claim::release` checks the socket’s file identity before unlinking it and clears its own pidfile. Process exit releases its flock. |
-| `ReadStopPid`, `CheckStopLock`, `SignalStop` | `stop` reads the PID, probes the lock, then sends SIGTERM if that PID is alive. |
+| `Acquire`, `PublishSocket`, `PublishPid` | `serve` holds the state-directory lock while acquiring the runtime flock, replacing the previous socket path, and publishing the PID. |
+| `RemoveLock`, `RemoveSocket`, `CheckRenew`, `Renew` | Runtime cleanup can unlink either path. The watchdog checks socket identity and repairs the runtime files under the state-directory lock. |
+| `CheckRelease`, `UnlinkSocket`, `Exit` | `Claim::release` holds the state-directory lock from the identity check through both unlinks. |
+| `ConnectStop`, `DeliverStop` | `stop` connects to the socket under the state-directory lock, releases the lock, and requests shutdown on that connection. |
 
-The [lifecycle code](../../src/daemon/lifecycle.rs) supplies these transition
-boundaries. The model gives each daemon a distinct PID and socket identity.
-It combines startup socket replacement and binding into one action. It
-also combines the watchdog's renewal steps, the pidfile check and removal
-on exit, and the stop command's cleanup while holding a free lock. It omits
-PID and inode reuse, I/O failures, and requests on existing connections.
-
-Two stronger properties have counterexamples:
-
-- `ReleasePreservesSuccessor`. The old daemon checks its socket identity.
-  The cleaner unlinks the lock. A replacement acquires a new lock and binds
-  its socket before the old daemon resumes and unlinks that path.
-- `StopTargetsLockOwner`. The stop command reads the old PID. A replacement
-  acquires the lock on a new inode while the old PID is still alive. The
-  stop command can signal the old process because the lock probe returns
-  only whether someone holds the lock.
+The model assumes upgraded daemons use the same state directory and its
+lock file survives runtime cleanup. It abstracts syscall failures and PID
+or inode reuse. The [lifecycle integration tests](../cli.rs) exercise a
+shutdown message crossing an actual socket replacement and a stale PID
+pointing to a live bystander. A daemon running an older build needs its
+original CLI or SIGTERM for the first upgrade.
 
 ## Command history
 
-`CommandHistory.tla` explores one command ID, two possible start and end
-payloads, a two-entry queue and spool, duplicate submits and replay, and one
-crash with restart. `EndRequiresStart` checks that an end cannot create a
-row. `ReplayPreservesFirstStart` checks that a replay leaves the first
-inserted start intact. `DrainAttemptsAllAdmitted` checks that graceful
-shutdown attempts to persist every event admitted in that daemon run.
+`CommandHistory.tla` explores one command ID, duplicate starts, a current
+and a legacy spool, a two-entry actor queue, write failure, a lost ACK, and
+one crash followed by restart. It checks that an acknowledged or unlinked
+event has already been persisted, that an end alone cannot create a history
+row, and that replay preserves the original start. An early end is staged
+durably and applied in the transaction that inserts its start.
 
 | Model action | Rust transition |
 |---|---|
-| `Accept`, `Spool` | `publish_event_or_spool_with_timeout` tries the socket or writes a spool file. An end whose start is still spooled uses the spool. `lifecycle_ack` reports queue admission. |
-| `EnqueueSpool`, `UnlinkSpool` | `ingest_from` sends the event to the actor and removes the spool file after the send. |
-| `Persist` | `record_cmd_start` uses `INSERT OR IGNORE`. `record_cmd_end` updates the row for the ID if one already exists. |
-| `CloseIntake`, `FinishDrain` | The listener closes intake before requesting shutdown and the actor drains queued lifecycle events before exiting. |
-| `Crash`, `Restart` | Abrupt process exit discards the queue. A restart retains committed rows and spool files that are still present. |
+| `Admit`, `Spool` | The client attempts live publication and writes the event to a spool on failure. |
+| `Commit`, `FailedWrite` | The actor commits the start, end, or pending end in SQLite and returns a success or failure receipt. |
+| `Ack`, `LoseAck`, `Unlink` | The listener sends ACK only after success, and replay keeps its file until success. A lost reply can cause duplicate replay. |
+| `Close`, `Stop`, `Crash`, `Restart` | Orderly shutdown drains the actor. A process crash discards its queue and outstanding receipts. The next daemon reads persisted rows and spool files. |
 
-The model combines the client’s spool check and live submission, and
-represents spool iteration as a single FIFO. It assumes successful writes
-and models process crashes. It omits power loss, filesystem and SQLite
-errors, optional end fields, and ordering across the current and legacy
-spool directories. See the [client](../../src/daemon/client.rs),
+The model represents spool contents as unordered sets so either directory
+can deliver the end first. It abstracts optional end fields, file capacity
+errors, multiple command IDs, and power loss. The Rust regressions cover
+a failed commit, an end replaying before its start, and preserved output
+metadata on a duplicate end. See the [client](../../src/daemon/client.rs),
 [spool](../../src/daemon/spool.rs), and [actor](../../src/daemon/state.rs).
 
-TLC finds a crash between queue admission and database persistence
-(`AcknowledgedStartsSurvive`) and between spool unlink and database
-persistence (`UnlinkedStartsSurvive`). In both traces the start is gone
-after the crash, so a later end for that ID cannot complete the row.
+## Live prompt reconnect
+
+`LivePrompt.tla` explores two directories, a bounded event mailbox that can
+fall behind, debounce, overlapping renders, and two observed reconnects.
+Only the latest render for the current shell cycle and connection may
+paint. A daemon event is a hint to sample current state. The subscriber
+notifies the shell after reestablishing its connection, and Zsh immediately
+starts a new render whose request ID supersedes older work. On a directory
+change, Zsh tears down the old subscription and cancels its queued redraw.
+
+The model treats the reconnect marker reaching Zsh as the point at which
+it can distinguish old work. It abstracts ZLE and PTY behavior and the
+time needed to detect the disconnect. The Rust shell regression delivers
+the old completion after the marker and before the new result to verify
+that it leaves the prompt alone.
 
 ## Running the checks
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs the four passing configurations with TLC on Linux. The optional
-counterexample run prints the four failing traces and checks that TLC
-reports the named invariant violations.
+CI runs the seven passing configurations with TLC on Linux. The optional
+counterexample run relaxes one guard at a time and checks that TLC detects
+the four historical ownership and history failures, a starvation trace
+without fair admission, and a stale redraw without its render guard.
 
 ```bash
 bash scripts/check-cache-model.sh /path/to/tla2tools.jar

@@ -271,5 +271,5 @@ isolate foreground rendering. Compare these timings alongside the function
 benchmarks in `cargo bench --bench segments`.
 
 The [daemon verification tests](tests/cache-model/README.md) use TLC to check
-Git caching, daemon ownership, and command history. Proptest exercises the
-Rust cache transitions against a reference model.
+Git caching, daemon ownership, command history, and live prompt reconnects.
+Proptest exercises the Rust cache transitions against a reference model.

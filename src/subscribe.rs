@@ -99,10 +99,11 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     let shell = parent_id();
+    let notify_reconnect = std::env::var_os("CHEVRON_SUBSCRIBE_RECONNECT").is_some();
     let mut ever_subscribed = false;
     let mut failed_attempts = 0u32;
     loop {
-        let outcome = connect_and_relay(spec.clone(), shell);
+        let outcome = connect_and_relay(spec.clone(), shell, notify_reconnect && ever_subscribed);
         match next_action(&outcome, &mut ever_subscribed, &mut failed_attempts) {
             Action::Exit(code) => {
                 if code == 2 {
@@ -168,7 +169,7 @@ fn backoff_delay(attempt: u32) -> Option<Duration> {
 /// reconnect. Stays quiet on failure (the caller owns user-facing
 /// messaging) so reconnect attempts don't spam stderr. `shell` is the
 /// pid of the process that started the helper.
-fn connect_and_relay(spec: proto::SubscribeSpec, shell: u32) -> Outcome {
+fn connect_and_relay(spec: proto::SubscribeSpec, shell: u32, reconnected: bool) -> Outcome {
     let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
         return Outcome::ConnectFailed;
     };
@@ -219,6 +220,9 @@ fn connect_and_relay(spec: proto::SubscribeSpec, shell: u32) -> Outcome {
     let _ = conn.set_read_timeout(None);
 
     let mut stdout = std::io::stdout().lock();
+    if reconnected && (writeln!(stdout, "RECONNECTED").and_then(|()| stdout.flush())).is_err() {
+        return Outcome::ShellGone;
+    }
     loop {
         line.clear();
         match reader.read_line(&mut line) {

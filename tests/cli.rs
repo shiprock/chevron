@@ -1295,36 +1295,25 @@ fn daemon_sigterm_shuts_down_cleanly_and_removes_files() {
     );
 }
 
-/// `daemon stop` used to unlink the pidfile and socket once the pid it
-/// signalled was gone — without checking that they were still that
-/// daemon's. A daemon respawned by a prompt in that window lost its
-/// socket: alive, holding the lock (so nothing could respawn),
-/// unreachable. Stand-in for the old daemon: a `sleep` whose pid we
-/// write into the pidfile of a live one.
+/// Shutdown targets the accepting socket even if the PID file is stale.
 #[test]
-fn daemon_stop_leaves_a_successor_daemons_files_alone() {
+fn daemon_stop_targets_the_socket_and_leaves_the_pidfile_bystander_alone() {
     let daemon = DaemonGuard::start();
     let pid_path = daemon.socket_dir().join("chevrond.pid");
     let sock_path = daemon.socket_dir().join("chevrond.sock");
-    let real_pid = std::fs::read_to_string(&pid_path).unwrap();
-
-    let mut old = std::process::Command::new("sleep")
+    let mut bystander = std::process::Command::new("sleep")
         .arg("30")
         .spawn()
         .unwrap();
-    std::fs::write(&pid_path, format!("{}\n", old.id())).unwrap();
-    // Reap concurrently: a zombie still answers kill(pid, 0).
-    let reaper = std::thread::spawn(move || old.wait());
+    std::fs::write(&pid_path, format!("{}\n", bystander.id())).unwrap();
 
     let out = daemon.cmd().args(["daemon", "stop"]).output().unwrap();
-    reaper.join().unwrap().unwrap();
+    let survived = bystander.try_wait().unwrap().is_none();
+    let _ = bystander.kill();
+    let _ = bystander.wait();
     assert!(out.status.success(), "stop: {out:?}");
-    assert!(sock_path.exists(), "live daemon's socket was unlinked");
-    assert!(pid_path.exists(), "live daemon's pidfile was unlinked");
-    daemon.cmd().args(["daemon", "version"]).assert().success();
-
-    // Hand the pidfile back so the guard's drop stops the real daemon.
-    std::fs::write(&pid_path, real_pid).unwrap();
+    assert!(survived, "stop used the stale PID");
+    assert!(!sock_path.exists(), "the accepting daemon survived");
 }
 
 /// With no daemon holding the lock, the pidfile is stale and its pid
@@ -1522,6 +1511,34 @@ fn displaced_daemon_exits_on_sigterm_and_spares_its_successor() {
         child.try_wait().unwrap().is_some()
     });
     assert_serving(&daemon, &second);
+}
+
+/// A shutdown message on an existing connection targets the accepting daemon.
+#[test]
+fn shutdown_connection_stays_with_its_daemon_across_socket_replacement() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut daemon = DaemonGuard::start();
+    let mut conn = UnixStream::connect(daemon.socket_dir().join("chevrond.sock")).unwrap();
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    conn.write_all(b"HELLO 1\n").unwrap();
+    let mut reader = BufReader::new(conn.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "HELLO 1\n");
+
+    let (_successor, pid) = displace(&daemon);
+    conn.write_all(b"SHUTDOWN\n").unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "ACK\n");
+    let child = daemon.child.as_mut().unwrap();
+    wait_until("the connected daemon to exit", 5, || {
+        child.try_wait().unwrap().is_some()
+    });
+    assert_serving(&daemon, &pid);
 }
 
 /// Nobody signals a displaced daemon — nothing can find it. It has to
@@ -1961,6 +1978,22 @@ fn history_and_spool_in_the_runtime_directory_move_to_the_state_directory() {
         1,
         "fixture: the event should sit in the old spool"
     );
+    let id = String::from_utf8(start.stdout).unwrap().trim().to_string();
+    // Startup drains the current spool first, so this end reaches the
+    // actor before the corresponding start from the legacy directory.
+    cmd()
+        .args(["event", "cmd-end", &id, "0", "17"])
+        .env("CHEVRON_SOCKET_DIR", runtime.path())
+        .env("CHEVRON_STATE_DIR", &state_dir)
+        .env_remove("CHEVRON_NO_DAEMON")
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_dir(state.path().join("spool"))
+            .unwrap()
+            .count(),
+        1
+    );
     let legacy = runtime.path().join("commands.db");
 
     let daemon = DaemonGuard::start_customized(runtime, &[("CHEVRON_STATE_DIR", &state_dir)]);
@@ -1977,7 +2010,15 @@ fn history_and_spool_in_the_runtime_directory_move_to_the_state_directory() {
         listing().contains("spooled before")
     });
     assert!(listing().contains("cargo check"), "imported rows missing");
-    assert!(state.path().join("commands.db").exists());
+    let db = rusqlite::Connection::open(state.path().join("commands.db")).unwrap();
+    let duration: i64 = db
+        .query_row(
+            "SELECT duration_ms FROM commands WHERE id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(duration, 17);
     assert!(legacy.exists(), "the original database must be left alone");
 }
 

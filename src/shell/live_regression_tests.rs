@@ -68,6 +68,34 @@ print -r -- "$PROMPT"
 }
 
 #[test]
+fn reconnect_supersedes_an_inflight_render_in_the_same_prompt_cycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}\n{}\n{}\n{}",
+        live_functions(),
+        function("_chevron_start_async"),
+        function("_chevron_async_callback"),
+        r#"
+zle() { :; }
+chevron() { print -r -- "render-$_chevron_async_request_id"; }
+_chevron_make_prompt() { REPLY=$1; }
+_chevron_async_gen=1
+PROMPT=original
+_chevron_start_async 0 0 0
+oldfd=$_chevron_async_fd
+exec 3< <(print -r -- RECONNECTED)
+_chevron_live_callback 3
+newfd=$_chevron_async_fd
+_chevron_async_callback "$oldfd"
+print -r -- "$PROMPT"
+_chevron_async_callback "$newfd"
+print -r -- "$PROMPT"
+"#
+    );
+    assert_eq!(zsh(&script, tmp.path()), "original\nrender-2\n");
+}
+
+#[test]
 fn live_event_cwd_preserves_literal_backslash() {
     let tmp = tempfile::tempdir().unwrap();
     // Positive control rules out a broken harness or ordinary percent decoding.

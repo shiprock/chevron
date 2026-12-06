@@ -29,10 +29,10 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::state::StateMsg;
+use super::state::{LifecycleEvent, StateMsg};
 use super::{paths, proto};
 
 /// Upper bound on queued spool entries. With no daemon ever running
@@ -115,11 +115,8 @@ pub fn has_spooled_start(event_id: &str) -> bool {
 /// daemon at startup and on every watchdog tick. Returns the number of
 /// events dispatched.
 ///
-/// Entries are unlinked only after their message is queued; a crash in
-/// between replays the entry next time, which the idempotent insert and
-/// keyed update absorb. Entries that no longer decode to a lifecycle
-/// event are unlinked without dispatch — a poisoned entry must not
-/// wedge the drain forever.
+/// Keep each entry until the actor confirms its `SQLite` commit. A crash
+/// between commit and unlink can replay it safely. Drop malformed entries.
 #[must_use]
 pub fn ingest(state_tx: &Sender<StateMsg>) -> usize {
     ingest_from(&paths::spool_dir(), state_tx)
@@ -135,15 +132,21 @@ pub fn ingest_from(dir: &std::path::Path, state_tx: &Sender<StateMsg>) -> usize 
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        let msg = match proto::decode_request(content.lines().next().unwrap_or("")) {
-            Ok(proto::Request::CmdStart(e)) => Some(StateMsg::CmdStart(e)),
-            Ok(proto::Request::CmdEnd(e)) => Some(StateMsg::CmdEnd(e)),
+        let event = match proto::decode_request(content.lines().next().unwrap_or("")) {
+            Ok(proto::Request::CmdStart(e)) => Some(LifecycleEvent::Start(e)),
+            Ok(proto::Request::CmdEnd(e)) => Some(LifecycleEvent::End(e)),
             _ => None,
         };
-        if let Some(msg) = msg {
-            if state_tx.send(msg).is_err() {
-                // Actor gone (shutdown mid-drain). Keep the entry for
-                // the next daemon.
+        if let Some(event) = event {
+            let (committed, result) = mpsc::channel();
+            if state_tx
+                .send(StateMsg::Lifecycle {
+                    event,
+                    committed: Some(committed),
+                })
+                .is_err()
+                || result.recv() != Ok(true)
+            {
                 return sent;
             }
             sent += 1;
@@ -223,6 +226,33 @@ mod tests {
                 entries(&paths::spool_dir()).is_empty(),
                 "ingest must unlink drained entries"
             );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn spool_survives_a_failed_commit_and_retries() {
+        let tmp = TempDir::new().unwrap();
+        with_spool_dir(tmp.path(), || {
+            assert!(spool_event(&start_event("retry")));
+            let db = state::open_memory_db().unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER deny_start BEFORE INSERT ON commands
+                 BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            )
+            .unwrap();
+            let (tx, join) = state::spawn_no_watcher(state::TTL, db).unwrap();
+            assert_eq!(ingest(&tx), 0);
+            assert_eq!(entries(&paths::spool_dir()).len(), 1);
+            tx.send(StateMsg::Shutdown).unwrap();
+            join.join().unwrap();
+
+            let (tx, join) =
+                state::spawn_no_watcher(state::TTL, state::open_memory_db().unwrap()).unwrap();
+            assert_eq!(ingest(&tx), 1);
+            assert!(entries(&paths::spool_dir()).is_empty());
+            tx.send(StateMsg::Shutdown).unwrap();
+            join.join().unwrap();
         });
     }
 

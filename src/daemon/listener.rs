@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use git2::Repository;
 
 use super::proto::{self, EventPayload, Request, Response};
-use super::state::{Intake, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber};
+use super::state::{Intake, LifecycleEvent, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber};
 use crate::segments::git::RepoStatus;
 
 /// Per-message timeout on each connection. Generous because clients are
@@ -105,6 +105,7 @@ pub fn handle_connection(
     state_tx: &Sender<StateMsg>,
     relay_count: &Arc<AtomicUsize>,
     intake: &Intake,
+    can_shutdown: bool,
 ) {
     let _ = conn.set_read_timeout(Some(CONN_TIMEOUT));
     let _ = conn.set_write_timeout(Some(CONN_TIMEOUT));
@@ -152,6 +153,15 @@ pub fn handle_connection(
         };
         match req {
             Request::Quit => return,
+            Request::Shutdown => {
+                if can_shutdown {
+                    let _ = send_resp(&conn, &Response::Ack);
+                    super::lifecycle::request_shutdown();
+                } else {
+                    let _ = send_resp(&conn, &Response::Err("shutdown unavailable".into()));
+                }
+                return;
+            }
             Request::Hello(_) => {
                 if send_resp(&conn, &Response::Err("HELLO already exchanged".into())).is_err() {
                     return;
@@ -170,20 +180,14 @@ pub fn handle_connection(
                 }
             }
             Request::CmdStart(event) => {
-                // Fire-and-forget into the state actor's queue. ACK as
-                // soon as the message is dispatched — durability is
-                // guaranteed only up to the actor's last commit
-                // (synchronous=NORMAL + WAL), which is fine for Phase 1.
-                // Never ACK an event the actor will not see (it is
-                // shutting down): the client spools on anything else.
-                let queued = intake.send(state_tx, StateMsg::CmdStart(event));
-                if send_resp(&conn, &lifecycle_ack(queued)).is_err() {
+                let resp = lifecycle_ack(state_tx, intake, LifecycleEvent::Start(event));
+                if send_resp(&conn, &resp).is_err() {
                     return;
                 }
             }
             Request::CmdEnd(event) => {
-                let queued = intake.send(state_tx, StateMsg::CmdEnd(event));
-                if send_resp(&conn, &lifecycle_ack(queued)).is_err() {
+                let resp = lifecycle_ack(state_tx, intake, LifecycleEvent::End(event));
+                if send_resp(&conn, &resp).is_err() {
                     return;
                 }
             }
@@ -437,11 +441,21 @@ pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
     Response::Status(Some(status))
 }
 
-fn lifecycle_ack(queued: bool) -> Response {
-    if queued {
+fn lifecycle_ack(state_tx: &Sender<StateMsg>, intake: &Intake, event: LifecycleEvent) -> Response {
+    let (committed, result) = mpsc::channel();
+    if !intake.send(
+        state_tx,
+        StateMsg::Lifecycle {
+            event,
+            committed: Some(committed),
+        },
+    ) {
+        return Response::Err("shutting down".into());
+    }
+    if result.recv_timeout(CONN_TIMEOUT) == Ok(true) {
         Response::Ack
     } else {
-        Response::Err("shutting down".to_string())
+        Response::Err("history commit failed or timed out".into())
     }
 }
 
@@ -504,9 +518,12 @@ pub fn serve_loop(listener: &UnixListener, state_tx: &Sender<StateMsg>, hooks: &
                 let tx = state_tx.clone();
                 let relay_count = Arc::clone(&hooks.relay_count);
                 let intake = Arc::clone(&hooks.intake);
+                let can_shutdown = hooks.wake.is_some();
                 let spawn_result = std::thread::Builder::new()
                     .name("chevrond-conn".into())
-                    .spawn(move || handle_connection(conn, &tx, &relay_count, &intake));
+                    .spawn(move || {
+                        handle_connection(conn, &tx, &relay_count, &intake, can_shutdown);
+                    });
                 if let Err(e) = spawn_result {
                     eprintln!("chevrond: failed to spawn handler thread: {e}");
                 }
@@ -539,7 +556,7 @@ mod tests {
         let tx_for_handler = state_tx.clone();
         let relay_count = Arc::new(AtomicUsize::new(0));
         let join = std::thread::spawn(move || {
-            handle_connection(b, &tx_for_handler, &relay_count, &Intake::default());
+            handle_connection(b, &tx_for_handler, &relay_count, &Intake::default(), false);
         });
         (Client::new(a), state_tx, join)
     }
@@ -574,6 +591,47 @@ mod tests {
             drop(self.reader);
             drop(self.stream);
         }
+    }
+
+    #[test]
+    fn history_reply_waits_for_commit_and_reports_write_failure() {
+        let (a, b) = UnixStream::pair().unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            handle_connection(
+                b,
+                &tx,
+                &Arc::new(AtomicUsize::new(0)),
+                &Intake::default(),
+                false,
+            );
+        });
+        let mut client = Client::new(a);
+        client.send("HELLO 1");
+        assert_eq!(client.recv(), "HELLO 1\n");
+        let line = "CMD_START_DURABLE id=test session=s host=h cwd=/tmp started_at=1 cmd=ls";
+        for outcome in [false, true] {
+            client.send(line);
+            let msg = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let StateMsg::Lifecycle {
+                committed: Some(reply),
+                ..
+            } = msg
+            else {
+                panic!("history event has no commit receipt");
+            };
+            client.stream.set_nonblocking(true).unwrap();
+            let mut premature = String::new();
+            let failed = client.reader.read_line(&mut premature).unwrap_err();
+            assert_eq!(failed.kind(), std::io::ErrorKind::WouldBlock);
+            client.stream.set_nonblocking(false).unwrap();
+            reply.send(outcome).unwrap();
+            let response = client.recv();
+            assert_eq!(response.starts_with("ACK"), outcome, "{response}");
+        }
+        client.close();
+        join.join().unwrap();
     }
 
     #[test]

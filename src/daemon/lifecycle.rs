@@ -27,13 +27,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use super::{listener, paths, spool, state};
+use super::{client, listener, paths, spool, state};
 
 /// Idle timeout default; override with `CHEVRON_DAEMON_IDLE_TIMEOUT_MS`.
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
@@ -51,7 +51,7 @@ extern "C" fn on_shutdown_signal(_: libc::c_int) {
 
 /// Async-signal-safe shutdown request; also callable from ordinary
 /// threads (the idle watchdog).
-fn request_shutdown() {
+pub(super) fn request_shutdown() {
     let fd = SHUTDOWN_PIPE_W.load(Ordering::Relaxed);
     if fd >= 0 {
         // SAFETY: write(2) is async-signal-safe; the fd is a live pipe
@@ -134,6 +134,9 @@ impl Claim {
     /// on the deleted inode excludes nobody. Lock and pidfile also get
     /// a fresh timestamp, so a cleaner that purges by age leaves them.
     fn renew(&self) -> bool {
+        let Ok(_ownership) = lock_ownership() else {
+            return false;
+        };
         if !self.holds_socket() {
             return false;
         }
@@ -162,6 +165,9 @@ impl Claim {
     /// Remove socket and pidfile on the way out — unless a successor
     /// has taken the paths over, whose files they then are.
     fn release(&self) {
+        let Ok(_ownership) = lock_ownership() else {
+            return;
+        };
         if !self.holds_socket() {
             return;
         }
@@ -236,6 +242,8 @@ pub fn serve() -> io::Result<()> {
     let state_dir = paths::state_dir();
     private_dir(&state_dir)?;
 
+    let ownership = lock_ownership()?;
+
     // Exclusive lock. Held for the daemon's lifetime (released when the
     // process exits). Another concurrent daemon attempt would see
     // ErrorKind::WouldBlock here.
@@ -263,6 +271,7 @@ pub fn serve() -> io::Result<()> {
     });
 
     write_pidfile(&paths::pid_path())?;
+    drop(ownership);
 
     let mut hooks = listener::ServeHooks::detached();
     hooks.wake = Some(install_signal_handlers()?.into());
@@ -349,8 +358,7 @@ fn spawn_watchdog(
                     request_shutdown();
                     return;
                 }
-                // Entries are unlinked once queued: never behind a
-                // shutdown, where nothing reads the queue any more.
+                // Keep the actor running until in-flight replay commits finish.
                 let _ = intake.while_open(|| spool::ingest(&state_tx));
                 if timeout.is_zero() {
                     continue;
@@ -376,18 +384,30 @@ fn spawn_watchdog(
 /// Returns the underlying file-open error, or [`io::ErrorKind::WouldBlock`]
 /// if another process already holds the lock.
 pub fn try_lock_exclusive(path: &Path) -> io::Result<File> {
+    lock_exclusive(path, libc::LOCK_EX | libc::LOCK_NB)
+}
+
+fn lock_ownership() -> io::Result<File> {
+    lock_exclusive(&paths::ownership_lock_path(), libc::LOCK_EX)
+}
+
+fn lock_exclusive(path: &Path, flags: libc::c_int) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(path)?;
-    // SAFETY: `file` owns a valid fd for the duration of the call.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: `file` owns a valid fd for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
-    Ok(file)
 }
 
 /// Read the contents of a pidfile as a `u32`.
@@ -416,63 +436,46 @@ pub fn pid_alive(pid: u32) -> bool {
     unsafe { libc::kill(signed, 0) == 0 }
 }
 
-/// Remove the pidfile and socket, but only while holding the daemon
-/// flock: a daemon that (re)spawned in the meantime owns those paths,
-/// and unlinking them from under it leaves it running but unreachable.
-fn remove_files_if_no_daemon() -> bool {
-    let Ok(_lock) = try_lock_exclusive(&paths::lock_path()) else {
-        return false;
-    };
-    let _ = fs::remove_file(paths::pid_path());
-    let _ = fs::remove_file(paths::socket_path());
-    true
-}
-
-/// `chevron daemon stop` — read pidfile, send SIGTERM, wait briefly.
-/// Returns a process exit code (0 success, non-zero failure).
+/// Request orderly shutdown over a connection pinned to the accepting daemon.
 #[must_use]
 pub fn stop() -> i32 {
+    let sock = paths::socket_path();
     let pid_path = paths::pid_path();
-    let Ok(pid) = read_pidfile(&pid_path) else {
-        eprintln!(
-            "chevrond: not running (no pidfile at {})",
-            pid_path.display()
-        );
+    if !sock.exists() && !pid_path.exists() {
+        eprintln!("chevrond: not running");
+        return 1;
+    }
+    if let Err(error) = private_dir(&paths::state_dir()) {
+        eprintln!("chevrond: cannot open state directory: {error}");
+        return 1;
+    }
+    let Ok(ownership) = lock_ownership() else {
+        eprintln!("chevrond: cannot lock daemon ownership");
         return 1;
     };
-    let Ok(signed) = libc::pid_t::try_from(pid) else {
-        eprintln!("chevrond: pidfile contains out-of-range pid {pid}");
+    let id = file_id(&sock);
+    let Ok(conn) = UnixStream::connect(&sock) else {
+        if let Ok(_runtime) = try_lock_exclusive(&paths::lock_path()) {
+            let _ = fs::remove_file(pid_path);
+            let _ = fs::remove_file(sock);
+        }
+        eprintln!("chevrond: no reachable daemon");
         return 1;
     };
-    // The flock, not the pidfile, says whether a daemon is running. A
-    // free lock means the pidfile is stale — and its pid may since have
-    // been reused by an unrelated process that must not be signalled.
-    if remove_files_if_no_daemon() {
-        eprintln!("chevrond: not running; removed stale pidfile (pid {pid})");
-        return 1;
-    }
-    if !pid_alive(pid) {
-        eprintln!("chevrond: pid {pid} is not alive, but the daemon lock is held");
-        return 1;
-    }
-    // SAFETY: signed is in valid pid_t range; SIGTERM is a defined signal.
-    unsafe {
-        libc::kill(signed, libc::SIGTERM);
-    }
+    drop(ownership);
 
-    // Wait up to 2 seconds for the process to exit. Poll tightly — the
-    // graceful path drains in single-digit milliseconds.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if !pid_alive(pid) {
-            // A graceful exit already removed its files; this only
-            // sweeps up after a daemon that died without cleaning.
-            remove_files_if_no_daemon();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    if !client::request_shutdown(&conn, deadline) {
+        eprintln!("chevrond: shutdown request failed (the daemon may need an upgrade)");
+        return 1;
+    }
+    while Instant::now() < deadline {
+        if file_id(&sock) != id {
             return 0;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
     }
-    eprintln!("chevrond: timed out waiting for pid {pid} to exit");
+    eprintln!("chevrond: timed out waiting for shutdown");
     1
 }
 

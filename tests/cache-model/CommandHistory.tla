@@ -1,102 +1,114 @@
 --------------------------- MODULE CommandHistory ---------------------------
-EXTENDS Naturals, Sequences
+EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Ids, Payloads, None, MaxQueue, MaxSpool
+CONSTANTS None, MaxQueue, Durable
+Legacy == "legacy"
+Current == "current"
+Live == "live"
+Spools == {Legacy, Current}
+Starts == {"original", "duplicate"}
+End == "end"
+Events == Starts \cup {End}
+Item(source, event) == [source |-> source, event |-> event]
 
-VARIABLES mode, queue, spool, ingestPending, starts, firstStart, ends,
-          acknowledged, admitted, attempted, unlinked, crashed
-vars == <<mode, queue, spool, ingestPending, starts, firstStart, ends,
-          acknowledged, admitted, attempted, unlinked, crashed>>
-
-Starts == [kind : {"start"}, id : Ids, payload : Payloads]
-Ends == [kind : {"end"}, id : Ids, payload : Payloads]
-Events == Starts \cup Ends
+VARIABLES mode, queue, spools, receipts, start, firstStart, ending,
+          pendingEnd, ack, unlinked, crashed
+vars == <<mode, queue, spools, receipts, start, firstStart, ending,
+          pendingEnd, ack, unlinked, crashed>>
 
 Init ==
     /\ mode = "open"
     /\ queue = <<>>
-    /\ spool = <<>>
-    /\ ingestPending = FALSE
-    /\ starts = [id \in Ids |-> None]
-    /\ firstStart = [id \in Ids |-> None]
-    /\ ends = [id \in Ids |-> None]
-    /\ acknowledged = {}
-    /\ admitted = {}
-    /\ attempted = {}
+    /\ spools = [source \in Spools |-> {}]
+    /\ receipts = {}
+    /\ start = None
+    /\ firstStart = None
+    /\ ending = FALSE
+    /\ pendingEnd = FALSE
+    /\ ack = {}
     /\ unlinked = {}
     /\ crashed = FALSE
 
-SpoolContainsStart(id) ==
-    \E i \in DOMAIN spool : spool[i].kind = "start" /\ spool[i].id = id
+InQueue(item) == \E i \in DOMAIN queue : queue[i] = item
 
-Accept(e) ==
+ReplayBusy ==
+    \/ \E i \in DOMAIN queue : queue[i].source \in Spools
+    \/ \E item \in receipts : item.source \in Spools
+
+Admit(source, event) ==
     /\ mode = "open"
     /\ Len(queue) < MaxQueue
-    /\ e.kind = "start" \/ ~SpoolContainsStart(e.id)
-    /\ queue' = Append(queue, e)
-    /\ acknowledged' = acknowledged \cup {e}
-    /\ admitted' = admitted \cup {e}
-    /\ UNCHANGED <<mode, spool, ingestPending, starts, firstStart, ends,
-                   attempted, unlinked, crashed>>
+    /\ IF source = Live THEN TRUE ELSE event \in spools[source] /\ ~ReplayBusy
+    /\ LET item == Item(source, event) IN
+        /\ ~InQueue(item)
+        /\ item \notin receipts
+        /\ queue' = Append(queue, item)
+    /\ UNCHANGED <<mode, spools, receipts, start, firstStart, ending,
+                   pendingEnd, ack, unlinked, crashed>>
 
-Spool(e) ==
-    /\ Len(spool) < MaxSpool
-    /\ spool' = Append(spool, e)
-    /\ UNCHANGED <<mode, queue, ingestPending, starts, firstStart, ends,
-                   acknowledged, admitted, attempted, unlinked, crashed>>
+Spool(source, event) ==
+    /\ source \in Spools
+    /\ Cardinality(spools[source]) < 2
+    /\ spools' = [spools EXCEPT ![source] = @ \cup {event}]
+    /\ UNCHANGED <<mode, queue, receipts, start, firstStart, ending,
+                   pendingEnd, ack, unlinked, crashed>>
 
-EnqueueSpool ==
-    /\ mode = "open"
-    /\ spool # <<>>
-    /\ ~ingestPending
-    /\ Len(queue) < MaxQueue
-    /\ queue' = Append(queue, Head(spool))
-    /\ ingestPending' = TRUE
-    /\ admitted' = admitted \cup {Head(spool)}
-    /\ UNCHANGED <<mode, spool, starts, firstStart, ends,
-                   acknowledged, attempted, unlinked, crashed>>
-
-UnlinkSpool ==
-    /\ ingestPending
-    /\ spool' = Tail(spool)
-    /\ ingestPending' = FALSE
-    /\ unlinked' = unlinked \cup {Head(spool)}
-    /\ UNCHANGED <<mode, queue, starts, firstStart, ends,
-                   acknowledged, admitted, attempted, crashed>>
-
-Persist ==
+Commit ==
     /\ queue # <<>>
-    /\ LET e == Head(queue) IN
-        /\ starts' =
-            IF e.kind = "start" /\ starts[e.id] = None
-            THEN [starts EXCEPT ![e.id] = e.payload]
-            ELSE starts
-        /\ firstStart' =
-            IF e.kind = "start" /\ firstStart[e.id] = None
-            THEN [firstStart EXCEPT ![e.id] = e.payload]
-            ELSE firstStart
-        /\ ends' =
-            IF e.kind = "end" /\ starts[e.id] # None
-            THEN [ends EXCEPT ![e.id] = e.payload]
-            ELSE ends
-        /\ attempted' = attempted \cup {e}
+    /\ LET item == Head(queue)
+           begin == item.event \in Starts
+       IN
+        /\ start' = IF begin /\ start = None THEN item.event ELSE start
+        /\ firstStart' = IF begin /\ firstStart = None THEN item.event ELSE firstStart
+        /\ ending' = (ending \/ (begin /\ pendingEnd) \/ (~begin /\ start # None))
+        /\ pendingEnd' = IF begin THEN FALSE ELSE (pendingEnd \/ start = None)
+        /\ receipts' = receipts \cup {item}
     /\ queue' = Tail(queue)
-    /\ UNCHANGED <<mode, spool, ingestPending, acknowledged, admitted,
+    /\ UNCHANGED <<mode, spools, ack, unlinked, crashed>>
+
+FailedWrite ==
+    /\ queue # <<>>
+    /\ queue' = Tail(queue)
+    /\ UNCHANGED <<mode, spools, receipts, start, firstStart, ending,
+                   pendingEnd, ack, unlinked, crashed>>
+
+CanConfirm(item) == item \in receipts \/ (~Durable /\ InQueue(item))
+
+Ack(event) ==
+    /\ LET item == Item(Live, event) IN
+        /\ CanConfirm(item)
+        /\ receipts' = receipts \ {item}
+    /\ ack' = ack \cup {event}
+    /\ UNCHANGED <<mode, queue, spools, start, firstStart, ending, pendingEnd,
                    unlinked, crashed>>
 
-CloseIntake ==
+LoseAck(event) ==
+    /\ Item(Live, event) \in receipts
+    /\ receipts' = receipts \ {Item(Live, event)}
+    /\ UNCHANGED <<mode, queue, spools, start, firstStart, ending,
+                   pendingEnd, ack, unlinked, crashed>>
+
+Unlink(source, event) ==
+    /\ event \in spools[source]
+    /\ LET item == Item(source, event) IN
+        /\ CanConfirm(item)
+        /\ receipts' = receipts \ {item}
+    /\ spools' = [spools EXCEPT ![source] = @ \ {event}]
+    /\ unlinked' = unlinked \cup {event}
+    /\ UNCHANGED <<mode, queue, start, firstStart, ending, pendingEnd, ack, crashed>>
+
+Close ==
     /\ mode = "open"
     /\ mode' = "draining"
-    /\ UNCHANGED <<queue, spool, ingestPending, starts, firstStart, ends,
-                   acknowledged, admitted, attempted, unlinked, crashed>>
+    /\ UNCHANGED <<queue, spools, receipts, start, firstStart, ending,
+                   pendingEnd, ack, unlinked, crashed>>
 
-FinishDrain ==
+Stop ==
     /\ mode = "draining"
     /\ queue = <<>>
-    /\ ~ingestPending
     /\ mode' = "stopped"
-    /\ UNCHANGED <<queue, spool, ingestPending, starts, firstStart, ends,
-                   acknowledged, admitted, attempted, unlinked, crashed>>
+    /\ UNCHANGED <<queue, spools, receipts, start, firstStart, ending,
+                   pendingEnd, ack, unlinked, crashed>>
 
 Crash ==
     /\ mode \in {"open", "draining"}
@@ -104,36 +116,29 @@ Crash ==
     /\ mode' = "crashed"
     /\ crashed' = TRUE
     /\ queue' = <<>>
-    /\ ingestPending' = FALSE
-    /\ admitted' = {}
-    /\ attempted' = {}
-    /\ UNCHANGED <<spool, starts, firstStart, ends, acknowledged, unlinked>>
+    /\ receipts' = {}
+    /\ UNCHANGED <<spools, start, firstStart, ending, pendingEnd, ack, unlinked>>
 
 Restart ==
     /\ mode = "crashed"
     /\ mode' = "open"
-    /\ UNCHANGED <<queue, spool, ingestPending, starts, firstStart, ends,
-                   acknowledged, admitted, attempted, unlinked, crashed>>
+    /\ UNCHANGED <<queue, spools, receipts, start, firstStart, ending,
+                   pendingEnd, ack, unlinked, crashed>>
 
 Next ==
-    \/ \E e \in Events : Accept(e) \/ Spool(e)
-    \/ EnqueueSpool \/ UnlinkSpool \/ Persist \/ CloseIntake
-    \/ FinishDrain \/ Crash \/ Restart
+    \/ \E e \in Events :
+          Admit(Live, e) \/ Ack(e) \/ LoseAck(e)
+          \/ \E s \in Spools : Spool(s, e) \/ Admit(s, e) \/ Unlink(s, e)
+    \/ Commit \/ FailedWrite \/ Close \/ Stop \/ Crash \/ Restart
 
 Spec == Init /\ [][Next]_vars
 
-EndRequiresStart == \A id \in Ids : ends[id] # None => starts[id] # None
-ReplayPreservesFirstStart == starts = firstStart
-DrainAttemptsAllAdmitted == mode = "stopped" => admitted \subseteq attempted
+EndRequiresStart == ending => start # None
+ReplayPreservesFirstStart == start = firstStart
+CommittedPairIsComplete == pendingEnd => start = None /\ ~ending
+DrainEmptiesQueue == mode = "stopped" => queue = <<>>
 
-RecoverableStart(e) ==
-    \/ starts[e.id] # None
-    \/ \E i \in DOMAIN queue : queue[i] = e
-    \/ \E i \in DOMAIN spool : spool[i] = e
-
-AcknowledgedStartsSurvive ==
-    \A e \in acknowledged \cap Starts : RecoverableStart(e)
-
-UnlinkedStartsSurvive ==
-    \A e \in unlinked \cap Starts : RecoverableStart(e)
+Saved(e) == IF e = End THEN ending \/ pendingEnd ELSE start # None
+AcknowledgedSurvives == \A e \in ack : Saved(e)
+UnlinkedSurvives == \A e \in unlinked : Saved(e)
 =============================================================================

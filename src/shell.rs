@@ -718,6 +718,13 @@ _chevron_live_callback() {
         # pid: left set, the next teardown would `kill` whatever process
         # the kernel has since handed that number to.
         unset _chevron_live_fd _chevron_live_pid
+        (( _chevron_async_request_id++ ))
+        return
+    fi
+    # The helper queues this marker before events from a new connection.
+    # Start a fresh sample now, which supersedes an in-flight old render.
+    if [[ "$line" == RECONNECTED ]]; then
+        _chevron_live_render
         return
     fi
     # The subscriber filters PINGs out, so we should only see EVENT
@@ -791,6 +798,7 @@ _chevron_stop_live() {
         zle -F "$_chevron_live_fd" 2>/dev/null
         { exec {_chevron_live_fd}<&- } 2>/dev/null
         unset _chevron_live_fd
+        (( _chevron_async_request_id++ ))
     fi
     if [[ -n "${_chevron_live_pid:-}" ]]; then
         kill "$_chevron_live_pid" 2>/dev/null
@@ -815,7 +823,7 @@ _chevron_refresh_live() {
     # on the next cd. The substitution announces its own pid instead,
     # and execs so that pid is the subscriber's.
     zmodload -F zsh/system p:sysparams 2>/dev/null
-    exec {_chevron_live_fd}< <(print -r -- "${sysparams[pid]-}"; exec chevron subscribe "${args[@]}" 2>/dev/null)
+    exec {_chevron_live_fd}< <(print -r -- "${sysparams[pid]-}"; CHEVRON_SUBSCRIBE_RECONNECT=1 exec chevron subscribe "${args[@]}" 2>/dev/null)
     IFS= read -r -u $_chevron_live_fd _chevron_live_pid
     [[ "$_chevron_live_pid" == <-> ]] || unset _chevron_live_pid
     _chevron_live_cwd=$cwd

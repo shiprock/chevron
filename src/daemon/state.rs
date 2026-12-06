@@ -175,15 +175,11 @@ pub enum StateMsg {
     /// that workdir's cache entry. Sent by the notify watcher callback;
     /// also useful for hand-driven tests.
     FsEvent(Vec<PathBuf>),
-    /// Persist a command-started event. Fire-and-forget: the listener
-    /// ACKs the client as soon as the message lands on this channel.
-    /// Phase 1 of chevron-1yn; consumed by the SQLite-backed commands
-    /// table.
-    CmdStart(CmdStartEvent),
-    /// Persist a command-finished event by updating the existing row
-    /// keyed by `id`. Silent no-op if no matching row exists (e.g. the
-    /// daemon was restarted between start and end).
-    CmdEnd(CmdEndEvent),
+    /// Persist a lifecycle event and optionally notify its producer after commit.
+    Lifecycle {
+        event: LifecycleEvent,
+        committed: Option<Sender<bool>>,
+    },
     /// Register a Phase 3 subscriber. The actor adds it to the
     /// broadcast list and replies with its assigned id on `reply` so
     /// the listener can ACK back to the client only after the
@@ -198,6 +194,20 @@ pub enum StateMsg {
     Unsubscribe(u64),
     /// Stop the actor. Mainly for tests; production exits via signal.
     Shutdown,
+}
+
+pub enum LifecycleEvent {
+    Start(CmdStartEvent),
+    End(CmdEndEvent),
+}
+
+impl From<LifecycleEvent> for StateMsg {
+    fn from(event: LifecycleEvent) -> Self {
+        Self::Lifecycle {
+            event,
+            committed: None,
+        }
+    }
 }
 
 /// Internal state owned by the actor loop.
@@ -603,15 +613,11 @@ impl State {
             .retain(|path| path != &stale_workdir);
     }
 
-    fn record_cmd_start(&self, e: &CmdStartEvent) {
-        // INSERT OR IGNORE so a duplicate id (shouldn't happen with
-        // client-side ULIDs but worth guarding against) doesn't error
-        // out the actor. Logging an error here would write to stderr
-        // which the daemon redirects to /dev/null — silent on duplicate
-        // is the only reasonable behaviour.
-        let _ = self.db.execute(
-            "INSERT OR IGNORE INTO commands \
-             (id, session_id, hostname, cwd, cmd, started_at) \
+    fn record_cmd_start(&self, e: &CmdStartEvent) -> rusqlite::Result<bool> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO commands
+             (id, session_id, hostname, cwd, cmd, started_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
                 e.id,
@@ -621,36 +627,77 @@ impl State {
                 e.cmd,
                 e.started_at_ms,
             ],
-        );
+        )?;
+        let completed = tx.execute(
+            "UPDATE commands AS c SET
+                 finished_at = p.finished_at,
+                 duration_ms = p.duration_ms,
+                 exit_status = p.exit_status,
+                 output_bytes = COALESCE(p.output_bytes, c.output_bytes),
+                 output_truncated = COALESCE(p.output_truncated, c.output_truncated)
+             FROM pending_command_ends AS p WHERE c.id = ?1 AND p.id = c.id",
+            [&e.id],
+        )?;
+        tx.execute("DELETE FROM pending_command_ends WHERE id = ?1", [&e.id])?;
+        tx.commit()?;
+        Ok(completed != 0)
     }
 
-    fn record_cmd_end(&self, e: &CmdEndEvent) {
-        // UPDATE — silent no-op if no matching id (daemon restarted
-        // between start and end, or end arrived for an event we never
-        // saw). Phase 2's history query just won't see this row's
-        // completion fields; it's still in the table.
-        //
-        // output_bytes and output_truncated default to None on the
-        // wire when the command wasn't wrapped by `chevron capture`.
-        // COALESCE preserves prior values (in case CMD_END is replayed
-        // — currently never happens but the protocol allows it).
-        let _ = self.db.execute(
-            "UPDATE commands SET \
-                finished_at = ?2, \
-                duration_ms = ?3, \
-                exit_status = ?4, \
-                output_bytes = COALESCE(?5, output_bytes), \
-                output_truncated = COALESCE(?6, output_truncated) \
+    fn record_cmd_end(&self, e: &CmdEndEvent) -> rusqlite::Result<()> {
+        let params = rusqlite::params![
+            e.id,
+            e.finished_at_ms,
+            e.duration_ms,
+            e.exit_status,
+            e.output_bytes,
+            e.output_truncated.map(i64::from),
+        ];
+        let tx = self.db.unchecked_transaction()?;
+        let updated = tx.execute(
+            "UPDATE commands SET
+                finished_at = ?2,
+                duration_ms = ?3,
+                exit_status = ?4,
+                output_bytes = COALESCE(?5, output_bytes),
+                output_truncated = COALESCE(?6, output_truncated)
              WHERE id = ?1",
-            rusqlite::params![
-                e.id,
-                e.finished_at_ms,
-                e.duration_ms,
-                e.exit_status,
-                e.output_bytes,
-                e.output_truncated.map(i64::from),
-            ],
-        );
+            params,
+        )?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO pending_command_ends
+                     (id, finished_at, duration_ms, exit_status, output_bytes, output_truncated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                     finished_at = excluded.finished_at,
+                     duration_ms = excluded.duration_ms,
+                     exit_status = excluded.exit_status,
+                     output_bytes = COALESCE(excluded.output_bytes, output_bytes),
+                     output_truncated = COALESCE(excluded.output_truncated, output_truncated)",
+                params,
+            )?;
+        }
+        tx.commit()
+    }
+
+    fn persist_lifecycle(&mut self, event: &LifecycleEvent, committed: Option<Sender<bool>>) {
+        let (id, result) = match event {
+            LifecycleEvent::Start(e) => (&e.id, self.record_cmd_start(e)),
+            LifecycleEvent::End(e) => (&e.id, self.record_cmd_end(e).map(|()| true)),
+        };
+        if let Some(reply) = committed {
+            let _ = reply.send(result.is_ok());
+        }
+        if let Ok(true) = result {
+            // Subscribers use physical paths. An end received ahead of its
+            // start is broadcast again with its cwd when the start arrives.
+            let cwd = self.cmd_cwd(id).map(|p| p.canonicalize().unwrap_or(p));
+            self.broadcast(&EventPayload {
+                topic: "cmd".to_string(),
+                cwd,
+                id: Some(id.clone()),
+            });
+        }
     }
 
     /// Look up the cwd of a recorded command. Used when broadcasting
@@ -667,16 +714,11 @@ impl State {
             .map(PathBuf::from)
     }
 
-    /// Connection handlers ACK a lifecycle event once it is queued for
-    /// the actor; one that raced in behind `Shutdown` is already
-    /// promised to its client, so persist it rather than drop it with
-    /// the channel.
-    fn persist_queued_lifecycle(&self, rx: &Receiver<StateMsg>) {
+    /// Persist any lifecycle messages queued before the actor stopped.
+    fn persist_queued_lifecycle(&mut self, rx: &Receiver<StateMsg>) {
         while let Ok(msg) = rx.try_recv() {
-            match msg {
-                StateMsg::CmdStart(e) => self.record_cmd_start(&e),
-                StateMsg::CmdEnd(e) => self.record_cmd_end(&e),
-                _ => {}
+            if let StateMsg::Lifecycle { event, committed } = msg {
+                self.persist_lifecycle(&event, committed);
             }
         }
     }
@@ -895,26 +937,8 @@ fn run_inner(
             StateMsg::FsEvent(paths) => {
                 state.invalidate_for_event_paths(&paths);
             }
-            StateMsg::CmdStart(e) => state.record_cmd_start(&e),
-            StateMsg::CmdEnd(e) => {
-                // Persist first so the broadcast's cmd_cwd() lookup
-                // sees the row. CmdEnd-without-prior-CmdStart already
-                // no-ops in record_cmd_end; we still emit the event
-                // with the id (cwd will be None) so subscribers can
-                // act on the signal even if persistence races. The
-                // shell-prompt subscriber only cares about the signal
-                // itself anyway.
-                state.record_cmd_end(&e);
-                // The row holds the shell's logical `$PWD`; subscriber
-                // filters are canonical (like git events' workdirs), so
-                // resolve symlinks or a shell under a symlinked path
-                // never hears about its own directory's commands.
-                let cwd = state.cmd_cwd(&e.id).map(|p| p.canonicalize().unwrap_or(p));
-                state.broadcast(&EventPayload {
-                    topic: "cmd".to_string(),
-                    cwd,
-                    id: Some(e.id),
-                });
+            StateMsg::Lifecycle { event, committed } => {
+                state.persist_lifecycle(&event, committed);
             }
             StateMsg::Subscribe { subscriber, reply } => {
                 let id = state.add_subscriber(subscriber);
@@ -982,14 +1006,10 @@ pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>
     Ok((tx, handle))
 }
 
-/// Gate in front of the actor's queue for messages whose sender makes a
-/// promise about them: a lifecycle event is acknowledged to its client
-/// (which then does not spool it), a spool entry is unlinked. The queue
-/// itself cannot refuse — a send succeeds for as long as the receiver
-/// exists, which is some milliseconds longer than the actor reads from
-/// it — so events acknowledged while the daemon went down were recorded
-/// nowhere. Shutdown closes the gate first: whatever was accepted is
-/// then in the queue ahead of [`StateMsg::Shutdown`].
+/// Serializes lifecycle admission with graceful shutdown. Closing the
+/// gate waits for active senders, then the lifecycle layer enqueues the
+/// shutdown message. Live replies and spool deletion depend on a commit
+/// receipt from the actor.
 #[derive(Default)]
 pub struct Intake {
     closed: RwLock<bool>,
@@ -1125,6 +1145,15 @@ fn apply_schema(conn: &Connection) -> rusqlite::Result<()> {
             finished_at  INTEGER,
             duration_ms  INTEGER,
             exit_status  INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS pending_command_ends (
+            id TEXT PRIMARY KEY,
+            finished_at INTEGER NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            exit_status INTEGER NOT NULL,
+            output_bytes INTEGER,
+            output_truncated INTEGER
         );
 
         CREATE INDEX IF NOT EXISTS idx_commands_cwd          ON commands(cwd);
@@ -1537,8 +1566,10 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = open_db(tmp.path()).unwrap();
         let (tx, handle) = spawn(test_ttl(), db).unwrap();
-        tx.send(StateMsg::CmdStart(fixture_cmd_start("id-1")))
-            .unwrap();
+        tx.send(StateMsg::from(LifecycleEvent::Start(fixture_cmd_start(
+            "id-1",
+        ))))
+        .unwrap();
         drain(&tx, handle);
 
         let conn = Connection::open(tmp.path().join("commands.db")).unwrap();
@@ -1561,9 +1592,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = open_db(tmp.path()).unwrap();
         let (tx, handle) = spawn(test_ttl(), db).unwrap();
-        tx.send(StateMsg::CmdStart(fixture_cmd_start("id-2")))
+        tx.send(StateMsg::from(LifecycleEvent::Start(fixture_cmd_start(
+            "id-2",
+        ))))
+        .unwrap();
+        tx.send(StateMsg::from(LifecycleEvent::End(fixture_cmd_end("id-2"))))
             .unwrap();
-        tx.send(StateMsg::CmdEnd(fixture_cmd_end("id-2"))).unwrap();
         drain(&tx, handle);
 
         let conn = Connection::open(tmp.path().join("commands.db")).unwrap();
@@ -1580,33 +1614,43 @@ mod tests {
     }
 
     #[test]
-    fn cmd_end_without_start_is_silent_noop() {
-        // A CmdEnd referencing an unknown id (daemon restarted between
-        // start and end, or the start was opt-ed-out via leading space)
-        // must not error the actor or insert a partial row.
+    fn early_cmd_end_survives_restart_and_completes_the_later_start() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = open_db(tmp.path()).unwrap();
         let (tx, handle) = spawn(test_ttl(), db).unwrap();
-        tx.send(StateMsg::CmdEnd(fixture_cmd_end("orphan")))
+        let mut end = fixture_cmd_end("out-of-order");
+        end.output_bytes = Some(42);
+        tx.send(LifecycleEvent::End(end.clone()).into()).unwrap();
+        // A retry without capture metadata preserves the earlier capture.
+        end.output_bytes = None;
+        tx.send(LifecycleEvent::End(end.clone()).into()).unwrap();
+        drain(&tx, handle);
+
+        let db = open_db(tmp.path()).unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM commands", [], |row| row.get(0))
             .unwrap();
-        // The actor should still be alive for follow-up traffic.
-        tx.send(StateMsg::CmdStart(fixture_cmd_start("id-3")))
+        assert_eq!(count, 0, "an end alone cannot create a history row");
+        let (tx, handle) = spawn(test_ttl(), db).unwrap();
+        tx.send(LifecycleEvent::Start(fixture_cmd_start(&end.id)).into())
             .unwrap();
         drain(&tx, handle);
 
-        let conn = Connection::open(tmp.path().join("commands.db")).unwrap();
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM commands", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 1, "only the successful CmdStart should have a row");
-        let has_orphan: i64 = conn
+        let db = open_db(tmp.path()).unwrap();
+        let row = db
             .query_row(
-                "SELECT COUNT(*) FROM commands WHERE id = ?1",
-                ["orphan"],
-                |row| row.get(0),
+                "SELECT finished_at, output_bytes FROM commands WHERE id = ?1",
+                [&end.id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
             )
             .unwrap();
-        assert_eq!(has_orphan, 0);
+        assert_eq!(row, (end.finished_at_ms, 42));
+        let pending: i64 = db
+            .query_row("SELECT COUNT(*) FROM pending_command_ends", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 0);
     }
 
     #[test]
@@ -1617,11 +1661,14 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = open_db(tmp.path()).unwrap();
         let (tx, handle) = spawn(test_ttl(), db).unwrap();
-        tx.send(StateMsg::CmdStart(fixture_cmd_start("dup")))
-            .unwrap();
+        tx.send(StateMsg::from(LifecycleEvent::Start(fixture_cmd_start(
+            "dup",
+        ))))
+        .unwrap();
         let mut second = fixture_cmd_start("dup");
         second.cmd = "second insert wins? (no)".to_string();
-        tx.send(StateMsg::CmdStart(second)).unwrap();
+        tx.send(StateMsg::from(LifecycleEvent::Start(second)))
+            .unwrap();
         drain(&tx, handle);
 
         let conn = Connection::open(tmp.path().join("commands.db")).unwrap();
@@ -2088,12 +2135,15 @@ mod tests {
 
         let (tx, handle) = spawn_no_watcher(test_ttl(), open_memory_db().unwrap()).unwrap();
         let (events, _id) = subscribe(&tx);
-        tx.send(StateMsg::CmdStart(CmdStartEvent {
+        tx.send(StateMsg::from(LifecycleEvent::Start(CmdStartEvent {
             cwd: link,
             ..fixture_cmd_start("sym-1")
-        }))
+        })))
         .unwrap();
-        tx.send(StateMsg::CmdEnd(fixture_cmd_end("sym-1"))).unwrap();
+        tx.send(StateMsg::from(LifecycleEvent::End(fixture_cmd_end(
+            "sym-1",
+        ))))
+        .unwrap();
         let event = events.recv_timeout(Duration::from_secs(1)).unwrap();
         tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
@@ -2102,13 +2152,17 @@ mod tests {
 
     #[test]
     fn lifecycle_events_queued_behind_shutdown_are_still_persisted() {
-        let state = State::new(None, open_memory_db().unwrap());
+        let mut state = State::new(None, open_memory_db().unwrap());
         let (tx, rx) = mpsc::channel();
-        tx.send(StateMsg::CmdStart(fixture_cmd_start("late-1")))
-            .unwrap();
+        tx.send(StateMsg::from(LifecycleEvent::Start(fixture_cmd_start(
+            "late-1",
+        ))))
+        .unwrap();
         tx.send(StateMsg::Unsubscribe(7)).unwrap();
-        tx.send(StateMsg::CmdEnd(fixture_cmd_end("late-1")))
-            .unwrap();
+        tx.send(StateMsg::from(LifecycleEvent::End(fixture_cmd_end(
+            "late-1",
+        ))))
+        .unwrap();
         state.persist_queued_lifecycle(&rx);
         let finished: Option<i64> = state
             .db
@@ -2259,10 +2313,14 @@ mod tests {
 
         // Start then end a command; verify a cmd event lands with the
         // cwd we recorded at start.
-        tx.send(StateMsg::CmdStart(fixture_cmd_start("cmd-evt-1")))
-            .unwrap();
-        tx.send(StateMsg::CmdEnd(fixture_cmd_end("cmd-evt-1")))
-            .unwrap();
+        tx.send(StateMsg::from(LifecycleEvent::Start(fixture_cmd_start(
+            "cmd-evt-1",
+        ))))
+        .unwrap();
+        tx.send(StateMsg::from(LifecycleEvent::End(fixture_cmd_end(
+            "cmd-evt-1",
+        ))))
+        .unwrap();
 
         // Drain: the CmdStart triggers no broadcast; the CmdEnd does.
         let event = event_rx.recv_timeout(Duration::from_secs(1)).unwrap();

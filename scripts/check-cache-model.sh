@@ -18,26 +18,39 @@ check() {
 }
 
 counterexample() {
-    local model="$1" invariant="$2" result=0
-    cp "$model.cfg" "$invariant.cfg" || return
-    printf '\nINVARIANT %s\n' "$invariant" >> "$invariant.cfg" || return
-    check "$model" "$invariant" > "$invariant.log" 2>&1 || result=$?
-    cat "$invariant.log"
-    [[ "$result" -eq 12 ]] &&
-        grep -Fq "Error: Invariant $invariant is violated." "$invariant.log"
+    local model="$1" constant="$2" kind="$3" property="$4" result=0
+    local message="Error: Invariant $property is violated." expected=12
+    if [[ "$kind" == PROPERTY ]]; then
+        message="Error: Temporal property $property was violated."
+        expected=13
+    fi
+    awk -v constant="$constant" '
+        /^INVARIANTS?$|^PROPERTIES$/ { exit }
+        $1 == constant && $2 == "=" { $3 = "FALSE" }
+        { print }
+    ' "$model.cfg" > "$property.cfg" || return
+    printf '\n%s %s\n' "$kind" "$property" >> "$property.cfg" || return
+    check "$model" "$property" > "$property.log" 2>&1 || result=$?
+    cat "$property.log"
+    [[ "$result" -eq "$expected" ]] && grep -Fq "$message" "$property.log"
 }
 
 run_checks() {
     if [[ "${1:-}" == --counterexamples ]]; then
-        counterexample DaemonOwnership ReleasePreservesSuccessor &&
-            counterexample DaemonOwnership StopTargetsLockOwner &&
-            counterexample CommandHistory AcknowledgedStartsSurvive &&
-            counterexample CommandHistory UnlinkedStartsSurvive
+        counterexample DaemonOwnership Serialized INVARIANT ReleasePreservesSuccessor &&
+            counterexample DaemonOwnership SocketStop INVARIANT StopTargetsIntendedDaemon &&
+            counterexample CommandHistory Durable INVARIANT AcknowledgedSurvives &&
+            counterexample CommandHistory Durable INVARIANT UnlinkedSurvives &&
+            counterexample CacheProgress FairAdmission PROPERTY RetryingRefreshFinishes &&
+            counterexample LivePrompt GuardRender INVARIANT NoStalePaint
     else
         check GitCache GitCache &&
             check GitCache GitCacheEviction &&
+            check GitCache GitCacheBranchCycle &&
             check DaemonOwnership DaemonOwnership &&
-            check CommandHistory CommandHistory
+            check CommandHistory CommandHistory &&
+            check CacheProgress CacheProgress &&
+            check LivePrompt LivePrompt
     fi
 }
 

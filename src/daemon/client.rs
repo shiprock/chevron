@@ -75,7 +75,7 @@ pub fn try_query(cwd: &Path) -> Query {
 
 fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus> {
     let request = proto::Request::Status(cwd.to_path_buf());
-    match query_status(conn, &request, timeout, timeout, None)? {
+    match request_response(conn, &request, timeout, timeout, None)? {
         proto::Response::Status(status) => status,
         _ => None,
     }
@@ -108,7 +108,7 @@ pub(super) fn prompt_status(
         conn
     };
     let request = proto::Request::PromptStatus(cwd.to_path_buf());
-    match query_status(&conn, &request, query_timeout(), response_timeout, deadline) {
+    match request_response(&conn, &request, query_timeout(), response_timeout, deadline) {
         Some(proto::Response::Status(status)) => (status, PromptFreshness::Current),
         Some(proto::Response::Recent(status)) => (Some(status), PromptFreshness::Current),
         Some(proto::Response::Refreshing(Some(status))) => (Some(status), PromptFreshness::Stale),
@@ -142,7 +142,7 @@ fn branch_only(cwd: &Path) -> Option<RepoStatus> {
     Some(RepoStatus::branch_only(&repo))
 }
 
-fn query_status(
+fn request_response(
     conn: &UnixStream,
     request: &proto::Request,
     timeout: Duration,
@@ -168,15 +168,38 @@ fn query_status(
         _ => return None,
     }
 
-    // Status request.
+    // Use new wire opcodes so earlier daemons cannot acknowledge a history
+    // event before commit. Spool files keep the original interoperable format.
+    let mut encoded = proto::encode_request(request);
+    if let Some(opcode) = match request {
+        proto::Request::CmdStart(_) => Some("CMD_START"),
+        proto::Request::CmdEnd(_) => Some("CMD_END"),
+        _ => None,
+    } {
+        encoded.insert_str(opcode.len(), "_DURABLE");
+    }
     line.clear();
     conn.set_write_timeout(Some(time_left(timeout, deadline)?))
         .ok()?;
-    write_line(conn, &proto::encode_request(request)).ok()?;
+    write_line(conn, &encoded).ok()?;
     conn.set_read_timeout(Some(time_left(response_timeout, deadline)?))
         .ok()?;
     reader.read_line(&mut line).ok()?;
     proto::decode_response(&line).ok()
+}
+
+pub(super) fn request_shutdown(conn: &UnixStream, deadline: Instant) -> bool {
+    let timeout = Duration::from_secs(2);
+    matches!(
+        request_response(
+            conn,
+            &proto::Request::Shutdown,
+            timeout,
+            timeout,
+            Some(deadline)
+        ),
+        Some(proto::Response::Ack)
+    )
 }
 
 fn time_left(limit: Duration, deadline: Option<Instant>) -> Option<Duration> {
@@ -308,37 +331,10 @@ pub(crate) fn try_publish_event_with_timeout(req: &proto::Request, timeout: Dura
     let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
         return false;
     };
-    if conn.set_read_timeout(Some(timeout)).is_err()
-        || conn.set_write_timeout(Some(timeout)).is_err()
-    {
-        return false;
-    }
-    let mut reader = BufReader::new(&conn);
-    let mut line = String::new();
-    if write_line(
-        &conn,
-        &proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION)),
+    matches!(
+        request_response(&conn, req, timeout, timeout, None),
+        Some(proto::Response::Ack)
     )
-    .is_err()
-    {
-        return false;
-    }
-    if reader.read_line(&mut line).is_err() {
-        return false;
-    }
-    match proto::decode_response(&line) {
-        Ok(proto::Response::Hello(v)) if v == proto::PROTO_VERSION => {}
-        _ => return false,
-    }
-
-    line.clear();
-    if write_line(&conn, &proto::encode_request(req)).is_err() {
-        return false;
-    }
-    if reader.read_line(&mut line).is_err() {
-        return false;
-    }
-    matches!(proto::decode_response(&line), Ok(proto::Response::Ack))
 }
 
 /// Publish with the spool as a durability net: try the wire first (the

@@ -69,7 +69,7 @@ jobs:
         # --all-features so the non-default `host` feature (src/host.rs, the
         # Stage 2 compositor) is linted too; it is otherwise never checked.
         run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Check Git cache model
+      - name: Check daemon and prompt models
         if: runner.os == 'Linux'
         run: |
           jar="$RUNNER_TEMP/tla2tools.jar"

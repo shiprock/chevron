@@ -17,8 +17,10 @@
 //!   PROMPT_STATUS <path>
 //!   CMD_START id=<ulid> session=<ulid> host=<host> cwd=<path> started_at=<ms> cmd=<cmd>
 //!   CMD_END id=<ulid> finished_at=<ms> duration_ms=<u64> exit=<i32>
+//!   CMD_START_DURABLE and CMD_END_DURABLE (same fields)
 //!   SUBSCRIBE [cwd=<path>]
 //!   VERSION
+//!   SHUTDOWN
 //!   QUIT
 //!
 //! Responses (server → client):
@@ -43,6 +45,9 @@
 //! `BRANCH` carries the current branch with counts pending.
 //! `PENDING` is accepted from older daemons. `STATUS` retains
 //! its synchronous behavior for older clients and standalone queries.
+//! Updated clients use the durable history opcodes so an older daemon
+//! rejects them and the client falls back to its on-disk spool. Updated
+//! daemons wait for a `SQLite` commit before acknowledging either form.
 //!
 //! ## Connection states
 //!
@@ -197,6 +202,7 @@ pub enum Request {
     /// Query the running daemon's binary / proto / schema versions.
     /// Cheap one-shot; returns [`Response::Version`].
     Version,
+    Shutdown,
     Quit,
 }
 
@@ -211,8 +217,7 @@ pub enum Response {
     Branch(RepoStatus),
     /// A recently cached status that is being refreshed on its normal cadence.
     Recent(RepoStatus),
-    /// Generic acknowledgement for fire-and-forget messages
-    /// (`CMD_START`, `CMD_END`, `SUBSCRIBE`).
+    /// Acknowledgement of a committed history event, subscription, or shutdown request.
     Ack,
     /// Push-direction event line sent during subscriber-relay mode.
     Event(EventPayload),
@@ -265,6 +270,7 @@ pub fn encode_request(req: &Request) -> String {
         Request::CmdEnd(e) => encode_cmd_end(e),
         Request::Subscribe(s) => encode_subscribe(s),
         Request::Version => "VERSION".to_string(),
+        Request::Shutdown => "SHUTDOWN".to_string(),
         Request::Quit => "QUIT".to_string(),
     }
 }
@@ -464,8 +470,8 @@ pub fn decode_request(line: &str) -> Result<Request, ProtoError> {
                 Ok(Request::PromptStatus(path))
             }
         }
-        "CMD_START" => decode_cmd_start(rest).map(Request::CmdStart),
-        "CMD_END" => decode_cmd_end(rest).map(Request::CmdEnd),
+        "CMD_START" | "CMD_START_DURABLE" => decode_cmd_start(rest).map(Request::CmdStart),
+        "CMD_END" | "CMD_END_DURABLE" => decode_cmd_end(rest).map(Request::CmdEnd),
         "SUBSCRIBE" => decode_subscribe(rest).map(Request::Subscribe),
         "VERSION" => {
             if !rest.trim().is_empty() {
@@ -473,6 +479,7 @@ pub fn decode_request(line: &str) -> Result<Request, ProtoError> {
             }
             Ok(Request::Version)
         }
+        "SHUTDOWN" if rest.trim().is_empty() => Ok(Request::Shutdown),
         "QUIT" => {
             if !rest.trim().is_empty() {
                 return Err(ProtoError::Malformed("QUIT takes no arguments"));

@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 const SOCKET_FILE: &str = "chevrond.sock";
 const LOCK_FILE: &str = "chevrond.lock";
+const OWNERSHIP_LOCK_FILE: &str = "runtime-ownership.lock";
 const PID_FILE: &str = "chevrond.pid";
 const LOG_FILE: &str = "chevrond.log";
 pub const DB_FILE: &str = "commands.db";
@@ -108,6 +109,11 @@ pub fn socket_path() -> PathBuf {
 #[must_use]
 pub fn lock_path() -> PathBuf {
     socket_dir().join(LOCK_FILE)
+}
+
+/// Stable lock for socket and pidfile transitions across runtime cleanup.
+pub(super) fn ownership_lock_path() -> PathBuf {
+    state_dir().join(OWNERSHIP_LOCK_FILE)
 }
 
 /// Directory holding spooled lifecycle events awaiting a daemon (see
