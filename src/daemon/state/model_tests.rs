@@ -132,6 +132,33 @@ fn a_scan_from_before_eviction_does_not_resurrect_invalidated_counts() {
     assert_eq!(state.cache[&worktree].status, new.status());
 }
 
+#[test]
+fn a_tracked_scan_installs_after_unrelated_evictions() {
+    let mut state = State::new(None, open_memory_db().unwrap());
+    let quiet = PathBuf::from("/quiet");
+    let quiet_git = quiet.join(".git");
+    let began = Instant::now();
+    state.refreshing.insert(quiet.clone());
+    state.register_watch(&quiet_git, &quiet);
+    state.last_query.insert(quiet.clone(), began);
+
+    for id in 0..3 {
+        let other = PathBuf::from(format!("/other/{id}"));
+        state.register_watch(&other.join(".git"), &other);
+        state.last_query.insert(other.clone(), Instant::now());
+        state.evict_lru();
+        assert!(!state.last_query.contains_key(&other));
+    }
+
+    let status = RepoStatus {
+        branch: "main".into(),
+        untracked: 42,
+        ..RepoStatus::default()
+    };
+    state.finish_refresh(quiet.clone(), &quiet_git, began, Some(status.clone()));
+    assert_eq!(state.cache[&quiet].status, status);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 

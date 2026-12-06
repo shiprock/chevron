@@ -290,9 +290,9 @@ pub fn serve() -> io::Result<()> {
 
     // Events queued while no daemon was running — also by a chevron
     // from before the spool moved out of the runtime directory.
-    let _ = spool::ingest(&state_tx);
+    let _ = spool::ingest(&state_tx, &hooks.intake);
     if dir != state_dir {
-        let _ = spool::ingest_from(&dir.join(paths::SPOOL_DIR), &state_tx);
+        let _ = spool::ingest_from(&dir.join(paths::SPOOL_DIR), &state_tx, &hooks.intake);
     }
 
     spawn_watchdog(&hooks, state_tx.clone(), Arc::clone(&claim))?;
@@ -358,8 +358,7 @@ fn spawn_watchdog(
                     request_shutdown();
                     return;
                 }
-                // Keep the actor running until in-flight replay commits finish.
-                let _ = intake.while_open(|| spool::ingest(&state_tx));
+                let _ = spool::ingest(&state_tx, &intake);
                 if timeout.is_zero() {
                     continue;
                 }

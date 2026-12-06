@@ -111,6 +111,11 @@ struct GitRefresh {
     tx: Sender<StateMsg>,
 }
 
+struct ColdWaiter {
+    deadline: Instant,
+    reply: Sender<RepoStatus>,
+}
+
 impl CacheEntry {
     fn is_fresh(&self, now: Instant, ttl: Duration) -> bool {
         now.duration_since(self.computed_at) < ttl
@@ -152,6 +157,7 @@ pub enum StateMsg {
         detached: bool,
         reply: Sender<Response>,
         snapshot_ready: Sender<RepoStatus>,
+        deadline: Instant,
         tx: Sender<StateMsg>,
     },
     PromptRefreshDone {
@@ -178,7 +184,7 @@ pub enum StateMsg {
     /// Persist a lifecycle event and optionally notify its producer after commit.
     Lifecycle {
         event: LifecycleEvent,
-        committed: Option<Sender<bool>>,
+        committed: Option<Sender<HistoryWrite>>,
     },
     /// Register a Phase 3 subscriber. The actor adds it to the
     /// broadcast list and replies with its assigned id on `reply` so
@@ -201,6 +207,13 @@ pub enum LifecycleEvent {
     End(CmdEndEvent),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryWrite {
+    Committed,
+    Rejected,
+    Unavailable,
+}
+
 impl From<LifecycleEvent> for StateMsg {
     fn from(event: LifecycleEvent) -> Self {
         Self::Lifecycle {
@@ -217,7 +230,7 @@ struct State {
     refresh_queue: VecDeque<GitRefresh>,
     /// One entry for each queued or running worktree, including warm refreshes
     /// without a cold caller. This also deduplicates requests in constant time.
-    refresh_waiters: HashMap<PathBuf, Vec<Sender<RepoStatus>>>,
+    refresh_waiters: HashMap<PathBuf, Vec<ColdWaiter>>,
     /// `git_dir → workdir`. Keyed by gitdir so FS events (which arrive
     /// with paths inside the gitdir) can resolve back to the workdir.
     watches: HashMap<PathBuf, PathBuf>,
@@ -226,9 +239,9 @@ struct State {
     /// `workdir → last FS-event invalidation`. A status whose compute
     /// started before this is already outdated when it arrives.
     last_invalidated: HashMap<PathBuf, Instant>,
-    // Eviction forgets a worktree's invalidations and previous snapshot.
-    // A completion from before that point might belong to the evicted
-    // worktree. A single cutoff avoids retaining unbounded eviction records.
+    // Standalone scans are untracked. An eviction forgets the victim's
+    // invalidation history, so conservatively reject older standalone
+    // scans. The LRU excludes tracked refreshes from eviction.
     last_eviction: Option<Instant>,
     watcher: Option<RecommendedWatcher>,
     /// `SQLite` handle for the commands log (chevron-1yn Phase 1).
@@ -335,20 +348,18 @@ impl State {
         }
     }
 
-    fn queue_refresh(
-        &mut self,
-        mut refresh: GitRefresh,
-        snapshot_ready: Option<Sender<RepoStatus>>,
-    ) {
+    fn queue_refresh(&mut self, mut refresh: GitRefresh, snapshot_ready: Option<ColdWaiter>) {
         let (waiters, already_scheduled) = match self.refresh_waiters.entry(refresh.workdir.clone())
         {
             Entry::Occupied(entry) => (entry.into_mut(), true),
             Entry::Vacant(entry) => (entry.insert(Vec::new()), false),
         };
-        if let Some(sender) = snapshot_ready
-            && waiters.len() < MAX_COLD_WAITERS
-        {
-            waiters.push(sender);
+        if let Some(waiter) = snapshot_ready {
+            let now = Instant::now();
+            waiters.retain(|existing| existing.deadline > now);
+            if waiter.deadline > now && waiters.len() < MAX_COLD_WAITERS {
+                waiters.push(waiter);
+            }
         }
         if !already_scheduled {
             // Reserve a FIFO position even while every worker is busy.
@@ -415,7 +426,7 @@ impl State {
         computed_at: Instant,
         status: Option<RepoStatus>,
     ) {
-        self.refreshing.remove(&workdir);
+        let tracked = self.refreshing.remove(&workdir);
         let waiters = self.refresh_waiters.remove(&workdir);
         if let Some(status) = status {
             let now = Instant::now();
@@ -424,13 +435,19 @@ impl State {
                     || entry.status != status
                     || self.show_stale_marker(&workdir, entry, now)
             });
-            let installed = self.insert(&workdir, git_dir, status, computed_at);
+            // A tracked worktree retained its invalidation history for
+            // the entire scan. Evictions in other worktrees are irrelevant.
+            let installed = if tracked {
+                self.install_at(&workdir, git_dir, status, computed_at, now)
+            } else {
+                self.insert_at(&workdir, git_dir, status, computed_at, now)
+            };
             if installed
                 && let Some(waiters) = waiters
                 && let Some(entry) = self.cache.get(&workdir)
             {
-                for sender in waiters {
-                    let _ = sender.send(entry.status.clone());
+                for waiter in waiters.into_iter().filter(|waiter| waiter.deadline > now) {
+                    let _ = waiter.reply.send(entry.status.clone());
                 }
             }
             // Announce new, changed, or visibly stale results. If an
@@ -462,6 +479,17 @@ impl State {
         if self.last_eviction.is_some_and(|at| computed_at <= at) {
             return false;
         }
+        self.install_at(workdir, git_dir, status, computed_at, now)
+    }
+
+    fn install_at(
+        &mut self,
+        workdir: &Path,
+        git_dir: &Path,
+        status: RepoStatus,
+        computed_at: Instant,
+        now: Instant,
+    ) -> bool {
         self.last_query.insert(workdir.to_path_buf(), now);
         // Computes run off-thread, so results arrive out of order with
         // FS events and with each other. Keep only a result that is
@@ -695,13 +723,28 @@ impl State {
         tx.commit()
     }
 
-    fn persist_lifecycle(&mut self, event: &LifecycleEvent, committed: Option<Sender<bool>>) {
+    fn persist_lifecycle(
+        &mut self,
+        event: &LifecycleEvent,
+        committed: Option<Sender<HistoryWrite>>,
+    ) {
         let (id, result) = match event {
             LifecycleEvent::Start(e) => (&e.id, self.record_cmd_start(e)),
             LifecycleEvent::End(e) => (&e.id, self.record_cmd_end(e).map(|()| true)),
         };
         if let Some(reply) = committed {
-            let _ = reply.send(result.is_ok());
+            let outcome = match &result {
+                Ok(_) => HistoryWrite::Committed,
+                Err(rusqlite::Error::ToSqlConversionFailure(_)) => HistoryWrite::Rejected,
+                Err(error)
+                    if error.sqlite_error_code()
+                        == Some(rusqlite::ErrorCode::ConstraintViolation) =>
+                {
+                    HistoryWrite::Rejected
+                }
+                Err(_) => HistoryWrite::Unavailable,
+            };
+            let _ = reply.send(outcome);
         }
         if let Ok(true) = result {
             // Subscribers use physical paths. An end received ahead of its
@@ -913,12 +956,16 @@ fn run_inner(
                 detached,
                 reply,
                 snapshot_ready,
+                deadline,
                 tx,
             } => {
                 let status = state.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
                 let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
                 let snapshot_ready =
-                    matches!(status, Response::Refreshing(None)).then_some(snapshot_ready);
+                    matches!(status, Response::Refreshing(None)).then_some(ColdWaiter {
+                        deadline,
+                        reply: snapshot_ready,
+                    });
                 let _ = reply.send(status);
                 if refresh {
                     state.queue_refresh(
@@ -1033,13 +1080,8 @@ pub struct Intake {
 impl Intake {
     /// Queue `msg`. `false`: the actor will not see it.
     pub fn send(&self, tx: &Sender<StateMsg>, msg: StateMsg) -> bool {
-        self.while_open(|| tx.send(msg).is_ok()) == Some(true)
-    }
-
-    /// Run `f` unless the gate is closed; [`Intake::close`] waits for it.
-    pub fn while_open<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
         let closed = self.closed.read().unwrap_or_else(PoisonError::into_inner);
-        (!*closed).then(f)
+        !*closed && tx.send(msg).is_ok()
     }
 
     /// Close for good. Returns once no accepted message is still on
@@ -1310,7 +1352,10 @@ mod tests {
                     repo: Some(git2::Repository::open(tmp.path()).unwrap()),
                     tx: tx.clone(),
                 },
-                Some(reply),
+                Some(ColdWaiter {
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reply,
+                }),
             );
         }
         assert_eq!(state.refresh_queue.len(), 1);
@@ -1325,6 +1370,44 @@ mod tests {
         for receiver in receivers {
             assert_eq!(receiver.try_recv().unwrap(), status);
         }
+    }
+
+    #[test]
+    fn expired_cold_waiters_make_room_for_an_active_caller() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let workdir = tmp.path().to_path_buf();
+        let git_dir = repo.path().to_path_buf();
+        let expired = Instant::now();
+        let (tx, _rx) = mpsc::channel();
+        state.refreshing.insert(workdir.clone());
+        state.refresh_waiters.insert(
+            workdir.clone(),
+            (0..MAX_COLD_WAITERS)
+                .map(|_| ColdWaiter {
+                    deadline: expired,
+                    reply: mpsc::channel().0,
+                })
+                .collect(),
+        );
+        let (reply, result) = mpsc::channel();
+        state.queue_refresh(
+            GitRefresh {
+                workdir: workdir.clone(),
+                git_dir: git_dir.clone(),
+                repo: Some(repo),
+                tx,
+            },
+            Some(ColdWaiter {
+                deadline: expired + Duration::from_secs(5),
+                reply,
+            }),
+        );
+        assert_eq!(state.refresh_waiters[&workdir].len(), 1);
+        let status = fixture("main");
+        state.finish_refresh(workdir, &git_dir, Instant::now(), Some(status.clone()));
+        assert_eq!(result.try_recv().unwrap(), status);
     }
 
     #[test]
@@ -1367,7 +1450,14 @@ mod tests {
         let quiet = root.join("quiet");
         repo.worktree("quiet", &quiet, None).unwrap();
         let (waiter, result) = mpsc::channel();
-        offer(&mut state, &quiet, Some(waiter));
+        offer(
+            &mut state,
+            &quiet,
+            Some(ColdWaiter {
+                deadline: Instant::now() + Duration::from_secs(10),
+                reply: waiter,
+            }),
+        );
         assert_eq!(state.refresh_queue.len(), busy.len() + 1);
         assert!(state.refresh_queue.iter().all(|job| job.repo.is_none()));
 
@@ -1720,19 +1810,31 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0, "an end alone cannot create a history row");
         let (tx, handle) = spawn(test_ttl(), db).unwrap();
+        tx.send(LifecycleEvent::Start(fixture_cmd_start("other")).into())
+            .unwrap();
+        let mut other = fixture_cmd_end("other");
+        other.output_bytes = Some(17);
+        tx.send(LifecycleEvent::End(other.clone()).into()).unwrap();
         tx.send(LifecycleEvent::Start(fixture_cmd_start(&end.id)).into())
             .unwrap();
         drain(&tx, handle);
 
         let db = open_db(tmp.path()).unwrap();
-        let row = db
-            .query_row(
-                "SELECT finished_at, output_bytes FROM commands WHERE id = ?1",
-                [&end.id],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .unwrap();
-        assert_eq!(row, (end.finished_at_ms, 42));
+        let (tx, handle) = spawn(test_ttl(), db).unwrap();
+        tx.send(LifecycleEvent::End(end.clone()).into()).unwrap();
+        drain(&tx, handle);
+
+        let db = open_db(tmp.path()).unwrap();
+        for (event, bytes) in [(&end, 42), (&other, 17)] {
+            let row = db
+                .query_row(
+                    "SELECT finished_at, output_bytes FROM commands WHERE id = ?1",
+                    [&event.id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .unwrap();
+            assert_eq!(row, (event.finished_at_ms, bytes));
+        }
         let pending: i64 = db
             .query_row("SELECT COUNT(*) FROM pending_command_ends", [], |r| {
                 r.get(0)

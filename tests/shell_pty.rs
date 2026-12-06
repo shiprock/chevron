@@ -3734,9 +3734,10 @@ impl LiveFixture {
     /// replace the listener path. The old listener remains bound until the
     /// rename, so concurrent shell queries cannot auto-spawn a real daemon.
     /// The old accept thread is reaped when the test process exits.
-    fn restart_daemon(&mut self) {
+    fn restart_daemon(&mut self, while_offline: impl FnOnce(&std::path::Path)) {
         self.state_tx.send(StateMsg::Shutdown).unwrap();
         self.state_join.take().unwrap().join().unwrap();
+        while_offline(&self.home);
         let (state_tx, join) = Self::start_daemon(self.sockdir.path(), false);
         self.state_tx = state_tx;
         self.state_join = Some(join);
@@ -4178,8 +4179,7 @@ fn live_event_during_ps2_continuation_is_harmless() {
         });
 }
 
-/// chevron-ffu.5: the live prompt survives a daemon restart — a post-restart
-/// event still redraws, proving the helper reconnected (chevron-1mh).
+/// The reconnect marker refreshes an idle prompt after a daemon restart.
 #[test]
 #[ignore = "daemon-backed live-loop e2e; shake out in CI (chevron-ffu.5)"]
 #[cfg(feature = "daemon")]
@@ -4194,19 +4194,16 @@ fn live_prompt_survives_daemon_restart() {
         |s| lines(s).iter().any(|l| l.contains("before")),
     );
 
-    // Drop the daemon and bring a fresh one up on the same socket.
-    fx.restart_daemon();
-
-    // A post-restart event must still redraw — only possible if the helper
-    // reconnected. Use a cmd event (cwd=$HOME) so we don't depend on the new
-    // daemon re-registering the gitdir watch.
-    git_in(&fx.home, &["checkout", "-q", "-b", "afterrestart"]);
-    let home = fx.home.clone();
-    fx.drive_until(
-        || fx.fire_cmd_event(&home),
-        "redraw after the daemon restart (reconnect)",
-        |s| lines(s).iter().any(|l| l.contains("afterrestart")),
-    );
+    // Change the branch while the daemon is down. With watcher-free
+    // fixtures and no post-restart event, only the reconnect marker can
+    // refresh the prompt.
+    fx.restart_daemon(|home| git_in(home, &["checkout", "-q", "-b", "afterrestart"]));
+    fx.term
+        .wait_for("redraw on reconnect with no new event", |screen| {
+            lines(screen)
+                .iter()
+                .any(|line| line.contains("afterrestart"))
+        });
 }
 
 /// End-to-end proof that the dark-launched live prompt redraws on a

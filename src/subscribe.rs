@@ -35,8 +35,8 @@
 //! child lets us:
 //!
 //! - keep the shell init minimal (one `exec {fd}< <(...)` + `zle -F`)
-//! - filter PING noise out at the helper layer so the shell only
-//!   sees real EVENT lines
+//! - filter PING noise out at the helper layer so the shell sees
+//!   event hints and reconnect notifications
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -52,9 +52,8 @@ use crate::daemon::{paths, proto};
 /// quietly and let the shell run without live updates.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Maximum consecutive failed reconnect attempts (since the last
-/// successful subscription) before the helper gives up and exits, so a
-/// permanently-dead daemon doesn't pin the process forever.
+/// Maximum failed reconnect attempts for the standalone CLI. For a live
+/// shell, this is the backoff cap and the helper keeps retrying.
 const MAX_RECONNECT_ATTEMPTS: u32 = 10;
 
 /// How one connect → handshake → relay cycle ended.
@@ -99,12 +98,22 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     let shell = parent_id();
-    let notify_reconnect = std::env::var_os("CHEVRON_SUBSCRIBE_RECONNECT").is_some();
+    let shell_subscription = std::env::var_os("CHEVRON_SUBSCRIBE_RECONNECT").is_some()
+        && std::env::var_os("CHEVRON_NO_DAEMON").is_none();
     let mut ever_subscribed = false;
     let mut failed_attempts = 0u32;
     loop {
-        let outcome = connect_and_relay(spec.clone(), shell, notify_reconnect && ever_subscribed);
-        match next_action(&outcome, &mut ever_subscribed, &mut failed_attempts) {
+        if parent_id() != shell {
+            return 0;
+        }
+        let resumed = shell_subscription && (ever_subscribed || failed_attempts != 0);
+        let outcome = connect_and_relay(spec.clone(), shell, resumed);
+        match next_action(
+            &outcome,
+            &mut ever_subscribed,
+            &mut failed_attempts,
+            shell_subscription,
+        ) {
             Action::Exit(code) => {
                 if code == 2 {
                     eprintln!("chevron subscribe: daemon not running");
@@ -125,7 +134,12 @@ pub fn run(args: &[String]) -> i32 {
 /// daemon. `ever_subscribed` latches once a subscription succeeded;
 /// `failed_attempts` counts consecutive connect failures since the last
 /// success and is reset by a real disconnect.
-fn next_action(outcome: &Outcome, ever_subscribed: &mut bool, failed_attempts: &mut u32) -> Action {
+fn next_action(
+    outcome: &Outcome,
+    ever_subscribed: &mut bool,
+    failed_attempts: &mut u32,
+    shell_subscription: bool,
+) -> Action {
     match outcome {
         Outcome::ShellGone => Action::Exit(0),
         Outcome::Disconnected => {
@@ -136,12 +150,14 @@ fn next_action(outcome: &Outcome, ever_subscribed: &mut bool, failed_attempts: &
             Action::Reconnect(None)
         }
         Outcome::ConnectFailed => {
-            if !*ever_subscribed {
-                // No daemon at startup — preserve the historic contract
-                // (and the shell's graceful fallback) by exiting 2.
+            if !*ever_subscribed && !shell_subscription {
+                // Keep the standalone command's initial failure status.
                 return Action::Exit(2);
             }
-            *failed_attempts += 1;
+            *failed_attempts = failed_attempts.saturating_add(1);
+            if shell_subscription {
+                *failed_attempts = (*failed_attempts).min(MAX_RECONNECT_ATTEMPTS);
+            }
             match backoff_delay(*failed_attempts) {
                 Some(d) => Action::Reconnect(Some(d)),
                 None => Action::Exit(0),
@@ -435,10 +451,27 @@ mod tests {
     }
 
     #[test]
+    fn live_shell_keeps_retrying_past_the_cli_budget() {
+        let mut ever = false;
+        let mut fails = 0;
+        for _ in 0..(MAX_RECONNECT_ATTEMPTS * 2) {
+            assert!(matches!(
+                next_action(&Outcome::ConnectFailed, &mut ever, &mut fails, true),
+                Action::Reconnect(Some(_))
+            ));
+        }
+        assert_eq!(fails, MAX_RECONNECT_ATTEMPTS);
+        assert_eq!(
+            next_action(&Outcome::ConnectFailed, &mut ever, &mut fails, true),
+            Action::Reconnect(Some(Duration::from_secs(2)))
+        );
+    }
+
+    #[test]
     fn policy_shell_gone_exits_zero() {
         let (mut ever, mut fails) = (true, 3);
         assert_eq!(
-            next_action(&Outcome::ShellGone, &mut ever, &mut fails),
+            next_action(&Outcome::ShellGone, &mut ever, &mut fails, false),
             Action::Exit(0)
         );
     }
@@ -447,7 +480,7 @@ mod tests {
     fn policy_initial_connect_failure_exits_two() {
         let (mut ever, mut fails) = (false, 0);
         assert_eq!(
-            next_action(&Outcome::ConnectFailed, &mut ever, &mut fails),
+            next_action(&Outcome::ConnectFailed, &mut ever, &mut fails, false),
             Action::Exit(2)
         );
     }
@@ -456,7 +489,7 @@ mod tests {
     fn policy_disconnect_resets_budget_and_retries_now() {
         let (mut ever, mut fails) = (false, 5);
         assert_eq!(
-            next_action(&Outcome::Disconnected, &mut ever, &mut fails),
+            next_action(&Outcome::Disconnected, &mut ever, &mut fails, false),
             Action::Reconnect(None)
         );
         assert!(ever, "a disconnect implies we had subscribed");
@@ -469,13 +502,13 @@ mod tests {
         // Climbs through the whole backoff budget...
         for _ in 0..MAX_RECONNECT_ATTEMPTS {
             assert!(matches!(
-                next_action(&Outcome::ConnectFailed, &mut ever, &mut fails),
+                next_action(&Outcome::ConnectFailed, &mut ever, &mut fails, false),
                 Action::Reconnect(Some(_))
             ));
         }
         // ...then exits cleanly rather than pinning the process.
         assert_eq!(
-            next_action(&Outcome::ConnectFailed, &mut ever, &mut fails),
+            next_action(&Outcome::ConnectFailed, &mut ever, &mut fails, false),
             Action::Exit(0)
         );
     }

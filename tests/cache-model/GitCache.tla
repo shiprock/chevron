@@ -16,9 +16,9 @@ Symmetry == Permutations(Worktrees) \cup Permutations(Clients)
 
 Queued == {queue[i] : i \in 1..Len(queue)}
 Running == {w \in Worktrees : workers[w] # NoValue}
-Snapshot(w) == [worktree |-> w, branch |-> head[w], epoch |-> epoch[w],
+Snapshot(w, cutoff) == [worktree |-> w, branch |-> head[w], epoch |-> epoch[w],
                started |-> now, installEpoch |-> NoValue,
-               eviction |-> eviction, installEviction |-> NoValue]
+               eviction |-> cutoff, installEviction |-> NoValue]
 EmptyMap(domain) == [x \in domain |-> NoValue]
 
 Init ==
@@ -67,20 +67,20 @@ Start ==
     /\ open
     /\ Len(queue) > 0 /\ Cardinality(Running) < workerLimit
     /\ LET w == Head(queue)
-       IN workers' = [workers EXCEPT ![w] = Snapshot(w)]
+       IN workers' = [workers EXCEPT ![w] = Snapshot(w, NoValue)]
     /\ queue' = Tail(queue)
     /\ lastReplies' = {}
     /\ UNCHANGED <<now, head, epoch, cache, newest, standalone, waiting, open>>
 
 StartStandalone(w) ==
     /\ open /\ standalone = NoValue
-    /\ standalone' = Snapshot(w)
+    /\ standalone' = Snapshot(w, eviction)
     /\ lastReplies' = {}
     /\ UNCHANGED <<now, head, epoch, cache, newest, queue, workers, waiting, open>>
 
 CanInstall(w, snap) ==
     /\ snap.epoch = epoch[w]
-    /\ snap.eviction = eviction
+    /\ snap.eviction \in {NoValue, eviction}
     /\ IF cache[w] = NoValue THEN TRUE ELSE snap.started >= cache[w].started
 
 Install(w, snap, accepted) ==
@@ -193,7 +193,7 @@ NoInvalidatedInstall ==
 NoObsoleteInstall ==
     \A w \in Worktrees:
         IF cache[w] = NoValue THEN TRUE
-        ELSE cache[w].eviction = cache[w].installEviction
+        ELSE cache[w].eviction \in {NoValue, cache[w].installEviction}
 
 ReplySafety ==
     \A reply \in lastReplies:

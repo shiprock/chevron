@@ -11,7 +11,7 @@ configuration in `GitCache.cfg`.
 | `RefreshBounds` | A worktree has at most one queued or running refresh. The worker pool stays within its limit. |
 | `NoRegression` | A later completion cannot install a snapshot older than the last installed snapshot. |
 | `NoInvalidatedInstall` | A scan begun before an observed invalidation cannot install a snapshot. |
-| `NoObsoleteInstall` | A scan begun before an eviction cannot reinstall observations whose invalidation record was discarded. |
+| `NoObsoleteInstall` | A standalone scan begun before an eviction cannot reinstall observations whose invalidation record was discarded. |
 | `ReplySafety` | Counts belong to the requested worktree and branch. Fresh replies respect TTL and the observed invalidation. A cold full reply fits its deadline. |
 | `WaitersHaveWork` | Each pending prompt is backed by a queued or active refresh, and shutdown releases all pending prompts. |
 
@@ -32,7 +32,7 @@ delivery, sockets, and startup timing.
 | `Start`, `Finish` | `start_refreshes` takes the next queued worktree. `finish_refresh` installs an eligible completion and releases its waiters. |
 | `StartStandalone`, `FinishStandalone` | A synchronous `STATUS` handler computes on its own thread and submits `StateMsg::Insert` to the same cache actor. |
 | `Invalidate` | `invalidate_for_event_paths` advances the observed invalidation timestamp for a watched worktree. The model records that ordering as an epoch. |
-| `Evict` | `evict_lru` removes an entry and advances the cutoff for old completions. The model abstracts away how the victim is chosen. |
+| `Evict` | `evict_lru` excludes active background scans from eviction and advances the cutoff for untracked standalone completions. The model abstracts away how it chooses among eligible victims. |
 | `Tick`, `Expire` | The listener uses a monotonic clock and returns the branch when its cold request reaches the deadline. |
 | `Shutdown` | The actor stops accepting work and drops pending refresh senders. |
 
@@ -65,6 +65,19 @@ model. Even with workers finishing and the quiet repo retrying, the
 busy repos can claim every slot. The Rust regression queues 40 repos
 ahead of a linked worktree and resubmits each busy repo as it finishes.
 The linked worktree finishes before any of those retries.
+
+`EvictionProgress.tla` lets unrelated evictions continue indefinitely
+while a tracked scan runs. With worker and dispatch progress, its result
+eventually installs. With the old global cutoff applied to background
+scans, TLC can repeat an eviction between every start and finish. The
+Rust regression uses three unrelated evictions and checks that the
+tracked scan still installs. Standalone scans retain the conservative
+cutoff because they can outlive their worktree's watch.
+
+`ColdWaiters.tla` fills a scaled-down waiter list with two callers. Once
+an older caller times out, the next caller reclaims its slot and receives
+the result if the scan finishes before the new deadline. The Rust
+regression fills all 16 slots and verifies delivery to the new caller.
 
 ## Daemon ownership
 
@@ -112,6 +125,14 @@ a failed commit, an end replaying before its start, and preserved output
 metadata on a duplicate end. See the [client](../../src/daemon/client.rs),
 [spool](../../src/daemon/spool.rs), and [actor](../../src/daemon/state.rs).
 
+`SpoolProgress.tla` checks two command IDs, two restarts, duplicate
+completion without capture metadata, and a permanently rejected first
+entry. The two writable commands complete and retain their own capture
+metadata. Replay keeps a rejected file and continues through that pass.
+An unavailable database ends the pass, and the watcher checks the shutdown
+gate per admission. The Rust regressions exercise a rejected first entry
+and two commands with different capture metadata across restarts.
+
 ## Live prompt reconnect
 
 `LivePrompt.tla` explores two directories, a bounded event mailbox that can
@@ -128,14 +149,23 @@ time needed to detect the disconnect. The Rust shell regression delivers
 the old completion after the marker and before the new result to verify
 that it leaves the prompt alone.
 
+`RedrawDelivery.tla` models a full one-slot mailbox, coalesced hints, a
+debounced render, and an outage that can outlast the old retry budget.
+An older queued hint can redraw the final state because the render
+samples current status. After a daemon recovery, the shell helper keeps
+retrying and the reconnect marker triggers a redraw even with an empty
+mailbox. TLC checks eventual painting after the final change, assuming
+recovery and progress for event reads, retries, and renders. The PTY
+regression changes branches while the daemon is down and waits for a redraw
+with no post-restart event or keystroke.
+
 ## Running the checks
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs the seven passing configurations with TLC on Linux. The optional
-counterexample run relaxes one guard at a time and checks that TLC detects
-the four historical ownership and history failures, starvation under
-the former queue policy, and a stale redraw without its render guard.
+CI runs eleven passing configurations with TLC on Linux. The optional
+counterexample run restores one old behavior at a time and checks that
+TLC reproduces the expected failure.
 
 ```bash
 bash scripts/check-cache-model.sh /path/to/tla2tools.jar

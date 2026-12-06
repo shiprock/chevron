@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::state::{LifecycleEvent, StateMsg};
+use super::state::{HistoryWrite, Intake, LifecycleEvent, StateMsg};
 use super::{paths, proto};
 
 /// Upper bound on queued spool entries. With no daemon ever running
@@ -116,17 +116,18 @@ pub fn has_spooled_start(event_id: &str) -> bool {
 /// events dispatched.
 ///
 /// Keep each entry until the actor confirms its `SQLite` commit. A crash
-/// between commit and unlink can replay it safely. Drop malformed entries.
+/// between commit and unlink can replay it safely. Skip rejected entries for
+/// this pass, stop if the writer is unavailable, and drop malformed entries.
 #[must_use]
-pub fn ingest(state_tx: &Sender<StateMsg>) -> usize {
-    ingest_from(&paths::spool_dir(), state_tx)
+pub fn ingest(state_tx: &Sender<StateMsg>, intake: &Intake) -> usize {
+    ingest_from(&paths::spool_dir(), state_tx, intake)
 }
 
 /// [`ingest`] for a spool at `dir` — the daemon also empties the one a
 /// chevron from before the state directory left in the runtime
 /// directory.
 #[must_use]
-pub fn ingest_from(dir: &std::path::Path, state_tx: &Sender<StateMsg>) -> usize {
+pub fn ingest_from(dir: &std::path::Path, state_tx: &Sender<StateMsg>, intake: &Intake) -> usize {
     let mut sent = 0;
     for path in entries(dir) {
         let Ok(content) = fs::read_to_string(&path) else {
@@ -139,15 +140,19 @@ pub fn ingest_from(dir: &std::path::Path, state_tx: &Sender<StateMsg>) -> usize 
         };
         if let Some(event) = event {
             let (committed, result) = mpsc::channel();
-            if state_tx
-                .send(StateMsg::Lifecycle {
+            if !intake.send(
+                state_tx,
+                StateMsg::Lifecycle {
                     event,
                     committed: Some(committed),
-                })
-                .is_err()
-                || result.recv() != Ok(true)
-            {
+                },
+            ) {
                 return sent;
+            }
+            match result.recv() {
+                Ok(HistoryWrite::Committed) => {}
+                Ok(HistoryWrite::Rejected) => continue,
+                Ok(HistoryWrite::Unavailable) | Err(_) => return sent,
             }
             sent += 1;
         }
@@ -218,7 +223,7 @@ mod tests {
 
             let db = state::open_memory_db().unwrap();
             let (tx, join) = state::spawn_no_watcher(state::TTL, db).unwrap();
-            assert_eq!(ingest(&tx), 2);
+            assert_eq!(ingest(&tx, &Intake::default()), 2);
             tx.send(StateMsg::Shutdown).unwrap();
             join.join().unwrap();
 
@@ -231,25 +236,41 @@ mod tests {
 
     #[test]
     #[serial]
-    fn spool_survives_a_failed_commit_and_retries() {
+    fn a_failed_spool_entry_does_not_block_later_commands() {
         let tmp = TempDir::new().unwrap();
         with_spool_dir(tmp.path(), || {
             assert!(spool_event(&start_event("retry")));
+            let first = entries(&paths::spool_dir()).pop().unwrap();
+            fs::rename(
+                first,
+                paths::spool_dir().join("00000000000000000000-retry-begin-0.req"),
+            )
+            .unwrap();
+            assert!(spool_event(&start_event("succeeds")));
             let db = state::open_memory_db().unwrap();
             db.execute_batch(
                 "CREATE TRIGGER deny_start BEFORE INSERT ON commands
+                 WHEN NEW.id = 'retry'
                  BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
             )
             .unwrap();
             let (tx, join) = state::spawn_no_watcher(state::TTL, db).unwrap();
-            assert_eq!(ingest(&tx), 0);
-            assert_eq!(entries(&paths::spool_dir()).len(), 1);
+            assert_eq!(ingest(&tx, &Intake::default()), 1);
+            let remaining = entries(&paths::spool_dir());
+            assert_eq!(remaining.len(), 1);
+            assert!(
+                remaining[0]
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("-retry-")
+            );
             tx.send(StateMsg::Shutdown).unwrap();
             join.join().unwrap();
 
             let (tx, join) =
                 state::spawn_no_watcher(state::TTL, state::open_memory_db().unwrap()).unwrap();
-            assert_eq!(ingest(&tx), 1);
+            assert_eq!(ingest(&tx, &Intake::default()), 1);
             assert!(entries(&paths::spool_dir()).is_empty());
             tx.send(StateMsg::Shutdown).unwrap();
             join.join().unwrap();
@@ -320,7 +341,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("00000000-junk-start.req"), "NOT A REQUEST\n").unwrap();
             let (tx, _rx) = mpsc::channel();
-            assert_eq!(ingest(&tx), 0);
+            assert_eq!(ingest(&tx, &Intake::default()), 0);
             assert!(
                 entries(&dir).is_empty(),
                 "poison must be removed so it can't wedge the drain"
@@ -341,7 +362,7 @@ mod tests {
             )
             .unwrap();
             let (tx, _rx) = mpsc::channel();
-            assert_eq!(ingest(&tx), 0);
+            assert_eq!(ingest(&tx, &Intake::default()), 0);
             assert!(!has_spooled_start("id"));
         });
     }

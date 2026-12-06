@@ -27,6 +27,7 @@ counterexample() {
     awk -v constant="$constant" '
         /^INVARIANTS?$|^PROPERT(Y|IES)$/ { exit }
         $1 == constant && $2 == "=" { $3 = "FALSE" }
+        $1 == "CONSTANT" && $2 == constant && $3 == "=" { $4 = "FALSE" }
         { print }
     ' "$model.cfg" > "$property.cfg" || return
     printf '\n%s %s\n' "$kind" "$property" >> "$property.cfg" || return
@@ -42,7 +43,11 @@ run_checks() {
             counterexample CommandHistory Durable INVARIANT AcknowledgedSurvives &&
             counterexample CommandHistory Durable INVARIANT UnlinkedSurvives &&
             counterexample CacheProgress RememberOverflow PROPERTY RequestedRefreshFinishes &&
-            counterexample LivePrompt GuardRender INVARIANT NoStalePaint
+            counterexample LivePrompt GuardRender INVARIANT NoStalePaint &&
+            counterexample EvictionProgress LocalCutoff PROPERTY QuietSnapshotEventuallyInstalls &&
+            counterexample ColdWaiters ReclaimExpired PROPERTY NewCallerReceivesSnapshot &&
+            counterexample SpoolProgress SkipFailed PROPERTY LaterCommandsFinish &&
+            counterexample RedrawDelivery KeepRetrying PROPERTY FinalVersionEventuallyPaints
     else
         check GitCache GitCache &&
             check GitCache GitCacheEviction &&
@@ -50,7 +55,11 @@ run_checks() {
             check DaemonOwnership DaemonOwnership &&
             check CommandHistory CommandHistory &&
             check CacheProgress CacheProgress &&
-            check LivePrompt LivePrompt
+            check LivePrompt LivePrompt &&
+            check EvictionProgress EvictionProgress &&
+            check ColdWaiters ColdWaiters &&
+            check SpoolProgress SpoolProgress &&
+            check RedrawDelivery RedrawDelivery
     fi
 }
 

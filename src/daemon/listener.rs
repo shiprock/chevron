@@ -20,7 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use git2::Repository;
 
 use super::proto::{self, EventPayload, Request, Response};
-use super::state::{Intake, LifecycleEvent, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber};
+use super::state::{
+    HistoryWrite, Intake, LifecycleEvent, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber,
+};
 use crate::segments::git::RepoStatus;
 
 /// Per-message timeout on each connection. Generous because clients are
@@ -369,6 +371,7 @@ fn handle_prompt_status(cwd: &Path, state_tx: &Sender<StateMsg>, wait: Duration)
             detached: branch.detached,
             reply,
             snapshot_ready,
+            deadline,
             tx: state_tx.clone(),
         })
         .is_ok()
@@ -452,7 +455,7 @@ fn lifecycle_ack(state_tx: &Sender<StateMsg>, intake: &Intake, event: LifecycleE
     ) {
         return Response::Err("shutting down".into());
     }
-    if result.recv_timeout(CONN_TIMEOUT) == Ok(true) {
+    if result.recv_timeout(CONN_TIMEOUT) == Ok(HistoryWrite::Committed) {
         Response::Ack
     } else {
         Response::Err("history commit failed or timed out".into())
@@ -611,7 +614,7 @@ mod tests {
         client.send("HELLO 1");
         assert_eq!(client.recv(), "HELLO 1\n");
         let line = "CMD_START_DURABLE id=test session=s host=h cwd=/tmp started_at=1 cmd=ls";
-        for outcome in [false, true] {
+        for outcome in [HistoryWrite::Rejected, HistoryWrite::Committed] {
             client.send(line);
             let msg = rx.recv_timeout(Duration::from_secs(1)).unwrap();
             let StateMsg::Lifecycle {
@@ -628,7 +631,11 @@ mod tests {
             client.stream.set_nonblocking(false).unwrap();
             reply.send(outcome).unwrap();
             let response = client.recv();
-            assert_eq!(response.starts_with("ACK"), outcome, "{response}");
+            assert_eq!(
+                response.starts_with("ACK"),
+                outcome == HistoryWrite::Committed,
+                "{response}"
+            );
         }
         client.close();
         join.join().unwrap();
