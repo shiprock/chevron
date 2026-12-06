@@ -169,6 +169,35 @@ An unavailable database ends the pass, and the watcher checks the shutdown
 gate per admission. The Rust regressions exercise a rejected first entry
 and two commands with different capture metadata across restarts.
 
+### Bash history hooks
+
+`BashHistory.tla` explores up to three accepted lines with PS0 or legacy
+arming. It includes multiple DEBUG callbacks, an empty Enter, an existing
+`PROMPT_COMMAND` hook, and a subshell line with no DEBUG callback in the
+parent. It checks for one start per eligible line and one matching end
+with the command's exit status by the next prompt. The legacy path can
+miss a subshell-only line. The model covers successful publication and
+commands that return to a prompt.
+
+| Model transition | Bash transition |
+|---|---|
+| `Accept`, `Debug` | PS0 or the legacy tail arms `_chevron_preexec`. The first DEBUG callback consumes the arm and `_chevron_publish_start` reads the latest history entry. |
+| `Precmd` | `_chevron_precmd` publishes the end and clears its ID. With PS0, the DEBUG callback at `_chevron_precmd` can first publish the start for a subshell-only line. |
+| `OtherPromptHook`, `LateArm` | An existing prompt hook runs before `_chevron_late_arm`, so it cannot consume the next line's legacy arm. |
+
+The positive configuration assumes the hook can distinguish a suppressed
+leading-space repeat from a visible duplicate. The current Bash hook has
+the same observations for both under `HISTCONTROL=ignoreboth`. They leave
+the previous history entry in place and expose the same first command in
+`BASH_COMMAND`. Setting `DistinguishHiddenRepeats = FALSE` reproduces the
+current decision and violates `HiddenLinesStayOut`.
+
+The interactive Bash regression checks the two inputs in separate sessions
+with ordinary PS0 handling and with `promptvars` disabled. It reproduces
+the extra start on current code and stays ignored in the default suite
+until the hook is fixed. Run it directly with
+`cargo test --locked --lib bash_leading_space_repeat_is_not_recorded -- --ignored`.
+
 ### Legacy database migration
 
 `HistoryMigration.tla` checks that daemon startup retries legacy database

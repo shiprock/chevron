@@ -538,6 +538,32 @@ fn bash_leading_space_commands_are_not_recorded() {
     }
 }
 
+#[test]
+#[ignore = "known Bash history bug under HISTCONTROL=ignoreboth"]
+fn bash_leading_space_repeat_is_not_recorded() {
+    let mut failures = Vec::new();
+    for (bash, _) in bashes() {
+        for rc in ["", "shopt -u promptvars"] {
+            for (repeat, expected_count) in [("echo public", 2), (" echo public", 1)] {
+                let (_, _, log) = bash_session(
+                    &bash,
+                    rc,
+                    &format!("echo public\n{repeat}\n"),
+                    &[("HISTCONTROL", "ignoreboth")],
+                );
+                let commands = started(&log);
+                if commands.len() != expected_count || commands.iter().any(|&s| s != "echo public")
+                {
+                    failures.push(format!(
+                        "{bash} rc={rc:?} input={repeat:?} recorded {commands:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// `$EPOCHREALTIME` uses the locale's radix character; interpolating it
 /// into an awk program broke every prompt under a comma-decimal locale.
 /// `set -u` must not trip on the hooks' own state variables either.

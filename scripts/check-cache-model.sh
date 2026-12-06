@@ -57,6 +57,10 @@ run_checks() {
             counterexample HistoryMigration RetryFailedImport PROPERTY LegacyHistoryRecovers &&
             counterexample HistoryMigration KeepExistingTarget INVARIANT ExistingTargetRetained &&
             counterexample HistoryMigration VerifyBeforePublish INVARIANT NoPartialPublication &&
+            counterexample BashHistory ConsumeArm INVARIANT AtMostOneStart &&
+            counterexample BashHistory ArmAfterHooks INVARIANT EligibleLinesRecorded &&
+            counterexample BashHistory ClearPending INVARIANT EndsMatchStarts &&
+            counterexample BashHistory DistinguishHiddenRepeats INVARIANT HiddenLinesStayOut &&
             counterexample CacheProgress RememberOverflow PROPERTY RequestedRefreshFinishes &&
             counterexample LivePrompt GuardRender INVARIANT NoStalePaint &&
             counterexample LivePrompt GuardCollapse INVARIANT CollapseSurvivesCompletion &&
@@ -104,6 +108,7 @@ run_checks() {
             check HistoryPowerLoss HistoryPowerLoss &&
             check HistoryBatch HistoryBatch &&
             check HistoryMigration HistoryMigration &&
+            check BashHistory BashHistory &&
             check CacheProgress CacheProgress &&
             check LivePrompt LivePrompt &&
             check ZshTerminal ZshTerminal &&
