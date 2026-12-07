@@ -1641,6 +1641,180 @@ fn zero_daemon_timeout_override_does_not_disable_the_daemon() {
     assert!(!stdout.contains("not running"), "{stdout}");
 }
 
+#[test]
+fn foreground_prompt_enforces_deadline_on_fragmented_replies() {
+    use chevron::daemon::proto::{self, Request, Response};
+    use std::io::{BufRead as _, Write as _};
+    use std::time::Duration;
+
+    for fragment_hello in [false, true] {
+        for delay in [Duration::ZERO, Duration::from_millis(120)] {
+            let stdout = scripted_foreground_prompt(300, move |reader| {
+                assert!(matches!(
+                    proto::decode_request(&read_socket_line(reader)),
+                    Ok(Request::Hello(_))
+                ));
+                let hello = format!(
+                    "{}\n",
+                    proto::encode_response(&Response::Hello(proto::PROTO_VERSION))
+                );
+                if fragment_hello {
+                    if write_fragments(reader.get_mut(), &hello, delay).is_err() {
+                        return;
+                    }
+                } else {
+                    reader.get_mut().write_all(hello.as_bytes()).unwrap();
+                }
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    assert!(fragment_hello && !delay.is_zero());
+                    return;
+                }
+                assert!(matches!(
+                    proto::decode_request(&line),
+                    Ok(Request::PromptStatus(_))
+                ));
+                let delay = if fragment_hello {
+                    Duration::ZERO
+                } else {
+                    delay
+                };
+                let _ = write_fragments(reader.get_mut(), &daemon_prompt_reply(), delay);
+            });
+            let expected = if delay.is_zero() {
+                "daemon-reply"
+            } else {
+                "local-fallback"
+            };
+            assert!(
+                stdout.contains(expected),
+                "fragment_hello={fragment_hello} delay={delay:?}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn foreground_prompt_legacy_status_shares_the_original_deadline() {
+    use chevron::daemon::proto::{self, Request, Response};
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    for old_peer_delay in [Duration::ZERO, Duration::from_millis(300)] {
+        let stdout = scripted_foreground_prompt(600, move |reader| {
+            assert!(matches!(
+                proto::decode_request(&read_socket_line(reader)),
+                Ok(Request::Hello(_))
+            ));
+            writeln!(reader.get_mut(), "HELLO {}", proto::PROTO_VERSION).unwrap();
+            assert!(matches!(
+                proto::decode_request(&read_socket_line(reader)),
+                Ok(Request::PromptStatus(_))
+            ));
+            std::thread::sleep(old_peer_delay);
+            let unsupported = proto::encode_response(&Response::Err("malformed request".into()));
+            writeln!(reader.get_mut(), "{unsupported}").unwrap();
+            assert!(matches!(
+                proto::decode_request(&read_socket_line(reader)),
+                Ok(Request::Status(_))
+            ));
+            if !old_peer_delay.is_zero() {
+                std::thread::sleep(Duration::from_millis(450));
+            }
+            let _ = reader.get_mut().write_all(daemon_prompt_reply().as_bytes());
+        });
+        let expected = if old_peer_delay.is_zero() {
+            "daemon-reply"
+        } else {
+            "local-fallback"
+        };
+        assert!(
+            stdout.contains(expected),
+            "old_peer_delay={old_peer_delay:?}: {stdout}"
+        );
+    }
+}
+
+fn scripted_foreground_prompt(
+    timeout_ms: u64,
+    serve: impl FnOnce(&mut std::io::BufReader<std::os::unix::net::UnixStream>) + Send + 'static,
+) -> String {
+    use std::io::{BufReader, ErrorKind};
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let repo_dir = TempDir::new().unwrap();
+    init_repo(repo_dir.path());
+    let repo = Repository::open(repo_dir.path()).unwrap();
+    let commit = repo.head().unwrap().peel_to_commit().unwrap();
+    repo.branch("local-fallback", &commit, false).unwrap();
+    repo.set_head("refs/heads/local-fallback").unwrap();
+
+    let socket_dir = TempDir::new().unwrap();
+    let listener = UnixListener::bind(socket_dir.path().join("chevrond.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut conn = None;
+        wait_until("the foreground prompt to connect", 3, || {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    conn = Some(stream);
+                    true
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+                Err(err) => panic!("scripted daemon accept failed: {err}"),
+            }
+        });
+        let conn = conn.unwrap();
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        serve(&mut BufReader::new(conn));
+    });
+
+    let out = cmd()
+        .arg("prompt")
+        .current_dir(repo_dir.path())
+        .env("CHEVRON_SOCKET_DIR", socket_dir.path())
+        .env("CHEVRON_CONFIG", repo_dir.path().join("absent.toml"))
+        .env("CHEVRON_DAEMON_TIMEOUT_MS", timeout_ms.to_string())
+        .env_remove("CHEVRON_NO_DAEMON")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn read_socket_line(reader: &mut impl std::io::BufRead) -> String {
+    let mut line = String::new();
+    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+    line
+}
+
+fn daemon_prompt_reply() -> String {
+    use chevron::daemon::proto::{self, Response};
+    use chevron::segments::git::RepoStatus;
+    let line = proto::encode_response(&Response::Status(Some(RepoStatus {
+        branch: "daemon-reply".into(),
+        ..RepoStatus::default()
+    })));
+    format!("{line}\n")
+}
+
+fn write_fragments(
+    writer: &mut impl std::io::Write,
+    line: &str,
+    delay: std::time::Duration,
+) -> std::io::Result<()> {
+    for (index, chunk) in line.as_bytes().chunks(line.len().div_ceil(5)).enumerate() {
+        if index > 0 {
+            std::thread::sleep(delay);
+        }
+        writer.write_all(chunk)?;
+    }
+    Ok(())
+}
+
 /// An acknowledged event is a recorded event: the client spools only
 /// what was NOT acknowledged. Yet the daemon went on acknowledging while
 /// it shut down — the queue behind the acknowledgement accepts sends

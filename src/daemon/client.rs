@@ -1,11 +1,10 @@
 //! Daemon client — try to query a running chevrond, and self-bootstrap
 //! the daemon on miss so subsequent prompts hit a warm cache.
 //!
-//! Any error path — daemon not running, slow reply, malformed response —
-//! returns `None`. Callers then fall back to inline `RepoStatus::compute`,
-//! so the daemon is always purely additive.
+//! Foreground prompts can fall back to the local branch when the daemon
+//! cannot answer in time. Standalone status queries can compute inline.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -113,10 +112,6 @@ pub(super) fn prompt_status(
         Some(proto::Response::Recent(status)) => (Some(status), PromptFreshness::Current),
         Some(proto::Response::Refreshing(Some(status))) => (Some(status), PromptFreshness::Stale),
         Some(proto::Response::Branch(status)) => (Some(status), PromptFreshness::BranchOnly),
-        // A daemon from before PROMPT_STATUS still understands STATUS.
-        Some(proto::Response::Err(reason)) if reason == "malformed request" => {
-            (super::status_for_cwd(cwd), PromptFreshness::Current)
-        }
         _ => (
             first_branch.or_else(|| branch_only(cwd)),
             PromptFreshness::BranchOnly,
@@ -149,22 +144,15 @@ fn request_response(
     response_timeout: Duration,
     deadline: Option<Instant>,
 ) -> Option<proto::Response> {
-    let mut reader = BufReader::new(conn);
-    let mut line = String::new();
-
-    // HELLO handshake.
-    conn.set_write_timeout(Some(time_left(timeout, deadline)?))
-        .ok()?;
-    write_line(
+    let mut reader = BufReader::new(RequestSocket {
         conn,
-        &proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION)),
-    )
-    .ok()?;
-    conn.set_read_timeout(Some(time_left(timeout, deadline)?))
-        .ok()?;
-    reader.read_line(&mut line).ok()?;
-    match proto::decode_response(&line).ok()? {
-        proto::Response::Hello(v) if v == proto::PROTO_VERSION => {}
+        deadline,
+        read_timeout: timeout,
+        write_timeout: timeout,
+    });
+    let hello = proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION));
+    match exchange(&mut reader, &hello)? {
+        proto::Response::Hello(v) if v == proto::PROTO_VERSION => (),
         _ => return None,
     }
 
@@ -178,14 +166,66 @@ fn request_response(
     } {
         encoded.insert_str(opcode.len(), "_DURABLE");
     }
-    line.clear();
-    conn.set_write_timeout(Some(time_left(timeout, deadline)?))
-        .ok()?;
-    write_line(conn, &encoded).ok()?;
-    conn.set_read_timeout(Some(time_left(response_timeout, deadline)?))
-        .ok()?;
+    reader.get_mut().read_timeout = response_timeout;
+    let response = exchange(&mut reader, &encoded)?;
+    if let (proto::Request::PromptStatus(cwd), proto::Response::Err(reason)) = (request, &response)
+        && reason == "malformed request"
+    {
+        // Older daemons accept STATUS on the established connection.
+        // Keep the time already spent on startup and the first exchange.
+        let legacy = proto::encode_request(&proto::Request::Status(cwd.clone()));
+        return match exchange(&mut reader, &legacy)? {
+            status @ proto::Response::Status(Some(_)) => Some(status),
+            _ => None,
+        };
+    }
+    Some(response)
+}
+
+fn exchange(reader: &mut BufReader<RequestSocket<'_>>, request: &str) -> Option<proto::Response> {
+    let mut line = String::new();
+    write_line(reader.get_mut(), request).ok()?;
     reader.read_line(&mut line).ok()?;
+    if !line.ends_with('\n')
+        || reader
+            .get_ref()
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        return None;
+    }
     proto::decode_response(&line).ok()
+}
+
+/// Apply the remaining request deadline on each syscall. A socket timeout
+/// set once before `read_line` or `write_all` applies separately to every syscall.
+struct RequestSocket<'a> {
+    conn: &'a UnixStream,
+    deadline: Option<Instant>,
+    read_timeout: Duration,
+    write_timeout: Duration,
+}
+
+impl Read for RequestSocket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining =
+            time_left(self.read_timeout, self.deadline).ok_or(io::ErrorKind::TimedOut)?;
+        self.conn.set_read_timeout(Some(remaining))?;
+        self.conn.read(buf)
+    }
+}
+
+impl Write for RequestSocket<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let remaining =
+            time_left(self.write_timeout, self.deadline).ok_or(io::ErrorKind::TimedOut)?;
+        self.conn.set_write_timeout(Some(remaining))?;
+        self.conn.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.conn.flush()
+    }
 }
 
 pub(super) fn request_shutdown(conn: &UnixStream, deadline: Instant) -> bool {
@@ -209,11 +249,11 @@ fn time_left(limit: Duration, deadline: Option<Instant>) -> Option<Duration> {
     (!remaining.is_zero()).then_some(remaining)
 }
 
-fn write_line(mut conn: &UnixStream, line: &str) -> std::io::Result<()> {
+fn write_line(mut writer: impl Write, line: &str) -> io::Result<()> {
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line);
     buf.push('\n');
-    conn.write_all(buf.as_bytes())
+    writer.write_all(buf.as_bytes())
 }
 
 /// Ask the running daemon for its binary / proto / schema versions.

@@ -64,3 +64,5 @@ SpoolReservations ReserveAtStart INVARIANT ReservedUntilEndOrLease
 SpoolReservations PreserveOnRestart INVARIANT ReservedUntilEndOrLease
 SpoolReservations ConsumeSlot INVARIANT ProtectedEndFits
 SpoolReservations ReapExpired PROPERTY AbandonedSlotsExpire
+ForegroundPrompt KeepFragmentDeadline INVARIANT ReplyFitsBudget
+ForegroundPrompt KeepLegacyDeadline INVARIANT ReplyFitsBudget

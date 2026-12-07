@@ -1,0 +1,73 @@
+---- MODULE ForegroundPrompt ----
+EXTENDS Naturals
+
+CONSTANTS Budget, KeepFragmentDeadline, KeepLegacyDeadline
+VARIABLES clock, cutoff, phase, fragments, outcome
+vars == <<clock, cutoff, phase, fragments, outcome>>
+
+Reading == {"hello", "prompt-status", "legacy-status"}
+Init ==
+    /\ clock = 0 /\ cutoff = Budget /\ phase = "socket"
+    /\ fragments = 0 /\ outcome = "pending"
+
+\* An absent socket triggers startup once, then the client waits for a listener.
+StartDaemon ==
+    /\ phase = "socket" /\ clock < cutoff
+    /\ phase' = "startup"
+    /\ UNCHANGED <<clock, cutoff, fragments, outcome>>
+
+Connect ==
+    /\ phase \in {"socket", "startup"} /\ clock < cutoff
+    /\ phase' = "hello"
+    /\ UNCHANGED <<clock, cutoff, fragments, outcome>>
+
+\* A fragment arrives before the current read would time out, without a
+\* newline. The original client only set the read timeout once per line.
+ReadFragment ==
+    /\ phase \in Reading /\ clock < cutoff /\ fragments < 2
+    /\ fragments' = fragments + 1
+    /\ cutoff' = IF KeepFragmentDeadline THEN cutoff ELSE clock + Budget
+    /\ UNCHANGED <<clock, phase, outcome>>
+
+FinishHello ==
+    /\ phase = "hello" /\ clock < cutoff
+    /\ phase' = "prompt-status" /\ fragments' = 0
+    /\ UNCHANGED <<clock, cutoff, outcome>>
+
+RejectHello ==
+    /\ phase = "hello" /\ clock < cutoff
+    /\ phase' = "done" /\ outcome' = "local-branch"
+    /\ UNCHANGED <<clock, cutoff, fragments>>
+
+UseLegacyStatus ==
+    /\ phase = "prompt-status" /\ clock < cutoff
+    /\ phase' = "legacy-status" /\ fragments' = 0
+    /\ cutoff' = IF KeepLegacyDeadline THEN cutoff ELSE clock + Budget
+    /\ UNCHANGED <<clock, outcome>>
+
+FinishStatus ==
+    /\ phase \in {"prompt-status", "legacy-status"} /\ clock < cutoff
+    /\ phase' = "done"
+    /\ outcome' \in IF phase = "legacy-status" THEN {"full", "local-branch"}
+                      ELSE {"full", "stale", "remote-branch", "local-branch"}
+    /\ UNCHANGED <<clock, cutoff, fragments>>
+
+Tick ==
+    /\ phase # "done" /\ clock < cutoff
+    /\ clock' = clock + 1
+    /\ UNCHANGED <<cutoff, phase, fragments, outcome>>
+
+Expire ==
+    /\ phase # "done" /\ clock = cutoff
+    /\ phase' = "done" /\ outcome' = "local-branch"
+    /\ UNCHANGED <<clock, cutoff, fragments>>
+
+Next ==
+    \/ StartDaemon \/ Connect \/ ReadFragment \/ FinishHello \/ RejectHello
+    \/ UseLegacyStatus \/ FinishStatus \/ Tick \/ Expire
+Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(Expire)
+
+Completes == <> (phase = "done")
+ReplyFitsBudget == outcome \in {"full", "stale", "remote-branch"} => clock < Budget
+FallbackKeepsBranch == phase = "done" /\ clock >= Budget => outcome = "local-branch"
+====

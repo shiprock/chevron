@@ -375,6 +375,26 @@ recovery and progress for event reads, retries, and renders. The PTY
 regression changes branches while the daemon is down and waits for a redraw
 with no post-restart event or keystroke.
 
+## Foreground Git prompt startup
+
+`ForegroundPrompt.tla` starts before a daemon socket is available. It
+explores connecting immediately or waiting for startup, the HELLO handshake,
+and either `PROMPT_STATUS` or the older `STATUS` request on the same
+connection. It models fragmented replies and checks that a foreground
+prompt in a worktree eventually returns, that daemon replies fit the
+original transport budget, and that expiration leaves the local branch
+available. `PromptDeadline.tla` covers the daemon's separate wait after a
+request reaches the actor.
+
+Disabling `KeepFragmentDeadline` lets partial replies extend the budget.
+Disabling `KeepLegacyDeadline` starts a new budget after the old daemon
+rejects `PROMPT_STATUS`. The [client](../../src/daemon/client.rs) reapplies
+the remaining timeout on each socket read or write and retains the same
+deadline for the compatibility request. CLI regressions exercise fragmented
+HELLO and status replies, plus timely and late legacy status replies.
+The model assumes local Git branch discovery and individual socket connects
+return promptly. It abstracts process startup, OS scheduling, and rendering.
+
 ## Idle Git changes, scan identity, and overload
 
 | Model | What it checks | Rust correspondence |
