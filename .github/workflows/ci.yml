@@ -69,7 +69,7 @@ jobs:
         # --all-features so the non-default `host` feature (src/host.rs, the
         # Stage 2 compositor) is linted too; it is otherwise never checked.
         run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Check daemon and prompt models
+      - name: Check TLA+ models and expected counterexamples
         if: runner.os == 'Linux'
         run: |
           jar="$RUNNER_TEMP/tla2tools.jar"
@@ -78,7 +78,8 @@ jobs:
             --output "$jar"
           echo "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  $jar" \
             | sha256sum --check
-          bash scripts/check-cache-model.sh "$jar"
+          bash scripts/check-tla.sh "$jar"
+          bash scripts/check-tla.sh "$jar" --counterexamples
 
   # Unit + integration tests on both target platforms.
   test:

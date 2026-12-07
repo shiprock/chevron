@@ -1,4 +1,8 @@
-# Daemon verification
+# TLA+ verification
+
+This directory contains Chevron's daemon, history, and shell models. Each
+section describes the modeled behavior, the implementation it corresponds
+to, and the assumptions that bound the checks.
 
 ## Git cache
 
@@ -511,15 +515,42 @@ after registration. Disabling the generation check produces a counterexample.
 
 Run the checker with Java and the official
 [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
-CI runs twenty-six passing configurations with TLC on Linux. The optional
-counterexample run restores one old behavior at a time and checks that
-TLC reproduces the expected failure.
+The runner discovers every checked-in `.cfg` in this directory. Name a
+configuration `Module.cfg` or `Module.variant.cfg` to select `Module.tla`.
+Pass configuration names without `.cfg` to check a subset. CI runs all
+passing configurations and the cases in [counterexamples.txt](counterexamples.txt)
+on Linux. Each counterexample disables a guard and must fail the named
+property with TLC's expected exit status.
 
 ```bash
-bash scripts/check-cache-model.sh /path/to/tla2tools.jar
-bash scripts/check-cache-model.sh /path/to/tla2tools.jar --counterexamples
+bash scripts/check-tla.sh /path/to/tla2tools.jar
+bash scripts/check-tla.sh /path/to/tla2tools.jar GitCache.eviction ZshCursorCycles
+bash scripts/check-tla.sh /path/to/tla2tools.jar --counterexamples
 cargo test --locked --lib git_cache_matches_reference_over_message_orderings
 ```
+
+### Model coverage
+
+```bash
+bash scripts/check-tla.sh /path/to/tla2tools.jar --coverage BashHistory ZshCursorCycles
+```
+
+TLC reports how often actions and expressions contribute to state
+generation. For example, the `FinishSweep` row shows whether the
+`ZshCursorCycles` configuration exercised the drain transition. A zero
+action count calls for checking the constants and guards that make the
+action reachable. Counts describe the state space of that particular
+configuration, so use them alongside the model's assumptions and the
+properties it checks. [TLC coverage documentation](https://lamport.azurewebsites.net/tla/book-01-08-21.pdf#page=268)
+
+For a specific scenario, use a configuration that reaches it and an
+expected counterexample that fails when its guard is disabled. This
+checks that the relevant invariant or liveness property can detect the
+regression. Use a Rust or PTY regression to check the corresponding
+implementation. CI keeps the ordinary runs free of coverage instrumentation
+because collecting counts adds overhead.
+
+### Implementation checks
 
 The Rust property test exercises the production actor's cache transitions
 against an independent reference model. It uses a virtual clock and generates

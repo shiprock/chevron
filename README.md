@@ -283,6 +283,7 @@ The fixture disables shell history, live repaint, and transient prompts to
 isolate foreground rendering. Compare these timings alongside the function
 benchmarks in `cargo bench --bench segments`.
 
-The [daemon verification tests](tests/cache-model/README.md) use TLC to check
-Git caching, daemon ownership, command history, and live prompt reconnects.
-Proptest exercises the Rust cache transitions against a reference model.
+The [TLA+ verification suite](tests/tla/README.md) checks Git caching,
+daemon ownership, command history, and shell prompt behavior. The guide
+shows how to run selected models and inspect TLC action coverage. Proptest
+exercises the Rust cache transitions against a reference model.

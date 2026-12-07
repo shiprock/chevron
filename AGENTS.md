@@ -55,10 +55,11 @@ nix build --no-link
   The [shell regression tests](src/shell/live_regression_tests.rs) also
   exercise interactive Bash with a stub Chevron executable and check exit
   status handling in a real fish process when fish is installed.
-- When changing modeled daemon behavior, update the corresponding model and
-  Rust regression coverage. See the [daemon verification guide](tests/cache-model/README.md)
-  for the TLC checker, counterexamples, and the independent Rust reference
-  model. CI runs the positive TLC checks on Linux.
+- When changing modeled daemon or shell behavior, update the corresponding
+  model in `tests/tla` and its integration regression. See the
+  [TLA+ verification guide](tests/tla/README.md) for model coverage,
+  counterexamples, and the independent Rust cache reference model. CI runs
+  the passing configurations and expected counterexamples on Linux.
 - Run `python3 scripts/bench-prompt.py` after a release build when comparing
   prompt latency. The [benchmark notes](README.md#prompt-benchmarks) describe
   the scenarios and reported measurements.
