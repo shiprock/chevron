@@ -531,6 +531,29 @@ the final edit eventually paints, with the topology hint and idle heartbeat
 available. A callback queued under the old watch generation must be ignored
 after registration. Disabling the generation check produces a counterexample.
 
+## Capture PTY shutdown
+
+`CaptureShutdown.tla` models a bounded burst of terminal input and child
+output. A partial input write can leave a queue while the child emits
+output and exits. Capture may observe the exit in a later poll iteration.
+The peer can stay open or signal hangup, including a HUP-only notification
+with data still available.
+
+| Model action | Capture behavior |
+|---|---|
+| `QueueInput`, `WriteInput` | The [input queue](../../src/pty.rs) holds bytes that the nonblocking master could not accept and flushes them in order. |
+| `ChildExits`, `ObserveExit` | The [capture loop](../../src/capture.rs) checks direct child exit before each poll and stops reading terminal input once it observes exit. |
+| `PeerHangsUp`, `ReadOutput` | The loop reads on `POLLIN` or `POLLHUP`. It copies every output chunk to the terminal and saves only the prefix permitted by the file cap. |
+| `Finish` | After child exit, a poll with no buffered output lets the loop return even if a descendant still holds the slave open. |
+
+The model checks input order, the exact captured prefix and truncation
+flag, complete draining before exit, and eventual return after the direct
+child exits. The progress check assumes output stops arriving after exit
+and that terminal and file writes can complete. The socketpair regression
+stages 20,000 bytes of output after the input direction fills, then reports
+child exit while retaining the peer. It checks the full terminal output,
+the capped file, and that the loop returns without retrying the queued input.
+
 ## Running the checks
 
 Run the checker with Java and the official

@@ -602,27 +602,10 @@ mod tests {
 
     #[test]
     fn capture_drains_buffered_output_after_hangup() {
-        use std::os::unix::net::UnixStream;
-
         // A socket pair deterministically queues more than one read buffer
         // before HUP. A live PTY child could exit before or after the read,
         // hiding the POLLIN + POLLHUP case depending on scheduling.
-        let (master, mut peer) = UnixStream::pair().unwrap();
-        let buffer_size: libc::c_int = 65_536;
-        // SAFETY: peer is a valid socket and buffer_size has the exact
-        // type and size required by SO_SNDBUF.
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    peer.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    std::ptr::addr_of!(buffer_size).cast(),
-                    std::mem::size_of_val(&buffer_size).try_into().unwrap(),
-                )
-            },
-            0
-        );
+        let (master, mut peer) = buffered_capture_socket_pair();
         let expected = vec![b'x'; 20_000];
         peer.write_all(&expected).unwrap();
         drop(peer);
@@ -642,6 +625,109 @@ mod tests {
         assert_eq!(written, 20_000);
         assert!(!truncated);
         assert_eq!(std::fs::read(output.path()).unwrap(), expected);
+    }
+
+    #[test]
+    fn capture_drains_on_child_exit_with_unread_input_and_open_peer() {
+        use std::io::{ErrorKind, Read as _};
+        use std::sync::mpsc;
+
+        let (mut master, mut peer) = buffered_capture_socket_pair();
+        set_nonblocking(master.as_raw_fd()).unwrap();
+        // Fill the input direction so the next batch must wait in PendingInput.
+        let mut prefilled = 0;
+        let padding = [0; 64];
+        loop {
+            match master.write(&padding) {
+                Ok(n @ 1..) => prefilled += n,
+                Ok(0) => panic!("prefill write made no progress"),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => panic!("prefill failed: {err}"),
+            }
+        }
+        let (paste_r, mut paste_w) = std::io::pipe().unwrap();
+        paste_w.write_all(&[1; 64]).unwrap();
+        drop(paste_w);
+
+        let (winch_r, _winch_w) = crate::pty::pipe_cloexec_nonblocking().unwrap();
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let file = output.reopen().unwrap();
+        let terminal = tempfile::NamedTempFile::new().unwrap();
+        let screen = terminal.reopen().unwrap();
+        let cap = 12_000_usize;
+        let cap_bytes = u64::try_from(cap).unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut first_poll = true;
+            let mut exit = Some((ready_tx, exit_rx));
+            let result = pty_io_loop(
+                master.as_raw_fd(),
+                paste_r.as_raw_fd(),
+                winch_r.as_raw_fd(),
+                screen.as_raw_fd(),
+                file,
+                cap_bytes,
+                || {
+                    if std::mem::take(&mut first_poll) {
+                        return Ok(false);
+                    }
+                    if let Some((ready, exited)) = exit.take() {
+                        ready.send(()).unwrap();
+                        exited.recv().unwrap();
+                    }
+                    Ok(true)
+                },
+            );
+            finished_tx.send(result).unwrap();
+        });
+
+        // Stage more than two reads before reporting exit. Keep the peer
+        // open until capture returns, like a descendant holding the slave.
+        let wait = Duration::from_secs(10);
+        ready_rx
+            .recv_timeout(wait)
+            .expect("input poll did not finish");
+        let expected = [vec![b'a'; 8192], vec![b'b'; 8192], vec![b'c'; 3616]].concat();
+        peer.write_all(&expected).unwrap();
+        exit_tx.send(()).unwrap();
+        let (written, truncated) = finished_rx
+            .recv_timeout(wait)
+            .expect("capture waited for the open peer after child exit")
+            .unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(written, cap_bytes);
+        assert!(truncated);
+        assert_eq!(std::fs::read(terminal.path()).unwrap(), expected);
+        assert_eq!(std::fs::read(output.path()).unwrap(), expected[..cap]);
+        let mut unread_input = Vec::new();
+        peer.read_to_end(&mut unread_input).unwrap();
+        assert_eq!(unread_input, vec![0; prefilled]);
+    }
+
+    fn buffered_capture_socket_pair() -> (
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (master, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let buffer_size: libc::c_int = 65_536;
+        // SAFETY: peer is a valid socket and buffer_size has the exact
+        // type and size required by SO_SNDBUF.
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    peer.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    std::ptr::addr_of!(buffer_size).cast(),
+                    std::mem::size_of_val(&buffer_size).try_into().unwrap(),
+                )
+            },
+            0
+        );
+        (master, peer)
     }
 
     #[test]

@@ -66,3 +66,8 @@ SpoolReservations ConsumeSlot INVARIANT ProtectedEndFits
 SpoolReservations ReapExpired PROPERTY AbandonedSlotsExpire
 ForegroundPrompt KeepFragmentDeadline INVARIANT ReplyFitsBudget
 ForegroundPrompt KeepLegacyDeadline INVARIANT ReplyFitsBudget
+CaptureShutdown DrainAfterExit INVARIANT DrainsBeforeExit
+CaptureShutdown ReadHup INVARIANT DrainsBeforeExit
+CaptureShutdown StopWithoutHangup PROPERTY ReturnsAfterChildExit
+CaptureShutdown PreserveWriteOrder INVARIANT InputInOrder
+CaptureShutdown RespectCap INVARIANT CaptureKeepsPrefix
