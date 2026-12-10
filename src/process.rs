@@ -5,13 +5,30 @@
 //! and, once it exits, a zombie for as long as this process lives.
 //! [`ChildGuard`] closes that gap. `Command::spawn` is disallowed elsewhere
 //! (see `clippy.toml`), so every child goes through here.
+//!
+//! Killing the child alone leaves its descendants running, so a shell
+//! command abandoned on timeout can orphan the programs it started.
+//! [`ChildGuard::spawn_group`] puts the child in a new process group and
+//! kills the whole group on drop.
 
+use std::io;
 use std::ops::{Deref, DerefMut};
-use std::process::{Child, Command};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus};
 
 /// A spawned child that is killed and reaped on drop unless it was
 /// already waited for.
-pub(crate) struct ChildGuard(Child);
+///
+/// The inherent [`wait`](Self::wait) and [`try_wait`](Self::try_wait)
+/// shadow the `Child` methods so the guard knows when the child's pid has
+/// been released.
+pub(crate) struct ChildGuard {
+    child: Child,
+    /// The child leads its own process group, and drop kills the group.
+    group: bool,
+    /// The guard reaped the child, so its pid may already be reused.
+    reaped: bool,
+}
 
 impl ChildGuard {
     /// Spawn `command`.
@@ -19,12 +36,57 @@ impl ChildGuard {
     /// # Errors
     ///
     /// Returns the error from [`Command::spawn`].
-    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Self> {
+    pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+        Self::start(command, false)
+    }
+
+    /// Spawn `command` as the leader of a new process group. Unless the
+    /// child is reaped through the guard first, drop kills every process
+    /// still in the group, including descendants the child started.
+    ///
+    /// Not for a child that calls `setsid` itself: it would then already be
+    /// in a process group, and `setsid` fails for a group leader.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`Command::spawn`].
+    pub(crate) fn spawn_group(command: &mut Command) -> io::Result<Self> {
+        Self::start(command.process_group(0), true)
+    }
+
+    fn start(command: &mut Command, group: bool) -> io::Result<Self> {
         #[expect(
             clippy::disallowed_methods,
             reason = "the one place a Child is created; the guard reaps it"
         )]
-        command.spawn().map(Self)
+        let child = command.spawn()?;
+        Ok(Self {
+            child,
+            group,
+            reaped: false,
+        })
+    }
+
+    /// [`Child::try_wait`], recording that the child was reaped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`Child::try_wait`].
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        self.reaped |= status.is_some();
+        Ok(status)
+    }
+
+    /// [`Child::wait`], recording that the child was reaped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`Child::wait`].
+    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
     }
 }
 
@@ -32,24 +94,36 @@ impl Deref for ChildGuard {
     type Target = Child;
 
     fn deref(&self) -> &Child {
-        &self.0
+        &self.child
     }
 }
 
 impl DerefMut for ChildGuard {
     fn deref_mut(&mut self) -> &mut Child {
-        &mut self.0
+        &mut self.child
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        // A child already waited for reports its recorded status here
-        // without a system call, so the normal path costs nothing.
-        if let Ok(None) = self.0.try_wait() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if self.reaped {
+            return;
         }
+        // The unreaped child, running or a zombie, still holds its pid, so
+        // the group id cannot name anyone else's processes.
+        if self.group
+            && let Ok(pid) = libc::pid_t::try_from(self.child.id())
+        {
+            // SAFETY: kill takes no pointers; -pid names the group this
+            // guard created, which the unreaped leader keeps reserved.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        // Child::kill and wait return the recorded status without a system
+        // call if the child was reaped through Deref.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -81,5 +155,48 @@ mod tests {
         assert!(child.wait().unwrap().success());
         drop(child);
         assert!(!exists(pid));
+    }
+
+    /// Spawn `script` in a group, read the pid of the background process
+    /// it prints, drop the guard, and check that the process is gone.
+    fn assert_drop_kills_descendant(script: &str) {
+        use std::io::BufRead as _;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let mut child = ChildGuard::spawn_group(
+            Command::new("sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        let mut line = String::new();
+        io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let grandchild: u32 = line.trim().parse().unwrap();
+        assert!(exists(grandchild));
+        drop(child);
+        // The grandchild is not ours to reap; wait for its new parent to
+        // reap it after the kill.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while exists(grandchild) {
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {grandchild} outlived the guard for {script:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn dropping_a_group_kills_descendants_of_a_running_child() {
+        assert_drop_kills_descendant("sleep 30 & echo $!; wait");
+    }
+
+    #[test]
+    fn dropping_a_group_kills_descendants_of_an_unreaped_child() {
+        // The shell exits at once and stays a zombie until the guard drops.
+        assert_drop_kills_descendant("sleep 30 & echo $!");
     }
 }

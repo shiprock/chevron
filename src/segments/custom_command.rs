@@ -2,7 +2,6 @@ use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::io::Read as _;
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -191,74 +190,60 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 fn run_in_with_timeout(command: &str, timeout: Duration, cwd: &Path) -> Option<String> {
     let start = Instant::now();
-    let mut child = crate::process::ChildGuard::spawn(
+    // The shell leads a new process group. Until the shell is reaped, its
+    // pid reserves the group id, so dropping the guard on any incomplete
+    // path kills the shell and every descendant, including a background
+    // writer that would otherwise outlive a failed render.
+    let mut child = crate::process::ChildGuard::spawn_group(
         Command::new("sh")
             .args(["-c", command])
             .current_dir(cwd)
-            .process_group(0)
             .stdout(Stdio::piped())
             .stderr(Stdio::null()),
     )
     .ok()?;
-    let mut complete = false;
-    let result = (|| {
-        let mut stdout = child.stdout.take()?;
-        let fd = stdout.as_raw_fd();
-        // SAFETY: fd is owned by the live ChildStdout; fcntl does not retain it.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        // SAFETY: the same owned descriptor remains open throughout this call.
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    let mut stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    // SAFETY: fd is owned by the live ChildStdout; fcntl does not retain it.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: the same owned descriptor remains open throughout this call.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+    let mut output = Vec::new();
+    let mut eof = false;
+    loop {
+        // Check even while a producer continuously writes to the pipe.
+        if start.elapsed() >= timeout {
             return None;
         }
-        let mut output = Vec::new();
-        let mut eof = false;
-        loop {
-            // Check even while a producer continuously writes to the pipe.
-            if start.elapsed() >= timeout {
-                return None;
-            }
-            let mut chunk = [0_u8; 8192];
-            match stdout.read(&mut chunk) {
-                Ok(0) => eof = true,
-                Ok(n) => {
-                    if output.len() + n > MAX_OUTPUT_BYTES {
-                        return None;
-                    }
-                    output.extend_from_slice(&chunk[..n]);
-                    continue;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
-            if let Some(status) = child.try_wait().ok()? {
-                if !status.success() {
+        let mut chunk = [0_u8; 8192];
+        match stdout.read(&mut chunk) {
+            Ok(0) => eof = true,
+            Ok(n) => {
+                if output.len() + n > MAX_OUTPUT_BYTES {
                     return None;
                 }
-                if eof {
-                    complete = true;
-                    let text = String::from_utf8(output).ok()?.trim().to_owned();
-                    return (!text.is_empty()).then_some(text);
-                }
+                output.extend_from_slice(&chunk[..n]);
+                continue;
             }
-            std::thread::sleep(
-                Duration::from_millis(POLL_SLEEP_MS).min(timeout.saturating_sub(start.elapsed())),
-            );
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
-    })();
-    if !complete {
-        // The shell and descendants share this newly created process group.
-        // Kill the group so a background writer cannot outlive a failed render.
-        if let Ok(pid) = i32::try_from(child.id()) {
-            // SAFETY: positive child pid identifies our dedicated process group.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
+        // Reap only once no descendant holds the pipe open, so an
+        // incomplete render still finds the shell's group to kill.
+        if eof && let Some(status) = child.try_wait().ok()? {
+            if !status.success() {
+                return None;
             }
+            let text = String::from_utf8(output).ok()?.trim().to_owned();
+            return (!text.is_empty()).then_some(text);
         }
-        let _ = child.kill();
+        std::thread::sleep(
+            Duration::from_millis(POLL_SLEEP_MS).min(timeout.saturating_sub(start.elapsed())),
+        );
     }
-    let _ = child.wait();
-    result
 }
 
 #[cfg(test)]

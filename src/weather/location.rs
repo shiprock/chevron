@@ -65,7 +65,8 @@ fn parse_lat_lon(s: &str) -> Option<(f64, f64)> {
 }
 
 fn run_location_cmd(cmd: &str) -> Option<(f64, f64)> {
-    let mut child = crate::process::ChildGuard::spawn(
+    // In its own group so a timeout also kills what the command started.
+    let mut child = crate::process::ChildGuard::spawn_group(
         Command::new("sh")
             .args(["-c", cmd])
             .stdout(Stdio::piped())
@@ -87,8 +88,7 @@ fn run_location_cmd(cmd: &str) -> Option<(f64, f64)> {
             }
             Ok(None) => {
                 if start.elapsed() > LOCATION_CMD_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // Dropping the unreaped guard kills the whole group.
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
