@@ -461,6 +461,14 @@ fn spawn_detached(cwd: Option<&Path>) -> std::io::Result<()> {
             Ok(())
         });
     }
+    // The daemon outlives this process, which exits right after the
+    // prompt it serves; init adopts and reaps the daemon then. Callers
+    // are the one-shot prompt, `git`, `tmux-title`, and `daemon start`
+    // commands — never a long-lived process.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a detached daemon is deliberately not waited for"
+    )]
     cmd.spawn()?;
     Ok(())
 }

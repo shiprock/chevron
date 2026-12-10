@@ -53,19 +53,18 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::daemon::{client, paths, proto};
+use crate::process::ChildGuard;
 use crate::pty::{
-    MASTER_FD_FOR_WINCH, PendingInput, TermiosGuard, WINCH_PIPE_WRITE, get_winsize,
-    install_sigwinch_handler, is_tty, openpty_pair, pipe_cloexec_nonblocking, set_nonblocking,
-    set_winsize, write_all,
+    PendingInput, STDIN, STDOUT, TermiosGuard, WinchRegistration, get_winsize, is_tty,
+    openpty_pair, pipe_cloexec_nonblocking, set_nonblocking, set_winsize, write_all,
 };
 
 /// Default per-file capture cap. Overridable via `CHEVRON_CAPTURE_MAX_MB`.
@@ -143,30 +142,26 @@ fn run_pty(
 ) -> std::io::Result<(i32, i64, bool)> {
     // 1. Allocate a PTY pair.
     let (master, slave) = openpty_pair()?;
-    let master_fd = master.as_raw_fd();
-    let slave_fd = slave.as_raw_fd();
 
     // 2. Set the slave's initial window size to match the parent's
     //    stdin terminal, if stdin is a TTY. Non-TTY stdin (running
     //    chcap under redirection) leaves the slave at its default
     //    24x80 — fine.
-    if let Some(winsz) = get_winsize(libc::STDIN_FILENO) {
-        set_winsize(slave_fd, winsz);
+    if let Some(winsz) = get_winsize(STDIN) {
+        set_winsize(slave.as_fd(), winsz);
     }
 
-    // 3. Stash master_fd for the SIGWINCH handler, set up self-pipe,
-    //    install the handler.
+    // 3. Set up the SIGWINCH self-pipe and route the handler into it
+    //    until this function returns, on any path.
     let (winch_r, winch_w) = pipe_cloexec_nonblocking()?;
-    MASTER_FD_FOR_WINCH.store(master_fd, Ordering::SeqCst);
-    WINCH_PIPE_WRITE.store(winch_w.as_raw_fd(), Ordering::SeqCst);
-    install_sigwinch_handler();
+    let _winch = WinchRegistration::install(winch_w.as_fd());
 
     // 4. Save current termios; put real stdin into raw mode so the
     //    child sees keystrokes byte-by-byte. The guard restores on
     //    drop, including on panic/unwind.
-    let stdin_is_tty = is_tty(libc::STDIN_FILENO);
+    let stdin_is_tty = is_tty(STDIN);
     let _termios_guard = if stdin_is_tty {
-        Some(TermiosGuard::install_raw_mode(libc::STDIN_FILENO)?)
+        Some(TermiosGuard::install_raw_mode(STDIN)?)
     } else {
         None
     };
@@ -220,7 +215,8 @@ fn run_pty(
             });
         }
 
-        cmd.spawn()?
+        // Killed and reaped if anything below fails before `wait`.
+        ChildGuard::spawn(&mut cmd)?
     };
 
     // 6. Open the capture file. We hold an OwnedFd via the File so
@@ -234,10 +230,10 @@ fn run_pty(
 
     // 7. Run the poll loop.
     let (bytes_written, truncated) = pty_io_loop(
-        master_fd,
-        if stdin_is_tty { libc::STDIN_FILENO } else { -1 },
-        winch_r.as_raw_fd(),
-        libc::STDOUT_FILENO,
+        master.as_fd(),
+        stdin_is_tty.then_some(STDIN),
+        winch_r.as_fd(),
+        STDOUT,
         output_file,
         max_bytes,
         || child.try_wait().map(|status| status.is_some()),
@@ -247,13 +243,7 @@ fn run_pty(
     // 8. Reap the child.
     let status = child.wait()?;
 
-    // 9. Clear the SIGWINCH state so the handler becomes a no-op for
-    //    any subsequent chcap invocation in this process (e.g.
-    //    nested via shell substitution).
-    MASTER_FD_FOR_WINCH.store(-1, Ordering::SeqCst);
-    WINCH_PIPE_WRITE.store(-1, Ordering::SeqCst);
-
-    // 10. Compute exit code. The Unix convention: status.code() if it
+    // 9. Compute exit code. The Unix convention: status.code() if it
     //     exited normally, 128+signal if it was killed by a signal.
     let exit_code = if let Some(code) = status.code() {
         code
@@ -274,18 +264,23 @@ fn run_pty(
 ///   - `master_fd` readable → read bytes, write to `stdout` AND
 ///     `output_file` (capped at `max_bytes`)
 ///   - `stdin_fd` readable → read bytes, write to `master_fd`
-///     (negative: no terminal to forward from)
+///     (`None`: no terminal to forward from)
 ///   - `winch_fd` readable → drain it and propagate window size from
 ///     real `stdin` to `master_fd`
 ///   - child exited and output drained (or master EOF) → break
 ///
 /// Returns `(bytes_written_to_file, truncated)`.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+// A poll-dispatch loop reads clearest in one place (cf. `host_io_loop`).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines
+)]
 fn pty_io_loop(
-    master_fd: RawFd,
-    stdin_fd: RawFd,
-    winch_fd: RawFd,
-    terminal_fd: RawFd,
+    master: BorrowedFd<'_>,
+    stdin: Option<BorrowedFd<'_>>,
+    winch: BorrowedFd<'_>,
+    terminal: BorrowedFd<'_>,
     mut output_file: File,
     max_bytes: u64,
     mut child_exited: impl FnMut() -> std::io::Result<bool>,
@@ -294,9 +289,10 @@ fn pty_io_loop(
     let mut truncated = false;
     let mut buf = [0u8; 8192];
     // Never a blocking write towards the child: see `PendingInput`.
-    set_nonblocking(master_fd)?;
+    set_nonblocking(master)?;
     let mut input = PendingInput::default();
-    let mut stdin_fd = stdin_fd;
+    let mut stdin = stdin;
+    let master_fd = master.as_raw_fd();
 
     // Three fds: master, the terminal on stdin, winch self-pipe.
     let mut fds = [
@@ -306,12 +302,12 @@ fn pty_io_loop(
             revents: 0,
         },
         libc::pollfd {
-            fd: stdin_fd,
+            fd: stdin.map_or(-1, |fd| fd.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         },
         libc::pollfd {
-            fd: winch_fd,
+            fd: winch.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -328,7 +324,10 @@ fn pty_io_loop(
         // the child is gone, what is typed belongs to the shell again.
         let waiting = !input.is_empty() && !exited;
         fds[0].events = libc::POLLIN | if waiting { libc::POLLOUT } else { 0 };
-        fds[1].fd = if waiting || exited { -1 } else { stdin_fd };
+        fds[1].fd = match stdin {
+            Some(fd) if !waiting && !exited => fd.as_raw_fd(),
+            _ => -1,
+        };
         // SAFETY: fds contains three initialized pollfds and lives for the call.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
         if rc < 0 {
@@ -351,22 +350,24 @@ fn pty_io_loop(
             // SAFETY: drain is a stack buffer of length 16; reading
             // up to 16 bytes from a valid fd is well-defined.
             unsafe {
-                libc::read(winch_fd, drain.as_mut_ptr().cast(), drain.len());
+                libc::read(winch.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len());
             }
-            if let Some(winsz) = get_winsize(libc::STDIN_FILENO) {
-                set_winsize(master_fd, winsz);
+            if let Some(winsz) = get_winsize(STDIN) {
+                set_winsize(master, winsz);
             }
         }
 
         // Forward the terminal → child PTY. POLLHUP counts as readable:
         // a hung-up terminal can report HUP alone, and the read is what
         // observes its EOF.
-        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        if let Some(stdin_fd) = stdin
+            && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        {
             // SAFETY: read into our local buf; buf.len() is well-defined.
-            let n = unsafe { libc::read(stdin_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            let n = unsafe { libc::read(stdin_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
                 #[allow(clippy::cast_sign_loss)]
-                input.push(master_fd, &buf[..n as usize]);
+                input.push(master, &buf[..n as usize]);
             } else if n == 0
                 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
             {
@@ -375,11 +376,11 @@ fn pty_io_loop(
                 // is what makes poll ignore the slot — clearing
                 // `events` does not silence POLLHUP, and the loop would
                 // spin at 100% CPU.
-                stdin_fd = -1;
+                stdin = None;
             }
         }
         if fds[0].revents & libc::POLLOUT != 0 {
-            input.flush(master_fd);
+            input.flush(master);
         }
 
         // Drain master → terminal + capture file.
@@ -391,7 +392,7 @@ fn pty_io_loop(
                     let bytes = &buf[..n as usize];
                     // Always to terminal (use direct syscall to avoid any
                     // stdlib buffering between us and the user).
-                    let _ = write_all(terminal_fd, bytes);
+                    let _ = write_all(terminal, bytes);
                     // Conditionally to capture file (cap at max_bytes).
                     if total_written < max_bytes {
                         let remaining = max_bytes - total_written;
@@ -549,7 +550,7 @@ mod tests {
     #[test]
     fn input_the_child_does_not_read_cannot_stall_the_loop() {
         use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
 
         let (master, slave) = crate::pty::openpty_pair().unwrap();
@@ -578,10 +579,10 @@ mod tests {
         let (finished_tx, finished_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = pty_io_loop(
-                master.as_raw_fd(),
-                paste_r.as_raw_fd(),
-                winch_r.as_raw_fd(),
-                terminal.as_raw_fd(),
+                master.as_fd(),
+                Some(paste_r.as_fd()),
+                winch_r.as_fd(),
+                terminal.as_fd(),
                 file,
                 u64::MAX,
                 || Ok(exited.load(Ordering::SeqCst)),
@@ -613,10 +614,10 @@ mod tests {
         let output = tempfile::NamedTempFile::new().unwrap();
         let terminal = File::options().write(true).open("/dev/null").unwrap();
         let (written, truncated) = pty_io_loop(
-            master.as_raw_fd(),
-            -1,
-            winch_r.as_raw_fd(),
-            terminal.as_raw_fd(),
+            master.as_fd(),
+            None,
+            winch_r.as_fd(),
+            terminal.as_fd(),
             output.reopen().unwrap(),
             30_000,
             || Ok(false),
@@ -633,7 +634,7 @@ mod tests {
         use std::sync::mpsc;
 
         let (mut master, mut peer) = buffered_capture_socket_pair();
-        set_nonblocking(master.as_raw_fd()).unwrap();
+        set_nonblocking(master.as_fd()).unwrap();
         // Fill the input direction so the next batch must wait in PendingInput.
         let mut prefilled = 0;
         let padding = [0; 64];
@@ -663,10 +664,10 @@ mod tests {
             let mut first_poll = true;
             let mut exit = Some((ready_tx, exit_rx));
             let result = pty_io_loop(
-                master.as_raw_fd(),
-                paste_r.as_raw_fd(),
-                winch_r.as_raw_fd(),
-                screen.as_raw_fd(),
+                master.as_fd(),
+                Some(paste_r.as_fd()),
+                winch_r.as_fd(),
+                screen.as_fd(),
                 file,
                 cap_bytes,
                 || {

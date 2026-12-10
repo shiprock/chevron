@@ -1,0 +1,23 @@
+# Resource ownership. File descriptors are created as `OwnedFd` (or a std
+# type that owns one) and lent out as `BorrowedFd<'_>`, so the compiler
+# rejects a descriptor used after its owner closes it. Child processes are
+# spawned through `crate::process::ChildGuard`, which reaps on every exit
+# path. A site that must step outside this takes a scoped
+# `#[expect(clippy::disallowed_methods, reason = "...")]` that says why.
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "spawn through crate::process::ChildGuard so the child is reaped on every path" },
+    { path = "std::os::fd::FromRawFd::from_raw_fd", reason = "take ownership of a new descriptor in the one place that creates it" },
+    { path = "std::os::fd::IntoRawFd::into_raw_fd", reason = "keep descriptors owned; lend them as BorrowedFd" },
+    { path = "std::os::fd::BorrowedFd::borrow_raw", reason = "borrow from an owner (AsFd) so the compiler checks the lifetime" },
+    { path = "std::mem::forget", reason = "leaks the value's resources" },
+    { path = "std::boxed::Box::leak", reason = "leaks the allocation" },
+    { path = "libc::close", reason = "drop the OwnedFd instead" },
+    { path = "libc::open", reason = "use std::fs::OpenOptions, which returns an owner" },
+    { path = "libc::pipe", reason = "use crate::pty::pipe_cloexec_nonblocking or std::io::pipe" },
+    { path = "libc::pipe2", reason = "use crate::pty::pipe_cloexec_nonblocking or std::io::pipe" },
+    { path = "libc::openpty", reason = "use crate::pty::openpty_pair" },
+    { path = "libc::socket", reason = "use std::os::unix::net, which returns an owner" },
+    { path = "libc::dup", reason = "use OwnedFd::try_clone" },
+    { path = "libc::dup2", reason = "use OwnedFd::try_clone or Stdio redirection" },
+    { path = "libc::fork", reason = "use std::process::Command through ChildGuard" },
+]

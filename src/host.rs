@@ -27,17 +27,16 @@
 //! with `chevron capture`.
 
 use std::cell::RefCell;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::process::ChildGuard;
 use crate::pty::{
-    MASTER_FD_FOR_WINCH, PendingInput, TermiosGuard, WINCH_PIPE_WRITE, get_winsize,
-    install_sigwinch_handler, is_tty, openpty_pair, pipe_cloexec_nonblocking, set_nonblocking,
-    set_winsize, write_all,
+    PendingInput, STDIN, STDOUT, TermiosGuard, WinchRegistration, get_winsize, is_tty,
+    openpty_pair, pipe_cloexec_nonblocking, set_nonblocking, set_winsize, write_all,
 };
 
 use alacritty_terminal::event::{Event as AcEvent, EventListener};
@@ -104,33 +103,31 @@ fn resolve_command(args: &[String]) -> Vec<String> {
 fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> {
     // 1. PTY pair.
     let (master, slave) = openpty_pair()?;
-    let master_fd = master.as_raw_fd();
 
     // 2. Compute mode, then seed the slave's window size. Compositing
     //    (opt-in CHEVRON_HOST_COMPOSITE) renders the child's grid into rows
     //    2..N instead of forwarding bytes, so the child can never reach the
     //    bar row — for that the child gets N-1 rows (the bar owns row 1).
-    let winsz = get_winsize(libc::STDIN_FILENO);
-    let stdin_is_tty = is_tty(libc::STDIN_FILENO);
+    let winsz = get_winsize(STDIN);
+    let stdin_is_tty = is_tty(STDIN);
     let status = requested_status && stdin_is_tty && winsz.is_some();
     let compose = status && std::env::var_os("CHEVRON_HOST_COMPOSITE").is_some();
     if let Some(mut w) = winsz {
         if compose && w.ws_row > 1 {
             w.ws_row -= 1;
         }
-        set_winsize(slave.as_raw_fd(), w);
+        set_winsize(slave.as_fd(), w);
     }
 
     // 3. SIGWINCH self-pipe + handler so resizes propagate to the master.
+    //    The registration disarms the handler when this function returns.
     let (winch_r, winch_w) = pipe_cloexec_nonblocking()?;
-    MASTER_FD_FOR_WINCH.store(master_fd, Ordering::SeqCst);
-    WINCH_PIPE_WRITE.store(winch_w.as_raw_fd(), Ordering::SeqCst);
-    install_sigwinch_handler();
+    let _winch = WinchRegistration::install(winch_w.as_fd());
 
     // 4. Real stdin → raw mode. The guard restores cooked mode on drop.
     //    Only when stdin is a TTY (under a pipe it stays cooked).
     let _termios_guard = if stdin_is_tty {
-        Some(TermiosGuard::install_raw_mode(libc::STDIN_FILENO)?)
+        Some(TermiosGuard::install_raw_mode(STDIN)?)
     } else {
         None
     };
@@ -144,7 +141,7 @@ fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> 
         set_scroll_region(rows);
         // Drop the shell below the bar so its first prompt lands at row 2;
         // host_io_loop paints the bar itself once it starts.
-        let _ = write_all(libc::STDOUT_FILENO, b"\x1b[2;1H");
+        let _ = write_all(STDOUT, b"\x1b[2;1H");
         Some(StatusGuard)
     } else {
         None
@@ -201,16 +198,15 @@ fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> 
             });
         }
 
-        cmd.spawn()?
+        // Killed and reaped if the loop below fails before `wait`.
+        ChildGuard::spawn(&mut cmd)?
     };
 
     // 7. Pump until the child exits.
-    host_io_loop(master_fd, winch_r.as_raw_fd(), status, compose, &host)?;
+    host_io_loop(master.as_fd(), winch_r.as_fd(), status, compose, &host)?;
 
-    // 8. Reap and disarm the handler.
+    // 8. Reap the child.
     let status_code = child.wait()?;
-    MASTER_FD_FOR_WINCH.store(-1, Ordering::SeqCst);
-    WINCH_PIPE_WRITE.store(-1, Ordering::SeqCst);
 
     // 9. Mirror the child's exit code (128+signal if killed).
     let exit_code = if let Some(code) = status_code.code() {
@@ -235,15 +231,14 @@ fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> 
     clippy::too_many_lines
 )]
 fn host_io_loop(
-    master_fd: RawFd,
-    winch_fd: RawFd,
+    master: BorrowedFd<'_>,
+    winch: BorrowedFd<'_>,
     status: bool,
     compose: bool,
     host: &str,
 ) -> std::io::Result<()> {
     let mut buf = [0u8; 8192];
-    let (mut cols, mut rows) =
-        get_winsize(libc::STDIN_FILENO).map_or((80, 24), |w| (w.ws_col, w.ws_row));
+    let (mut cols, mut rows) = get_winsize(STDIN).map_or((80, 24), |w| (w.ws_col, w.ws_row));
     let mut alt = false;
     let mut last_draw = Instant::now();
     // The bar carries cwd + git (OSC 7) and command state (OSC 133). It is
@@ -269,10 +264,11 @@ fn host_io_loop(
     // Never a blocking write towards the child (see `PendingInput`):
     // what the terminal types and what the grid answers on its behalf
     // queue up here, in order.
-    set_nonblocking(master_fd)?;
+    set_nonblocking(master)?;
+    let master_fd = master.as_raw_fd();
     let input = Rc::new(RefCell::new(PendingInput::default()));
-    let mut stdin_fd = libc::STDIN_FILENO;
-    let mut grid = status.then(|| Grid::new(cols, grid_rows, master_fd, &input));
+    let mut stdin = Some(STDIN);
+    let mut grid = status.then(|| Grid::new(cols, grid_rows, master, &input));
     // Screen row where the current prompt started (grid cursor at the OSC 133 A
     // marker) — the observational debug overlay; compose drives the transient
     // off `Transient` instead.
@@ -291,12 +287,12 @@ fn host_io_loop(
             revents: 0,
         },
         libc::pollfd {
-            fd: libc::STDIN_FILENO,
+            fd: STDIN.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
         libc::pollfd {
-            fd: winch_fd,
+            fd: winch.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -307,7 +303,10 @@ fn host_io_loop(
         // leave the rest in the terminal's own queue until then.
         let waiting = !input.borrow().is_empty();
         fds[0].events = libc::POLLIN | if waiting { libc::POLLOUT } else { 0 };
-        fds[1].fd = if waiting { -1 } else { stdin_fd };
+        fds[1].fd = match stdin {
+            Some(fd) if !waiting => fd.as_raw_fd(),
+            _ => -1,
+        };
         // SAFETY: poll over three valid pollfds.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
         if rc < 0 {
@@ -323,15 +322,15 @@ fn host_io_loop(
             let mut drain = [0u8; 16];
             // SAFETY: reading up to 16 bytes from a valid fd into a stack buf.
             unsafe {
-                libc::read(winch_fd, drain.as_mut_ptr().cast(), drain.len());
+                libc::read(winch.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len());
             }
-            if let Some(w) = get_winsize(libc::STDIN_FILENO) {
+            if let Some(w) = get_winsize(STDIN) {
                 // The child gets N-1 rows in compose mode (the bar owns row 1).
                 let mut child_w = w;
                 if compose && child_w.ws_row > 1 {
                     child_w.ws_row -= 1;
                 }
-                set_winsize(master_fd, child_w);
+                set_winsize(master, child_w);
                 cols = w.ws_col;
                 rows = w.ws_row;
                 bar.cols = cols;
@@ -352,18 +351,20 @@ fn host_io_loop(
         }
 
         // Real stdin → child PTY.
-        if fds[1].revents & libc::POLLIN != 0 {
+        if let Some(stdin_fd) = stdin
+            && fds[1].revents & libc::POLLIN != 0
+        {
             // SAFETY: read into our stack buffer; len is well-defined.
-            let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+            let n = unsafe { libc::read(stdin_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
-                input.borrow_mut().push(master_fd, &buf[..n as usize]);
+                input.borrow_mut().push(master, &buf[..n as usize]);
             } else if n == 0 {
                 // EOF on real stdin: stop polling it, keep draining master.
-                stdin_fd = -1;
+                stdin = None;
             }
         }
         if fds[0].revents & libc::POLLOUT != 0 {
-            input.borrow_mut().flush(master_fd);
+            input.borrow_mut().flush(master);
         }
 
         // Child PTY → real stdout.
@@ -409,7 +410,7 @@ fn host_io_loop(
                         let was_alt = alt;
                         alt = now_alt;
                         if now_alt || was_alt {
-                            let _ = write_all(libc::STDOUT_FILENO, chunk);
+                            let _ = write_all(STDOUT, chunk);
                             if was_alt && !now_alt {
                                 if let Some(g) = grid.as_mut() {
                                     compose_frame(g, &bar);
@@ -422,7 +423,7 @@ fn host_io_loop(
                         }
                     } else {
                         // Stage 1/2: passthrough + bar overlay.
-                        let _ = write_all(libc::STDOUT_FILENO, chunk);
+                        let _ = write_all(STDOUT, chunk);
                         if now_alt != alt {
                             alt = now_alt;
                             if alt {
@@ -440,7 +441,7 @@ fn host_io_loop(
                     }
                 } else {
                     // !status: pure passthrough.
-                    let _ = write_all(libc::STDOUT_FILENO, chunk);
+                    let _ = write_all(STDOUT, chunk);
                 }
             } else if n == 0
                 || !matches!(
@@ -485,13 +486,13 @@ fn scroll_region_seq(rows: u16) -> String {
 
 /// Set the DECSTBM scroll region to rows `2..=rows`, reserving row 1.
 fn set_scroll_region(rows: u16) {
-    let _ = write_all(libc::STDOUT_FILENO, scroll_region_seq(rows).as_bytes());
+    let _ = write_all(STDOUT, scroll_region_seq(rows).as_bytes());
 }
 
 /// Release the scroll region (full screen) — used while an alt-screen app
 /// runs. Cursor-neutral for the same reason as [`scroll_region_seq`].
 fn reset_scroll_region() {
-    let _ = write_all(libc::STDOUT_FILENO, b"\x1b7\x1b[r\x1b8");
+    let _ = write_all(STDOUT, b"\x1b7\x1b[r\x1b8");
 }
 
 /// The status-bar model: geometry, hostname, the inner shell's working
@@ -596,7 +597,7 @@ impl Bar {
             &self.debug,
         );
         let seq = format!("\x1b7\x1b[1;1H\x1b[7m{line}\x1b[0m\x1b8");
-        let _ = write_all(libc::STDOUT_FILENO, seq.as_bytes());
+        let _ = write_all(STDOUT, seq.as_bytes());
     }
 }
 
@@ -845,9 +846,9 @@ struct StatusGuard;
 
 impl Drop for StatusGuard {
     fn drop(&mut self) {
-        let rows = get_winsize(libc::STDIN_FILENO).map_or(24, |w| w.ws_row);
+        let rows = get_winsize(STDIN).map_or(24, |w| w.ws_row);
         let seq = format!("\x1b[r\x1b[1;1H\x1b[2K\x1b[{rows};1H");
-        let _ = write_all(libc::STDOUT_FILENO, seq.as_bytes());
+        let _ = write_all(STDOUT, seq.as_bytes());
     }
 }
 
@@ -860,11 +861,11 @@ impl Drop for StatusGuard {
 // OscScanner stays for OSC 7/133 (Term does not surface those cleanly).
 
 /// No-op event sink for the embedded Term (we only read its grid).
-struct Sink {
-    master_fd: RawFd,
+struct Sink<'fd> {
+    master: BorrowedFd<'fd>,
     input: Rc<RefCell<PendingInput>>,
 }
-impl EventListener for Sink {
+impl EventListener for Sink<'_> {
     fn send_event(&self, event: AcEvent) {
         // alacritty answers terminal queries (DSR cursor position, device
         // attributes, …) by emitting PtyWrite — forward it to the child so its
@@ -873,9 +874,7 @@ impl EventListener for Sink {
         // ~300ms per DSR query chevron never answered.)
         // Behind whatever the terminal typed that is still waiting.
         if let AcEvent::PtyWrite(data) = event {
-            self.input
-                .borrow_mut()
-                .push(self.master_fd, data.as_bytes());
+            self.input.borrow_mut().push(self.master, data.as_bytes());
         }
     }
 }
@@ -900,19 +899,24 @@ impl Dimensions for GridSize {
     }
 }
 
-struct Grid {
-    term: Term<Sink>,
+struct Grid<'fd> {
+    term: Term<Sink<'fd>>,
     parser: Processor,
 }
 
-impl Grid {
-    fn new(cols: u16, rows: u16, master_fd: RawFd, input: &Rc<RefCell<PendingInput>>) -> Self {
+impl<'fd> Grid<'fd> {
+    fn new(
+        cols: u16,
+        rows: u16,
+        master: BorrowedFd<'fd>,
+        input: &Rc<RefCell<PendingInput>>,
+    ) -> Self {
         let size = GridSize {
             cols: cols as usize,
             lines: rows as usize,
         };
         let sink = Sink {
-            master_fd,
+            master,
             input: Rc::clone(input),
         };
         Self {
@@ -1287,20 +1291,28 @@ fn drive_transient(transient: &mut Transient, grid: &mut Grid, ev: &OscEvent) {
 /// front/back-buffer swap). The cursor is placed at the child's grid cursor,
 /// offset into the content region (grid (0,0) → physical (2,1)).
 fn compose_frame(grid: &mut Grid, bar: &Bar) {
-    let _ = write_all(libc::STDOUT_FILENO, b"\x1b[?2026h");
+    let _ = write_all(STDOUT, b"\x1b[?2026h");
     bar.draw();
-    let _ = write_all(libc::STDOUT_FILENO, &grid.render_damage(2));
+    let _ = write_all(STDOUT, &grid.render_damage(2));
     let (cr, cc) = grid.cursor();
-    let _ = write_all(
-        libc::STDOUT_FILENO,
-        format!("\x1b[{};{}H", cr + 2, cc + 1).as_bytes(),
-    );
-    let _ = write_all(libc::STDOUT_FILENO, b"\x1b[?2026l");
+    let _ = write_all(STDOUT, format!("\x1b[{};{}H", cr + 2, cc + 1).as_bytes());
+    let _ = write_all(STDOUT, b"\x1b[?2026l");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where a test grid's answers to the child go: nowhere.
+    fn null_master() -> BorrowedFd<'static> {
+        static NULL: std::sync::LazyLock<std::fs::File> = std::sync::LazyLock::new(|| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .unwrap()
+        });
+        NULL.as_fd()
+    }
 
     #[test]
     fn resolve_command_strips_leading_double_dash() {
@@ -1330,7 +1342,7 @@ mod tests {
 
     #[test]
     fn grid_tracks_cursor_and_alt_screen() {
-        let mut g = Grid::new(80, 24, -1, &Rc::default());
+        let mut g = Grid::new(80, 24, null_master(), &Rc::default());
         g.feed(b"hello");
         assert_eq!(g.cursor(), (0, 5), "5 printed cells -> col 5, row 0");
         g.feed(b"\r\n");
@@ -1348,7 +1360,7 @@ mod tests {
 
     #[test]
     fn render_positions_rows_and_reproduces_text() {
-        let mut g = Grid::new(20, 3, -1, &Rc::default());
+        let mut g = Grid::new(20, 3, null_master(), &Rc::default());
         g.feed(b"hi");
         let out = g.render(5); // content starts at physical row 5
         let s = String::from_utf8_lossy(&out);
@@ -1359,7 +1371,7 @@ mod tests {
 
     #[test]
     fn render_emits_sgr_for_a_colored_cell() {
-        let mut g = Grid::new(20, 1, -1, &Rc::default());
+        let mut g = Grid::new(20, 1, null_master(), &Rc::default());
         g.feed(b"\x1b[31mR"); // red foreground R
         let out = g.render(1);
         let s = String::from_utf8_lossy(&out);
@@ -1376,7 +1388,7 @@ mod tests {
         // Render the alacritty grid, feed the bytes into vt100 (an independent
         // VT model), and assert vt100 reproduces the same text AND colors.
         // Two emulators agreeing is a strong renderer-correctness check.
-        let mut g = Grid::new(40, 4, -1, &Rc::default());
+        let mut g = Grid::new(40, 4, null_master(), &Rc::default());
         g.feed(b"hello\r\n\x1b[31mred\x1b[0m world");
         let out = g.render(1); // grid row k -> physical row k+1 -> vt100 row k
 
@@ -1406,7 +1418,7 @@ mod tests {
         // The "all red" bug: NamedColor::Background (256+) truncated by `as u8`
         // into the color range, painting default cells. Plain text must stay
         // default fg AND bg.
-        let mut g = Grid::new(20, 1, -1, &Rc::default());
+        let mut g = Grid::new(20, 1, null_master(), &Rc::default());
         g.feed(b"plain text");
         let out = g.render(1);
         let mut vt = vt100::Parser::new(
@@ -1634,7 +1646,7 @@ mod tests {
     #[test]
     fn capture_command_joins_soft_wrapped_rows() {
         // "P " prompt, then a 14-char command wrapping a 10-col grid.
-        let mut g = Grid::new(10, 4, -1, &Rc::default());
+        let mut g = Grid::new(10, 4, null_master(), &Rc::default());
         g.feed(b"P abcdefghijklmn");
         // Command input starts at row 0, col 2; its last row is 1.
         assert_eq!(
@@ -1646,14 +1658,14 @@ mod tests {
     #[test]
     fn capture_command_rejects_hard_newline_multiline() {
         // A hard line break before the last row is PS2/multi-line input.
-        let mut g = Grid::new(40, 4, -1, &Rc::default());
+        let mut g = Grid::new(40, 4, null_master(), &Rc::default());
         g.feed(b"P line one\r\nline two");
         assert_eq!(g.capture_command(0, 2, 1), None);
     }
 
     #[test]
     fn transient_collapses_prompt_and_command() {
-        let mut g = Grid::new(40, 6, -1, &Rc::default());
+        let mut g = Grid::new(40, 6, null_master(), &Rc::default());
         let mut tr = Transient::default();
         let mut osc = OscScanner::default();
         // A prompt "myprompt ", command "ls -la", accepted (CRLF), then C.
@@ -1671,7 +1683,7 @@ mod tests {
     #[test]
     fn transient_recolors_glyph_green_on_success_red_on_failure() {
         for (code, want) in [(0, vt100::Color::Idx(2)), (2, vt100::Color::Idx(1))] {
-            let mut g = Grid::new(40, 6, -1, &Rc::default());
+            let mut g = Grid::new(40, 6, null_master(), &Rc::default());
             let mut tr = Transient::default();
             let mut osc = OscScanner::default();
             let stream = [
@@ -1700,7 +1712,7 @@ mod tests {
         // THE scroll-skip fix, as a test: the DSR transient saves an absolute
         // row that output scrolls away, so its recolor lands on stale content.
         // chevron tracks the glyph as a grid row, so the recolor follows it.
-        let mut g = Grid::new(40, 6, -1, &Rc::default());
+        let mut g = Grid::new(40, 6, null_master(), &Rc::default());
         let mut tr = Transient::default();
         let mut osc = OscScanner::default();
 
@@ -1738,7 +1750,7 @@ mod tests {
     fn transient_skips_multiline_input() {
         // Multi-line (PS2) input collapses ambiguously; like the shell
         // transient, chevron leaves it uncollapsed.
-        let mut g = Grid::new(40, 6, -1, &Rc::default());
+        let mut g = Grid::new(40, 6, null_master(), &Rc::default());
         let mut tr = Transient::default();
         let mut osc = OscScanner::default();
         let stream = [
@@ -1769,7 +1781,7 @@ mod tests {
         // A command with no output: C and D arrive in one chunk, so the glyph
         // is already exit-colored the first time the frame is rendered — no
         // neutral-then-color repaint.
-        let mut g = Grid::new(40, 6, -1, &Rc::default());
+        let mut g = Grid::new(40, 6, null_master(), &Rc::default());
         let mut tr = Transient::default();
         let mut osc = OscScanner::default();
         let stream = [OSC_A, b"P ", OSC_B, b"true\r\n", OSC_C, &osc_d(0)].concat();

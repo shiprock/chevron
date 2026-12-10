@@ -14,6 +14,7 @@
         clippy::todo,
         clippy::unimplemented,
         clippy::dbg_macro,
+        clippy::disallowed_methods,
     )
 )]
 
@@ -34,6 +35,7 @@ pub mod history;
 #[cfg(feature = "host")]
 pub mod host;
 pub mod legacy_cache;
+pub(crate) mod process;
 #[cfg(any(feature = "daemon", feature = "host"))]
 pub mod pty;
 pub mod repo_status;

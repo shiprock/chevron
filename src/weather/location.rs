@@ -65,12 +65,13 @@ fn parse_lat_lon(s: &str) -> Option<(f64, f64)> {
 }
 
 fn run_location_cmd(cmd: &str) -> Option<(f64, f64)> {
-    let mut child = Command::new("sh")
-        .args(["-c", cmd])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = crate::process::ChildGuard::spawn(
+        Command::new("sh")
+            .args(["-c", cmd])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
 
     let start = std::time::Instant::now();
     loop {

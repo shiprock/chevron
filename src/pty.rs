@@ -12,22 +12,45 @@
 //! `daemon`-feature subcommand and `host` is its own feature, so at
 //! least one must be enabled for this module to be needed.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::marker::PhantomData;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
-
-/// File descriptor of the PTY master, exposed to the SIGWINCH handler.
-/// `-1` sentinel means "no active PTY" (no handler to wake). `AtomicI32`
-/// because signal handlers must be async-signal-safe; `AtomicI32::store`
-/// is.
-pub(crate) static MASTER_FD_FOR_WINCH: AtomicI32 = AtomicI32::new(-1);
 
 /// Write end of the self-pipe used to wake the poll loop out of the
 /// kernel when SIGWINCH fires. Signal handlers can't run arbitrary Rust,
-/// but writing a single byte to a pipe is async-signal-safe.
-pub(crate) static WINCH_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+/// but writing a single byte to a pipe is async-signal-safe. `-1` while
+/// no [`WinchRegistration`] is alive.
+static WINCH_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+// ── Standard streams ────────────────────────────────────────────────────────
+
+/// The process's standard input, for the life of the process.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "stdio descriptors are owned by the process, not by a Rust value"
+)]
+pub(crate) const STDIN: BorrowedFd<'static> =
+    // SAFETY: the Rust runtime opens /dev/null onto any of descriptors
+    // 0-2 that is closed at startup, and nothing in this crate closes
+    // them, so they stay open for the process lifetime. `std` implements
+    // `AsFd for Stdin` the same way.
+    unsafe { BorrowedFd::borrow_raw(libc::STDIN_FILENO) };
+
+/// The process's standard output, for the life of the process.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "stdio descriptors are owned by the process, not by a Rust value"
+)]
+pub(crate) const STDOUT: BorrowedFd<'static> =
+    // SAFETY: as for `STDIN`.
+    unsafe { BorrowedFd::borrow_raw(libc::STDOUT_FILENO) };
 
 // ── PTY allocation ──────────────────────────────────────────────────────────
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place a PTY is allocated; both ends leave as OwnedFd"
+)]
 pub(crate) fn openpty_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut master: libc::c_int = 0;
     let mut slave: libc::c_int = 0;
@@ -66,72 +89,81 @@ pub(crate) fn openpty_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
 
 // ── Terminal helpers ────────────────────────────────────────────────────────
 
-pub(crate) fn is_tty(fd: RawFd) -> bool {
+pub(crate) fn is_tty(fd: BorrowedFd<'_>) -> bool {
     // SAFETY: isatty is safe on any int; returns 0/1.
-    unsafe { libc::isatty(fd) == 1 }
+    unsafe { libc::isatty(fd.as_raw_fd()) == 1 }
 }
 
-pub(crate) fn get_winsize(fd: RawFd) -> Option<libc::winsize> {
+pub(crate) fn get_winsize(fd: BorrowedFd<'_>) -> Option<libc::winsize> {
     // SAFETY: ioctl writes a libc::winsize into a stack-local; OK as
     // long as the fd is valid. If not, ioctl returns -1 and we
     // return None.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: ioctl writes a winsize into the &mut local; valid fd or
     // returns -1 (handled below).
-    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, std::ptr::addr_of_mut!(ws)) };
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGWINSZ, std::ptr::addr_of_mut!(ws)) };
     if rc == -1 { None } else { Some(ws) }
 }
 
-pub(crate) fn set_winsize(fd: RawFd, ws: libc::winsize) {
+pub(crate) fn set_winsize(fd: BorrowedFd<'_>, ws: libc::winsize) {
     // SAFETY: ioctl reads from `ws` which is a valid stack value.
     unsafe {
-        libc::ioctl(fd, libc::TIOCSWINSZ, std::ptr::addr_of!(ws));
+        libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, std::ptr::addr_of!(ws));
     }
 }
 
 /// Save the current termios for `fd` on construction, and restore it
 /// on Drop. Puts the fd into raw mode on construction; either way the
-/// cooked-mode state from before is restored.
-pub(crate) struct TermiosGuard {
-    fd: RawFd,
+/// cooked-mode state from before is restored. Borrowing the descriptor
+/// keeps the guard from outliving it.
+pub(crate) struct TermiosGuard<'fd> {
+    fd: BorrowedFd<'fd>,
     saved: libc::termios,
 }
 
-impl TermiosGuard {
-    pub(crate) fn install_raw_mode(fd: RawFd) -> std::io::Result<Self> {
+impl<'fd> TermiosGuard<'fd> {
+    pub(crate) fn install_raw_mode(fd: BorrowedFd<'fd>) -> std::io::Result<Self> {
         // SAFETY: termios is a plain C struct; zeroed initialisation
         // is a valid bit pattern that tcgetattr will fully overwrite.
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
         // SAFETY: tcgetattr writes a libc::termios via the out
         // parameter; the stack-local is well-aligned.
-        if unsafe { libc::tcgetattr(fd, std::ptr::addr_of_mut!(saved)) } != 0 {
+        if unsafe { libc::tcgetattr(fd.as_raw_fd(), std::ptr::addr_of_mut!(saved)) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
         let mut raw = saved;
         // SAFETY: cfmakeraw mutates termios in place; valid usage.
         unsafe { libc::cfmakeraw(std::ptr::addr_of_mut!(raw)) };
         // SAFETY: tcsetattr reads from a valid stack-local termios.
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, std::ptr::addr_of!(raw)) } != 0 {
+        if unsafe { libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, std::ptr::addr_of!(raw)) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(Self { fd, saved })
     }
 }
 
-impl Drop for TermiosGuard {
+impl Drop for TermiosGuard<'_> {
     fn drop(&mut self) {
         // Best-effort restoration: ignore errors. If this fails the
         // user's shell is in raw mode, which is bad — but there's
         // nothing actionable we can do from Drop.
         // SAFETY: self.saved was populated from a valid tcgetattr.
         unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, std::ptr::addr_of!(self.saved));
+            libc::tcsetattr(
+                self.fd.as_raw_fd(),
+                libc::TCSANOW,
+                std::ptr::addr_of!(self.saved),
+            );
         }
     }
 }
 
 // ── SIGWINCH self-pipe ──────────────────────────────────────────────────────
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place this pipe is created; both ends leave as OwnedFd"
+)]
 pub(crate) fn pipe_cloexec_nonblocking() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds: [libc::c_int; 2] = [0, 0];
     // pipe2 with O_CLOEXEC + O_NONBLOCK in one syscall avoids a TOCTOU
@@ -180,15 +212,38 @@ extern "C" fn sigwinch_handler(_signum: libc::c_int) {
     }
 }
 
-pub(crate) fn install_sigwinch_handler() {
+/// Routes SIGWINCH into the write end of a self-pipe for as long as this
+/// value lives, and disarms the handler when it drops. It borrows the
+/// pipe, so the compiler rejects a registration that outlives it: the
+/// handler cannot write into a closed descriptor — or into whatever later
+/// reuses its number — on any exit path, including errors and unwinding.
+pub(crate) struct WinchRegistration<'fd> {
+    _pipe: PhantomData<BorrowedFd<'fd>>,
+}
+
+impl<'fd> WinchRegistration<'fd> {
+    pub(crate) fn install(pipe: BorrowedFd<'fd>) -> Self {
+        WINCH_PIPE_WRITE.store(pipe.as_raw_fd(), Ordering::SeqCst);
+        install_sigwinch_handler();
+        Self { _pipe: PhantomData }
+    }
+}
+
+impl Drop for WinchRegistration<'_> {
+    fn drop(&mut self) {
+        WINCH_PIPE_WRITE.store(-1, Ordering::SeqCst);
+    }
+}
+
+fn install_sigwinch_handler() {
     // SAFETY: sigaction is a plain C struct; zeroed-out is a valid
     // bit pattern that we then populate field-by-field below.
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = sigwinch_handler as *const () as usize;
     sa.sa_flags = libc::SA_RESTART;
     // SAFETY: sigaction with a valid handler function pointer. The
-    // stored fds gate the handler's effect: both are reset to -1 when
-    // no PTY is active, so the handler becomes a no-op even though the
+    // stored fd gates the handler's effect: it is reset to -1 when no
+    // registration is alive, so the handler becomes a no-op even though the
     // OS-level handler stays installed for the process lifetime.
     unsafe {
         libc::sigemptyset(std::ptr::addr_of_mut!(sa.sa_mask));
@@ -216,7 +271,7 @@ pub(crate) struct PendingInput(Vec<u8>);
 
 impl PendingInput {
     /// For a master that [`set_nonblocking`] was applied to.
-    pub(crate) fn push(&mut self, master: RawFd, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, master: BorrowedFd<'_>, bytes: &[u8]) {
         self.0.extend_from_slice(bytes);
         self.flush(master);
     }
@@ -226,10 +281,11 @@ impl PendingInput {
     }
 
     /// Hand the PTY as much as it takes now.
-    pub(crate) fn flush(&mut self, master: RawFd) {
+    pub(crate) fn flush(&mut self, master: BorrowedFd<'_>) {
         while !self.0.is_empty() {
             // SAFETY: write from a buffer we own, for its length.
-            let n = unsafe { libc::write(master, self.0.as_ptr().cast(), self.0.len()) };
+            let n =
+                unsafe { libc::write(master.as_raw_fd(), self.0.as_ptr().cast(), self.0.len()) };
             if let Ok(n @ 1..) = usize::try_from(n) {
                 self.0.drain(..n);
                 continue;
@@ -244,7 +300,8 @@ impl PendingInput {
     }
 }
 
-pub(crate) fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    let fd = fd.as_raw_fd();
     // SAFETY: fcntl on a descriptor the caller owns.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     // SAFETY: as above.
@@ -254,7 +311,8 @@ pub(crate) fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn write_all(fd: RawFd, mut buf: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_all(fd: BorrowedFd<'_>, mut buf: &[u8]) -> std::io::Result<()> {
+    let fd = fd.as_raw_fd();
     while !buf.is_empty() {
         // SAFETY: write to a valid fd with a slice we own.
         let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
@@ -289,6 +347,27 @@ mod tests {
     }
 
     #[test]
+    fn winch_registration_disarms_the_handler_on_drop() {
+        use std::os::fd::AsFd;
+        let (r, w) = pipe_cloexec_nonblocking().unwrap();
+        let pending = |r: &OwnedFd| {
+            let mut buf = [0u8; 16];
+            // SAFETY: read into a stack buffer from a live non-blocking pipe.
+            unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) > 0 }
+        };
+        {
+            let _registration = WinchRegistration::install(w.as_fd());
+            // SAFETY: raise delivers SIGWINCH to this thread synchronously.
+            unsafe { libc::raise(libc::SIGWINCH) };
+            assert!(pending(&r), "registered handler should wake the pipe");
+        }
+        assert_eq!(WINCH_PIPE_WRITE.load(Ordering::SeqCst), -1);
+        // SAFETY: as above; the handler stays installed but is now inert.
+        unsafe { libc::raise(libc::SIGWINCH) };
+        assert!(!pending(&r), "dropped registration must not write");
+    }
+
+    #[test]
     fn termios_guard_restores_mode_on_drop() {
         // Use a freshly-allocated PTY slave as the test target so we
         // don't race with sibling tests or affect the process's real
@@ -300,6 +379,7 @@ mod tests {
         // makes literal equality flaky on PTY slaves.
         let (_master, slave) = openpty_pair().unwrap();
         let fd = slave.as_raw_fd();
+        let borrowed = std::os::fd::AsFd::as_fd(&slave);
 
         let read_lflag = |fd: i32| -> libc::tcflag_t {
             // SAFETY: tcgetattr writes a libc::termios via the out
@@ -315,7 +395,7 @@ mod tests {
             "fresh PTY slave should be in cooked mode"
         );
         {
-            let _guard = TermiosGuard::install_raw_mode(fd).unwrap();
+            let _guard = TermiosGuard::install_raw_mode(borrowed).unwrap();
             // In raw mode now: ICANON must be clear.
             assert!(
                 read_lflag(fd) & libc::ICANON == 0,

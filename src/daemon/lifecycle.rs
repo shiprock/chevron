@@ -25,7 +25,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -64,22 +64,20 @@ pub(super) fn request_shutdown() {
 
 /// Create the self-pipe and install SIGTERM/SIGINT handlers. Returns
 /// the read end for the accept loop.
-fn install_signal_handlers() -> io::Result<File> {
-    let mut fds = [0i32; 2];
-    // SAFETY: fds is a valid two-element out-array for pipe(2).
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: both fds were just returned by pipe(2). CLOEXEC keeps the
-    // pipe out of any spawned children; O_NONBLOCK on the write end
-    // keeps a signal storm from blocking inside the handler.
-    unsafe {
-        libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
-        libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
-        let flags = libc::fcntl(fds[1], libc::F_GETFL);
-        libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
-    }
-    SHUTDOWN_PIPE_W.store(fds[1], Ordering::Relaxed);
+fn install_signal_handlers() -> io::Result<OwnedFd> {
+    // CLOEXEC keeps the pipe out of spawned children (set atomically on
+    // Linux, so no concurrent spawn can inherit it); O_NONBLOCK on the write end
+    // keeps a signal storm from blocking inside the handler. The accept
+    // loop only polls the read end, so its O_NONBLOCK is immaterial.
+    let (read, write) = crate::pty::pipe_cloexec_nonblocking()?;
+    // The handler and the watchdog write here until the process exits,
+    // so the static holds the write end for the process lifetime.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ownership passes to the process-lifetime static the signal handler reads"
+    )]
+    let write = write.into_raw_fd();
+    SHUTDOWN_PIPE_W.store(write, Ordering::Relaxed);
     // SAFETY: installing a handler that only calls write(2) — async-
     // signal-safe per POSIX. SA_RESTART keeps unrelated syscalls from
     // spuriously failing with EINTR.
@@ -91,8 +89,7 @@ fn install_signal_handlers() -> io::Result<File> {
         libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
     }
-    // SAFETY: fds[0] is the pipe read end, owned by no one else.
-    Ok(unsafe { File::from_raw_fd(fds[0]) })
+    Ok(read)
 }
 
 /// Idle timeout from the environment; `0` disables idle exit.
@@ -204,6 +201,10 @@ fn detach_from_spawner() {
         .filter(|fd| *fd > 2)
         .collect();
     for fd in inherited {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "inherited descriptors have no Rust owner to drop"
+        )]
         // SAFETY: nothing in this process has opened a descriptor yet —
         // this runs first in `serve` — so every one above stdio came
         // from the parent and closing it invalidates no Rust handle.
@@ -274,7 +275,7 @@ pub fn serve() -> io::Result<()> {
     drop(ownership);
 
     let mut hooks = listener::ServeHooks::detached();
-    hooks.wake = Some(install_signal_handlers()?.into());
+    hooks.wake = Some(install_signal_handlers()?);
 
     // Leave the target absent if import fails so the next startup can
     // retry. Opening an empty database here would suppress later imports.

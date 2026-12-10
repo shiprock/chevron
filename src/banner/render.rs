@@ -1349,11 +1349,11 @@ fn write_kitty_graphics(png_data: &[u8], out: &mut impl Write) {
 fn write_via_chafa(png_data: &[u8]) {
     use std::process::{Command, Stdio};
 
-    let Ok(mut child) = Command::new("chafa")
-        .args(["--size=80x25", "-"])
-        .stdin(Stdio::piped())
-        .spawn()
-    else {
+    let Ok(mut child) = crate::process::ChildGuard::spawn(
+        Command::new("chafa")
+            .args(["--size=80x25", "-"])
+            .stdin(Stdio::piped()),
+    ) else {
         // chafa not available, write raw PNG as last resort
         let mut out = io::stdout().lock();
         out.write_all(png_data).ok();

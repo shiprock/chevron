@@ -44,7 +44,7 @@ pub(super) fn supervise(mut command: Command, timeout: Duration) -> Option<RepoS
         .stdout(OwnedFd::from(child_io))
         .stderr(Stdio::null());
     let deadline = Instant::now() + timeout;
-    let mut child = command.spawn().ok()?;
+    let mut child = crate::process::ChildGuard::spawn(&mut command).ok()?;
     // The builder retains stdio descriptors for reuse. Close its copies
     // so the parent can see EOF when the child exits.
     drop(command);

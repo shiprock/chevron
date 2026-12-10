@@ -119,14 +119,15 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 fn run_in_with_timeout(command: &str, timeout: Duration, cwd: &Path) -> Option<String> {
     let start = Instant::now();
-    let mut child = Command::new("sh")
-        .args(["-c", command])
-        .current_dir(cwd)
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = crate::process::ChildGuard::spawn(
+        Command::new("sh")
+            .args(["-c", command])
+            .current_dir(cwd)
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     let mut complete = false;
     let result = (|| {
         let mut stdout = child.stdout.take()?;
