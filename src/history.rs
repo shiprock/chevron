@@ -727,7 +727,9 @@ fn show_output(id: &str) -> i32 {
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("chevron history: no captured output for {id}");
+            eprintln!(
+                "chevron history: no captured output for {id} (never captured, or removed by retention)"
+            );
             return 1;
         }
         Err(e) => {

@@ -3169,6 +3169,36 @@ fn history_show_output_missing_id_exits_one() {
     assert!(stderr.contains("no captured output"), "stderr: {stderr}");
 }
 
+#[test]
+fn daemon_prunes_captured_output_past_retention_at_startup() {
+    let runtime = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let outputs = state.path().join("outputs");
+    std::fs::create_dir(&outputs).unwrap();
+    let old = outputs.join("01ARZ3NDEKTSV4RRFFQ69G5FAV.log");
+    let fresh = outputs.join("01ARZ3NDEKTSV4RRFFQ69G5FAW.log");
+    std::fs::write(&old, b"old output").unwrap();
+    std::fs::write(&fresh, b"fresh output").unwrap();
+    let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(48);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(two_days_ago)
+        .unwrap();
+
+    let state_dir = state.path().to_str().unwrap();
+    let _daemon = DaemonGuard::start_customized(
+        runtime,
+        &[
+            ("CHEVRON_STATE_DIR", state_dir),
+            ("CHEVRON_CAPTURE_RETENTION_DAYS", "1"),
+        ],
+    );
+    wait_until("the expired capture log to be pruned", 10, || !old.exists());
+    assert!(fresh.exists(), "a log within retention was removed");
+}
+
 // ── subscribe (chevron-1yn.3 Phase 3) ────────────────────────────────────────
 
 #[test]

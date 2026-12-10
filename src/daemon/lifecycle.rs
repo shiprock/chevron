@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{client, listener, paths, spool, state};
+use crate::capture;
 
 /// Idle timeout default; override with `CHEVRON_DAEMON_IDLE_TIMEOUT_MS`.
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
@@ -300,7 +301,17 @@ pub fn serve() -> io::Result<()> {
         let _ = spool::ingest_from(&dir.join(paths::SPOOL_DIR), &state_tx, &hooks.intake);
     }
 
-    spawn_watchdog(&hooks, state_tx.clone(), Arc::clone(&claim))?;
+    let outputs = state_dir.join(paths::OUTPUTS_DIR);
+    let retention = capture::RetentionPolicy::from_env();
+    let _ = capture::prune_outputs(&outputs, SystemTime::now(), &retention);
+
+    spawn_watchdog(
+        &hooks,
+        state_tx.clone(),
+        Arc::clone(&claim),
+        outputs,
+        retention,
+    )?;
 
     if let Some(cwd) = std::env::var_os(super::INITIAL_CWD_ENV)
         .map(std::path::PathBuf::from)
@@ -327,9 +338,13 @@ pub fn serve() -> io::Result<()> {
     Ok(())
 }
 
+/// How often the watchdog prunes captured output.
+const PRUNE_INTERVAL: Duration = Duration::from_hours(1);
+
 /// Watchdog thread. Every tick it renews the claim on the runtime
 /// directory — stepping down once another daemon holds it — and drains
-/// the event spool; when idle exit is enabled it also retires the
+/// the event spool; every [`PRUNE_INTERVAL`] it prunes captured output;
+/// when idle exit is enabled it also retires the
 /// daemon once there has been no client connection for the timeout AND
 /// no subscriber relay is attached (a relay means a shell is alive and
 /// waiting for live-prompt events). FS-watcher traffic deliberately
@@ -339,6 +354,8 @@ fn spawn_watchdog(
     hooks: &listener::ServeHooks,
     state_tx: std::sync::mpsc::Sender<state::StateMsg>,
     claim: Arc<Claim>,
+    outputs: PathBuf,
+    retention: capture::RetentionPolicy,
 ) -> io::Result<()> {
     let timeout = idle_timeout();
     let tick = if timeout.is_zero() {
@@ -354,6 +371,7 @@ fn spawn_watchdog(
     std::thread::Builder::new()
         .name("chevrond-watchdog".into())
         .spawn(move || {
+            let mut last_prune = Instant::now();
             loop {
                 std::thread::sleep(tick);
                 if shutting_down.load(Ordering::SeqCst) {
@@ -364,6 +382,10 @@ fn spawn_watchdog(
                     return;
                 }
                 let _ = spool::ingest(&state_tx, &intake);
+                if last_prune.elapsed() >= PRUNE_INTERVAL {
+                    let _ = capture::prune_outputs(&outputs, SystemTime::now(), &retention);
+                    last_prune = Instant::now();
+                }
                 if timeout.is_zero() {
                     continue;
                 }

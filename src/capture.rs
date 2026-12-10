@@ -38,6 +38,16 @@
 //! `output_truncated=true` is reported in `CMD_END` so subsequent
 //! `chevron history --show-output` displays a "(truncated)" marker.
 //!
+//! ## Retention
+//!
+//! The daemon prunes `outputs/` with [`prune_outputs`] at startup and
+//! hourly: logs older than `CHEVRON_CAPTURE_RETENTION_DAYS` (default
+//! 30), then the oldest logs while the rest exceed
+//! `CHEVRON_CAPTURE_MAX_TOTAL_MB` (default 1024). `0` disables either
+//! limit. A log modified within the last hour is never removed, so a
+//! capture still being written survives and the size budget is soft.
+//! History rows outlive their logs.
+//!
 //! ## What can go wrong
 //!
 //! - Panic between raw-mode-enter and termios-restore: handled via
@@ -72,6 +82,18 @@ use crate::pty::{
 /// truncate the tail and mark `output_truncated=true` on the row.
 pub const DEFAULT_MAX_CAPTURE_MB: u64 = 10;
 
+/// Default age limit for captured output, in days. Overridable via
+/// `CHEVRON_CAPTURE_RETENTION_DAYS`; `0` disables it.
+pub const DEFAULT_RETENTION_DAYS: u64 = 30;
+
+/// Default total size budget for captured output, in MB. Overridable via
+/// `CHEVRON_CAPTURE_MAX_TOTAL_MB`; `0` disables it.
+pub const DEFAULT_MAX_TOTAL_MB: u64 = 1024;
+
+/// A log modified this recently is never pruned: it may belong to a
+/// capture still in progress.
+const PRUNE_GRACE: Duration = Duration::from_hours(1);
+
 /// Dispatch a `chevron capture …` invocation. Returns the child's
 /// exit code (or a non-zero error if we couldn't even start). The
 /// shell user typically aliases this as `chcap` for brevity.
@@ -82,8 +104,13 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!();
         eprintln!("Wraps <cmd> in a PTY-interposing capture wrapper. The terminal");
         eprintln!("sees output in real time; bytes are also written to");
-        eprintln!("$CHEVRON_SOCKET_DIR/outputs/<id>.log capped at");
+        eprintln!("<state dir>/outputs/<id>.log capped at");
         eprintln!("{DEFAULT_MAX_CAPTURE_MB} MB (override via CHEVRON_CAPTURE_MAX_MB).");
+        eprintln!();
+        eprintln!("The daemon removes logs older than {DEFAULT_RETENTION_DAYS} days");
+        eprintln!("(CHEVRON_CAPTURE_RETENTION_DAYS), then the oldest logs while the");
+        eprintln!("rest exceed {DEFAULT_MAX_TOTAL_MB} MB (CHEVRON_CAPTURE_MAX_TOTAL_MB).");
+        eprintln!("0 disables either limit. Logs written in the last hour are kept.");
         eprintln!();
         eprintln!("Recommended alias: `alias chcap='chevron capture'`");
         return i32::from(args.is_empty());
@@ -431,6 +458,92 @@ fn pty_io_loop(
     Ok((total_written, truncated))
 }
 
+// ── retention ───────────────────────────────────────────────────────────────
+
+/// Limits [`prune_outputs`] enforces. `None` disables a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub max_age: Option<Duration>,
+    pub max_total_bytes: Option<u64>,
+}
+
+impl RetentionPolicy {
+    /// The policy from `CHEVRON_CAPTURE_RETENTION_DAYS` and
+    /// `CHEVRON_CAPTURE_MAX_TOTAL_MB`. An unparsable value falls back to
+    /// the default; `0` disables the limit.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let knob = |var: &str, default: u64| {
+            Some(
+                std::env::var(var)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(default),
+            )
+            .filter(|&n| n != 0)
+        };
+        Self {
+            max_age: knob("CHEVRON_CAPTURE_RETENTION_DAYS", DEFAULT_RETENTION_DAYS)
+                .map(|days| Duration::from_secs(days.saturating_mul(24 * 60 * 60))),
+            max_total_bytes: knob("CHEVRON_CAPTURE_MAX_TOTAL_MB", DEFAULT_MAX_TOTAL_MB)
+                .map(|mb| mb.saturating_mul(1024 * 1024)),
+        }
+    }
+}
+
+/// Whether `name` is a capture log, `<ULID>.log`.
+fn is_capture_log(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_suffix(".log"))
+        .is_some_and(|id| ulid::Ulid::from_string(id).is_ok())
+}
+
+/// Remove capture logs in `dir` that `policy` no longer keeps, as of
+/// `now`: first every log older than the age limit, then the oldest logs
+/// while the remainder exceeds the size budget. Logs within
+/// [`PRUNE_GRACE`] of `now` are kept regardless. Only regular files named
+/// `<ULID>.log` directly in `dir` are considered. Returns how many files
+/// this call removed; a missing directory removes nothing.
+#[must_use]
+pub fn prune_outputs(dir: &Path, now: SystemTime, policy: &RetentionPolicy) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    // `DirEntry::metadata` does not follow symlinks, so a link is not a file.
+    let mut logs: Vec<(SystemTime, u64, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| is_capture_log(&entry.file_name()))
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
+            Some((meta.modified().ok()?, meta.len(), entry.path()))
+        })
+        .collect();
+    logs.sort_by_key(|&(modified, ..)| modified);
+
+    let mut total: u64 = logs.iter().map(|&(_, len, _)| len).sum();
+    let mut removed = 0;
+    // Oldest first: once a log is too young to expire and the budget is
+    // met, every later log is too.
+    for (modified, len, path) in &logs {
+        // A modification time in the future reads as age zero.
+        let age = now.duration_since(*modified).unwrap_or_default();
+        let expired = policy.max_age.is_some_and(|max| age > max);
+        let over_budget = policy.max_total_bytes.is_some_and(|max| total > max);
+        if age < PRUNE_GRACE || !(expired || over_budget) {
+            break;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                removed += 1;
+                total -= len;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => total -= len,
+            Err(_) => {}
+        }
+    }
+    removed
+}
+
 // ── file mode helpers ───────────────────────────────────────────────────────
 
 fn set_dir_mode(path: &Path, mode: u32) {
@@ -505,6 +618,156 @@ fn now_unix_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
+
+    const HOUR: Duration = Duration::from_hours(1);
+    const DAY: Duration = Duration::from_hours(24);
+
+    fn policy(max_age: Option<Duration>, max_total_bytes: Option<u64>) -> RetentionPolicy {
+        RetentionPolicy {
+            max_age,
+            max_total_bytes,
+        }
+    }
+
+    /// Write a `<ULID>.log` of `len` bytes last modified `age` before `now`.
+    fn log(dir: &Path, now: SystemTime, age: Duration, len: usize) -> PathBuf {
+        let path = dir.join(format!("{}.log", ulid::Ulid::generate()));
+        std::fs::write(&path, vec![b'x'; len]).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(now - age)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn prune_removes_logs_past_the_age_limit_and_keeps_newer_ones() {
+        let tmp = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let old = log(tmp.path(), now, 31 * DAY, 10);
+        let older = log(tmp.path(), now, 90 * DAY, 10);
+        let young = log(tmp.path(), now, 29 * DAY, 10);
+        let removed = prune_outputs(tmp.path(), now, &policy(Some(30 * DAY), None));
+        assert_eq!(removed, 2);
+        assert!(!old.exists());
+        assert!(!older.exists());
+        assert!(young.exists());
+    }
+
+    #[test]
+    fn prune_removes_oldest_first_until_within_budget() {
+        let tmp = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let oldest = log(tmp.path(), now, 5 * HOUR, 100);
+        let older = log(tmp.path(), now, 4 * HOUR, 100);
+        let newer = log(tmp.path(), now, 3 * HOUR, 100);
+        let newest = log(tmp.path(), now, 2 * HOUR, 100);
+        let removed = prune_outputs(tmp.path(), now, &policy(None, Some(250)));
+        assert_eq!(removed, 2);
+        assert!(!oldest.exists());
+        assert!(!older.exists());
+        assert!(newer.exists());
+        assert!(newest.exists());
+    }
+
+    #[test]
+    fn prune_keeps_logs_within_the_grace_period_even_over_budget_or_expired() {
+        let tmp = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let stale = log(tmp.path(), now, 2 * HOUR, 100);
+        let recent = log(tmp.path(), now, Duration::from_mins(59), 100);
+        let future = log(tmp.path(), now, Duration::ZERO, 100);
+        File::options()
+            .write(true)
+            .open(&future)
+            .unwrap()
+            .set_modified(now + DAY)
+            .unwrap();
+        // Any age expires and the budget can never be met.
+        let removed = prune_outputs(
+            tmp.path(),
+            now,
+            &policy(Some(Duration::from_secs(1)), Some(1)),
+        );
+        assert_eq!(removed, 1);
+        assert!(!stale.exists());
+        assert!(recent.exists());
+        assert!(future.exists());
+    }
+
+    #[test]
+    fn prune_with_both_limits_disabled_removes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let old = log(tmp.path(), now, 365 * DAY, 1000);
+        assert_eq!(prune_outputs(tmp.path(), now, &policy(None, None)), 0);
+        assert!(old.exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_zero_knob_disables_its_limit() {
+        unsafe {
+            std::env::set_var("CHEVRON_CAPTURE_RETENTION_DAYS", "0");
+            std::env::set_var("CHEVRON_CAPTURE_MAX_TOTAL_MB", "0");
+        }
+        let disabled = RetentionPolicy::from_env();
+        unsafe {
+            std::env::set_var("CHEVRON_CAPTURE_RETENTION_DAYS", "2");
+            std::env::set_var("CHEVRON_CAPTURE_MAX_TOTAL_MB", "not a number");
+        }
+        let set = RetentionPolicy::from_env();
+        unsafe {
+            std::env::remove_var("CHEVRON_CAPTURE_RETENTION_DAYS");
+            std::env::remove_var("CHEVRON_CAPTURE_MAX_TOTAL_MB");
+        }
+        let defaults = RetentionPolicy::from_env();
+        assert_eq!(disabled, policy(None, None));
+        assert_eq!(set, policy(Some(2 * DAY), Some(DEFAULT_MAX_TOTAL_MB << 20)));
+        assert_eq!(
+            defaults,
+            policy(
+                Some(DAY * u32::try_from(DEFAULT_RETENTION_DAYS).unwrap()),
+                Some(DEFAULT_MAX_TOTAL_MB << 20)
+            )
+        );
+    }
+
+    #[test]
+    fn prune_ignores_everything_but_ulid_logs_directly_in_the_directory() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("outputs");
+        std::fs::create_dir(&dir).unwrap();
+        let now = SystemTime::now();
+        let age = 365 * DAY;
+        let set_old = |path: &Path| {
+            File::open(path).unwrap().set_modified(now - age).unwrap();
+        };
+        let other = dir.join("notes.log");
+        let short = dir.join("01ARZ3NDEKTSV4RRFFQ69G5FA.log");
+        let no_ext = dir.join(ulid::Ulid::generate().to_string());
+        for path in [&other, &short, &no_ext] {
+            std::fs::write(path, b"keep").unwrap();
+            set_old(path);
+        }
+        let subdir = dir.join(format!("{}.log", ulid::Ulid::generate()));
+        std::fs::create_dir(&subdir).unwrap();
+        let nested = log(&subdir, now, age, 10);
+        let target = log(tmp.path(), now, age, 10);
+        let link = dir.join(format!("{}.log", ulid::Ulid::generate()));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let all = policy(Some(Duration::from_secs(1)), Some(1));
+        assert_eq!(prune_outputs(&dir, now, &all), 0);
+        for path in [&other, &short, &no_ext, &subdir, &nested, &target] {
+            assert!(path.exists(), "{} was removed", path.display());
+        }
+        assert!(link.symlink_metadata().is_ok(), "the symlink was removed");
+        assert_eq!(prune_outputs(&tmp.path().join("missing"), now, &all), 0);
+    }
 
     #[test]
     fn run_with_no_args_prints_usage_and_exits_one() {

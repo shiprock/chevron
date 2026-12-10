@@ -350,6 +350,14 @@ for tests and side-by-side instances), then `$XDG_STATE_HOME/chevron`, then
 `$HOME/.local/state/chevron`, then the runtime root; only absolute values count. The
 `confstr` fallbacks and the shared validation primitive below are not built yet.
 
+Captured output (`outputs/<ULID>.log`) is pruned by the daemon at startup and then
+hourly from its watchdog. Logs older than `CHEVRON_CAPTURE_RETENTION_DAYS` (default 30)
+go first; then, while the remaining logs exceed `CHEVRON_CAPTURE_MAX_TOTAL_MB` (default
+1024), the oldest go. `0` disables either limit. A log modified within the last hour
+is never removed, which protects a capture in progress and makes the size budget soft.
+Only regular files directly in `outputs/` whose names parse as a ULID with `.log` are
+candidates. History rows are kept; `--show-output` reports a removed log as missing.
+
 Validation is one primitive shared by both roots. Create the leaf directory with an
 exclusive `mkdir` at mode 0700. If it already exists, open it with `O_DIRECTORY` and
 `O_NOFOLLOW`, `fstat` the descriptor, and require owner equal to the effective UID,
