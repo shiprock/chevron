@@ -2814,4 +2814,103 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         assert!(worktree_watch_dirs(tmp.path(), 1000).is_none());
     }
+    /// Per-worktree bookkeeping must stay bounded by the watch set for
+    /// workdirs whose scans fail, whose repositories are gone, or whose
+    /// completions are rejected. Every key of `last_query`,
+    /// `last_invalidated`, `last_broadcast`, `pending_broadcasts`, and
+    /// `cache` is a watched workdir, `watches` never exceeds
+    /// [`MAX_WATCHES`], and the refresh queue and waiters drain.
+    #[test]
+    fn per_worktree_state_stays_within_watched_workdirs() {
+        let mut state = State::with_scan(None, open_memory_db().unwrap(), Arc::new(|_, _| None));
+        let (tx, rx) = mpsc::channel();
+        let check = |state: &State, step: &str| {
+            let watched: HashSet<&PathBuf> = state.watches.keys().collect();
+            assert!(state.watches.len() <= MAX_WATCHES, "{step}: watches");
+            assert!(
+                state.last_query.keys().all(|k| watched.contains(k)),
+                "{step}: last_query"
+            );
+            assert!(
+                state.last_invalidated.keys().all(|k| watched.contains(k)),
+                "{step}: last_invalidated"
+            );
+            assert!(
+                state.last_broadcast.keys().all(|k| watched.contains(k)),
+                "{step}: last_broadcast"
+            );
+            assert!(
+                state.pending_broadcasts.iter().all(|k| watched.contains(k)),
+                "{step}: pending_broadcasts"
+            );
+            assert!(
+                state.cache.keys().all(|k| watched.contains(k)),
+                "{step}: cache"
+            );
+        };
+        let missing = PathBuf::from("/nonexistent/chevron-bounded-state");
+        for i in 0..2 * MAX_WATCHES {
+            // A query for a repository that no longer exists.
+            let queried = missing.join(format!("query-{i}"));
+            let (reply, _hit) = mpsc::channel();
+            state.query_status(&queried, &queried.join(".git"), test_ttl(), &reply);
+            check(&state, "query");
+
+            // A cold prompt whose refresh scan always fails.
+            let cold = missing.join(format!("cold-{i}"));
+            let response =
+                state.prompt_status(&cold, &cold.join(".git"), ("main", false), test_ttl());
+            assert!(matches!(response, Response::Refreshing(None)));
+            let (snapshot, _snapshot_rx) = mpsc::channel();
+            state.queue_refresh(
+                GitRefresh {
+                    workdir: cold.clone(),
+                    git_dir: cold.join(".git"),
+                    tx: tx.clone(),
+                },
+                Some(ColdWaiter {
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reply: snapshot,
+                }),
+            );
+            check(&state, "queue");
+
+            // A completion that loses to a later invalidation.
+            let rejected = missing.join(format!("rejected-{i}"));
+            state.observe_git_dir(&rejected.join(".git"), &rejected, Instant::now());
+            let computed_at = Instant::now();
+            state.invalidate_worktree(rejected.clone(), Instant::now());
+            assert!(!state.insert(
+                &rejected,
+                &rejected.join(".git"),
+                fixture("main"),
+                computed_at
+            ));
+            check(&state, "rejected insert");
+
+            // A standalone result computed before any eviction.
+            let standalone = missing.join(format!("standalone-{i}"));
+            let old = make_past(Duration::from_hours(1));
+            state.insert(&standalone, &standalone.join(".git"), fixture("main"), old);
+            check(&state, "standalone insert");
+
+            while !state.refreshing.is_empty() || !state.refresh_queue.is_empty() {
+                let Ok(StateMsg::PromptRefreshDone {
+                    workdir,
+                    git_dir,
+                    computed_at,
+                    status,
+                }) = rx.recv_timeout(Duration::from_secs(5))
+                else {
+                    panic!("expected a refresh completion");
+                };
+                state.finish_refresh(workdir, &git_dir, computed_at, status);
+                state.start_refreshes();
+                check(&state, "finish");
+            }
+        }
+        assert!(state.last_eviction.is_some(), "eviction never ran");
+        assert_eq!(state.last_query.len(), MAX_WATCHES);
+        assert!(state.refresh_waiters.is_empty());
+    }
 }
