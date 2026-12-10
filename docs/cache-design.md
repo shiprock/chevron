@@ -71,8 +71,8 @@ and must not leak through filenames, world-readable files or routine diagnostics
 The shared-location exposure is concrete today. The prompt cache directory falls
 back to `/tmp` when `XDG_RUNTIME_DIR` is unset, which is the normal state on macOS
 and on Linux sessions that did not pass through a systemd login, such as containers
-and non-systemd distributions. The instant-prompt spool file and the custom-command
-cache use `TMPDIR`, falling back to `/tmp`; macOS sets a private per-user `TMPDIR` by
+and non-systemd distributions. The instant-prompt spool file uses `TMPDIR`, falling
+back to `/tmp`; macOS sets a private per-user `TMPDIR` by
 default and most Linux sessions do not. Wherever one of these resolves to a shared
 directory, another local user can precreate the per-UID directory or the PID-named
 file. The kill switch and secure storage slices must be verified on both

@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::color::{arrow, fg};
+use crate::config::env_dir;
 use crate::segments::prompt::PromptContext;
 use crate::segments::registry::{Segment, SegmentOutput};
 
@@ -51,7 +52,13 @@ impl Segment for CustomCommandSegment {
         let background = seg_config.and_then(|c| c.bg).unwrap_or(DEFAULT_BG);
         let foreground = seg_config.and_then(|c| c.fg).unwrap_or(DEFAULT_FG);
 
-        let output = get_cached_output_in(command, cache_secs, timeout_ms, Path::new(&ctx.pwd));
+        let output = get_cached_output_in(
+            cache_dir().as_deref(),
+            command,
+            cache_secs,
+            timeout_ms,
+            Path::new(&ctx.pwd),
+        );
         let Some(output) = output else {
             return empty;
         };
@@ -70,48 +77,113 @@ impl Segment for CustomCommandSegment {
     }
 }
 
-fn cache_path_in(command: &str, cwd: &Path) -> PathBuf {
+/// Directory holding one cache file per (command, directory) pair:
+/// `$XDG_CACHE_HOME/chevron/command`, or `$HOME/.cache/chevron/command`.
+/// `None` when neither names an absolute directory; output is then uncached
+/// rather than written relative to the prompt's working directory.
+fn cache_dir() -> Option<PathBuf> {
+    let base = env_dir("XDG_CACHE_HOME").or_else(|| Some(env_dir("HOME")?.join(".cache")))?;
+    Some(base.join("chevron").join("command"))
+}
+
+fn cache_path_in(dir: &Path, command: &str, cwd: &Path) -> PathBuf {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     command.hash(&mut hasher);
     cwd.canonicalize()
         .unwrap_or_else(|_| cwd.to_path_buf())
         .hash(&mut hasher);
     let hash = hasher.finish();
-    std::env::temp_dir().join(format!("chevron-cmd-{hash:016x}.cache"))
+    dir.join(format!("{hash:016x}.cache"))
+}
+
+/// Age of a cache file. A missing or future mtime counts as infinitely old.
+fn age(meta: &std::fs::Metadata, now: SystemTime) -> Duration {
+    meta.modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .unwrap_or(Duration::MAX)
 }
 
 fn get_cached_output_in(
+    dir: Option<&Path>,
     command: &str,
     cache_secs: u64,
     timeout_ms: u64,
     cwd: &Path,
 ) -> Option<String> {
-    let path = cache_path_in(command, cwd);
+    let timeout = Duration::from_millis(timeout_ms);
+    let Some(dir) = dir else {
+        return run_in_with_timeout(command, timeout, cwd);
+    };
+    let path = cache_path_in(dir, command, cwd);
+    let ttl = Duration::from_secs(cache_secs);
 
     // Check cache freshness
     if let Ok(meta) = std::fs::metadata(&path)
-        && let Ok(modified) = meta.modified()
+        && age(&meta, SystemTime::now()) < ttl
+        && let Ok(contents) = std::fs::read_to_string(&path)
     {
-        let age = SystemTime::now()
-            .duration_since(modified)
-            .unwrap_or(Duration::MAX);
-        if age < Duration::from_secs(cache_secs)
-            && let Ok(contents) = std::fs::read_to_string(&path)
-        {
-            let trimmed = contents.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
+        let trimmed = contents.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
         }
     }
 
     // Cache miss: run the command
-    let output = run_in_with_timeout(command, Duration::from_millis(timeout_ms), cwd)?;
+    let output = run_in_with_timeout(command, timeout, cwd)?;
 
     // Write to cache (best-effort)
-    let _ = std::fs::write(&path, &output);
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(&path, &output);
+        prune(dir, ttl);
+    }
 
     Some(output)
+}
+
+// Every directory a prompt renders in gets its own cache file, so expired
+// entries are removed. The scan runs at most once per interval, and only after
+// a cache miss has already run the command.
+const PRUNE_INTERVAL: Duration = Duration::from_hours(1);
+const PRUNE_MARKER: &str = ".last-prune";
+
+/// Remove `*.cache` files in `dir` that are at least `ttl` old, unless the
+/// marker records a scan within the last [`PRUNE_INTERVAL`]. Best-effort.
+fn prune(dir: &Path, ttl: Duration) {
+    let marker = dir.join(PRUNE_MARKER);
+    let now = SystemTime::now();
+    if std::fs::metadata(&marker).is_ok_and(|meta| age(&meta, now) < PRUNE_INTERVAL) {
+        return;
+    }
+    // Claim the interval before scanning so concurrent prompts skip it.
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&marker)
+    else {
+        return;
+    };
+    if file.set_modified(now).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension() != Some("cache".as_ref()) {
+            continue;
+        }
+        // DirEntry::metadata does not follow symlinks, so only regular files
+        // in this directory are removed.
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && age(&meta, now) >= ttl
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 // Bound memory independently of the time budget; oversized output is omitted.
@@ -193,10 +265,14 @@ fn run_in_with_timeout(command: &str, timeout: Duration, cwd: &Path) -> Option<S
 mod tests {
     use super::*;
     fn cache_path(command: &str) -> PathBuf {
-        cache_path_in(command, &std::env::current_dir().unwrap())
+        cache_path_in(
+            Path::new("/cache"),
+            command,
+            &std::env::current_dir().unwrap(),
+        )
     }
-    fn get_cached_output(command: &str, secs: u64, ms: u64) -> Option<String> {
-        get_cached_output_in(command, secs, ms, &std::env::current_dir().unwrap())
+    fn get_cached_output(dir: Option<&Path>, command: &str, secs: u64, ms: u64) -> Option<String> {
+        get_cached_output_in(dir, command, secs, ms, &std::env::current_dir().unwrap())
     }
     fn run_with_timeout(command: &str, timeout: Duration) -> Option<String> {
         run_in_with_timeout(command, timeout, &std::env::current_dir().unwrap())
@@ -245,15 +321,86 @@ mod tests {
 
     #[test]
     fn cached_output_roundtrip() {
-        let output = get_cached_output("echo cached-test", 60, 5000);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("command");
+        let output = get_cached_output(Some(&dir), "echo cached-test", 60, 5000);
         assert_eq!(output.unwrap(), "cached-test");
+        let path = cache_path_in(&dir, "echo cached-test", &std::env::current_dir().unwrap());
+        std::fs::write(&path, "from-cache").unwrap();
 
         // Second call should hit cache
-        let output2 = get_cached_output("echo cached-test", 60, 5000);
-        assert_eq!(output2.unwrap(), "cached-test");
+        let output2 = get_cached_output(Some(&dir), "echo cached-test", 60, 5000);
+        assert_eq!(output2.unwrap(), "from-cache");
+    }
 
-        // Clean up
-        let _ = std::fs::remove_file(cache_path("echo cached-test"));
+    #[test]
+    fn uncached_without_cache_dir() {
+        let output = get_cached_output(None, "echo uncached", 60, 5000);
+        assert_eq!(output.unwrap(), "uncached");
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    #[test]
+    fn regression_prune_removes_expired_entries_and_keeps_fresh_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ttl = Duration::from_secs(30);
+        let stale = dir.join("0000000000000001.cache");
+        let fresh = dir.join("0000000000000002.cache");
+        let other = dir.join("unrelated");
+        for path in [&stale, &fresh, &other] {
+            std::fs::write(path, "x").unwrap();
+        }
+        set_age(&stale, ttl + Duration::from_secs(1));
+        set_age(&other, Duration::from_hours(24));
+
+        prune(dir, ttl);
+        assert!(!stale.exists(), "expired entry must be removed");
+        assert!(fresh.exists(), "unexpired entry must be kept");
+        assert!(other.exists(), "only cache entries are removed");
+
+        // The marker rate-limits the next scan.
+        set_age(&fresh, ttl + Duration::from_secs(1));
+        prune(dir, ttl);
+        assert!(fresh.exists(), "scan must not repeat within the interval");
+
+        set_age(&dir.join(PRUNE_MARKER), PRUNE_INTERVAL);
+        prune(dir, ttl);
+        assert!(!fresh.exists(), "scan runs again once the interval passes");
+    }
+
+    #[test]
+    fn regression_cache_miss_prunes_entries_from_other_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("command");
+        std::fs::create_dir(&dir).unwrap();
+        let elsewhere = dir.join("00000000000000ff.cache");
+        std::fs::write(&elsewhere, "old").unwrap();
+        set_age(&elsewhere, Duration::from_secs(31));
+
+        let output = get_cached_output(Some(&dir), "echo current", 30, 5000);
+        assert_eq!(output.unwrap(), "current");
+        assert!(!elsewhere.exists());
+        let current = cache_path_in(&dir, "echo current", &std::env::current_dir().unwrap());
+        assert_eq!(std::fs::read_to_string(current).unwrap(), "current");
+    }
+
+    #[test]
+    fn prune_does_not_follow_symlinked_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("command");
+        std::fs::create_dir(&dir).unwrap();
+        let target = tmp.path().join("target.cache");
+        std::fs::write(&target, "keep").unwrap();
+        set_age(&target, Duration::from_hours(24));
+        std::os::unix::fs::symlink(&target, dir.join("0000000000000003.cache")).unwrap();
+
+        prune(&dir, Duration::from_secs(30));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
     }
     #[test]
     fn regression_timeout_covers_descendant_stdout() {
@@ -284,7 +431,7 @@ mod tests {
             return;
         };
         let command = std::env::var("CHEVRON_TEST_COMMAND").unwrap();
-        let result = get_cached_output(&command, 30, 2000).unwrap();
+        let result = get_cached_output(cache_dir().as_deref(), &command, 30, 2000).unwrap();
         std::fs::write(output_path, result).unwrap();
     }
 
@@ -301,7 +448,7 @@ mod tests {
                     "segments::custom_command::tests::regression_cache_worker",
                 ])
                 .current_dir(&cwd)
-                .env("TMPDIR", tmp.path())
+                .env("XDG_CACHE_HOME", tmp.path())
                 .env(
                     "CHEVRON_TEST_COMMAND",
                     format!("pwd # {}", tmp.path().display()),
