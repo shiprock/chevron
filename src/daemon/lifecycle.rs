@@ -462,6 +462,14 @@ pub fn pid_alive(pid: u32) -> bool {
     unsafe { libc::kill(signed, 0) == 0 }
 }
 
+/// How long `daemon stop` waits for an acknowledged shutdown to finish.
+/// The daemon removes its socket only after the orderly drain in `serve`
+/// has committed every queued history event, which nothing bounds but
+/// I/O and scheduling: 2 s was exceeded on a loaded machine and reported
+/// failure while the daemon went on to exit cleanly. The bound only
+/// guards against a wedged daemon.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Request orderly shutdown over a connection pinned to the accepting daemon.
 #[must_use]
 pub fn stop() -> i32 {
@@ -490,7 +498,7 @@ pub fn stop() -> i32 {
     };
     drop(ownership);
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + STOP_TIMEOUT;
     if !client::request_shutdown(&conn, deadline) {
         eprintln!("chevrond: shutdown request failed (the daemon may need an upgrade)");
         return 1;
@@ -501,7 +509,10 @@ pub fn stop() -> i32 {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    eprintln!("chevrond: timed out waiting for shutdown");
+    eprintln!(
+        "chevrond: shutdown accepted, but the daemon had not finished after {}s",
+        STOP_TIMEOUT.as_secs()
+    );
     1
 }
 
