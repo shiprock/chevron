@@ -374,7 +374,7 @@ fn check_instant_prompt(home: &str, current_shell: &str) -> Check {
             format!("retired v1 block in {path}"),
             "remove the block marked chevron-instant-prompt-v1: it painted bytes from a shared \
              cache file that chevron no longer writes, and on multi-user hosts another user \
-             could choose those bytes",
+             could choose those bytes; the next release drops support for it",
         );
     }
     match (current_in, zshrc_has_chevron) {

@@ -3063,6 +3063,47 @@ fn legacy_v1_block_paints_once_then_the_cache_is_retired() {
     );
 }
 
+/// A still-pasted v1 block is announced on every startup, even when it finds
+/// no cache file and paints nothing, so users remove it before support ends.
+/// `CHEVRON_NOTICE=0` silences the line, as for the other init notices.
+#[test]
+fn still_pasted_v1_block_prints_a_removal_notice() {
+    const NOTICE: &[u8] = b"still run the retired instant-prompt block";
+    if !zsh_available() {
+        return;
+    }
+    for (silenced, preamble) in [(false, ""), (true, "CHEVRON_NOTICE=0\n")] {
+        let t = Term::spawn_customized(
+            Dsr::Immediate,
+            ROWS,
+            COLS,
+            Render::Sync,
+            move |home, path_dirs| {
+                std::fs::write(
+                    home.join(".zshrc"),
+                    format!(
+                        "{V1_INSTANT_BLOCK}\n{preamble}path=({path_dirs} $path)\neval \"$(chevron init zsh)\"\n"
+                    ),
+                )
+                .unwrap();
+            },
+        );
+        t.send_line("echo shell-ready");
+        t.wait_for("shell", |s| lines(s).iter().any(|l| l == "shell-ready"));
+        let printed = {
+            let raw = t.raw.lock().unwrap();
+            count_subslices(&raw, NOTICE)
+        };
+        assert_eq!(
+            printed,
+            usize::from(!silenced),
+            "notice count with CHEVRON_NOTICE={}\n{}",
+            if silenced { "0" } else { "unset" },
+            t.dump()
+        );
+    }
+}
+
 /// What an attacker who precreated the v1 directory could plant: a
 /// zsh-shaped body carrying a command substitution, with the pwd line
 /// matching so the retired fast path would have installed it as PROMPT.

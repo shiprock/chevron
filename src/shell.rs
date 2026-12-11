@@ -720,6 +720,14 @@ fi
 if [[ "${CHEVRON_HISTORY:-1}" != "0" && -z "${_chevron_session_id-}" ]]; then
     _chevron_session_id=$(chevron event new-session 2>/dev/null)
 fi
+# The retired v1 instant-prompt block assigns this name every time it runs,
+# before .zshrc reaches this script, whether or not it painted anything.
+# Nothing else sets it. Support for that block (the takeover in precmd and
+# the cache cleanup in `chevron init`) ends in the next release, so tell the
+# user while it still works. Read-only: no cache is consulted.
+if [[ -n "${_chevron_cache_file-}" && "${CHEVRON_NOTICE-}" != "0" ]]; then
+    print -ru2 -- "chevron: your zsh startup files still run the retired instant-prompt block (marker chevron-instant-prompt-v1). Delete it: the next release drops support for it. Run 'chevron doctor' to find it."
+fi
 # Live subscriber callback (chevron-1yn.3 Phase 3). Fires from zle
 # context when `chevron subscribe`'s background pipe becomes readable
 # — i.e., when chevrond saw a state change (FS-watched .git/ event,
@@ -2183,17 +2191,22 @@ mod tests {
         // Every cycle now renders from current context, and no cache
         // identifier may survive anywhere in the generated script.
         let out = init_zsh();
-        for forbidden in [
-            "_chevron_cache_file",
-            "CHEVRON_CACHE_FILE",
-            "last-prompt",
-            "sed -n",
-        ] {
+        for forbidden in ["CHEVRON_CACHE_FILE", "last-prompt", "sed -n"] {
             assert!(
                 !out.contains(forbidden),
                 "init script must not contain {forbidden:?}"
             );
         }
+        // The v1 block's variable may appear only in the read-only test
+        // that detects a still-pasted block and prints the removal notice.
+        assert_eq!(
+            out.matches("_chevron_cache_file").count(),
+            1,
+            "_chevron_cache_file may only be read by the v1 notice"
+        );
+        assert!(out.contains(
+            "if [[ -n \"${_chevron_cache_file-}\" && \"${CHEVRON_NOTICE-}\" != \"0\" ]]; then"
+        ));
         let precmd = body_of(&out, "_chevron_precmd() {");
         assert!(
             precmd.contains(
