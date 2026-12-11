@@ -78,17 +78,17 @@ directory, another local user can precreate the per-UID directory or the PID-nam
 file. The kill switch and secure storage slices must be verified on both
 configurations, not only on a single-user development machine.
 
-The daemon shares that boundary and is currently weaker than the cache. Its socket,
-lock, pidfile and history database resolve to a per-UID directory under `/tmp` when
-`XDG_RUNTIME_DIR` is unset. The daemon creates that directory with a call that follows
-existing paths and only then tightens permissions; the client connects to whatever
-socket is there with no peer check, sends its handshake, and then sends every command
-line and working directory as history events; `chevron daemon stop` signals whatever
-PID the pidfile names. Another local user who precreates that directory therefore
-receives the victim's command history, controls the victim's prompt content and can
-make the victim signal their own processes. This is closed by the peer-credential
-check, the shared root primitive and the lock-derived PID described under daemon
-ownership, and it is not closed by the cache kill switch.
+The daemon shares that boundary. Its socket, lock and pidfile resolve to a per-UID
+directory under `/tmp` when `XDG_RUNTIME_DIR` is unset, and so does the state root
+when `HOME` is unset. Releases before the runtime-directory check created that
+directory with a call that followed existing paths and only then tightened
+permissions, and the client connected to whatever socket was there with no peer
+check and sent every command line and working directory as history events: another
+local user who precreated the directory received the victim's command history. As
+implemented now, `src/private_dir.rs` validates the runtime and state roots (no
+symlink, owned by the effective UID, mode 0700) before any connect, lock, bind,
+pidfile read or spool write; clients also require the socket's peer UID to match,
+the daemon refuses to serve from a directory that fails, and doctor reports it.
 
 Do not treat an arbitrary override directory as safe because the user supplied it.
 Conversely, paths such as macOS `/tmp` have legitimate platform-owned aliases: the
@@ -348,7 +348,11 @@ originals for the user to remove. As implemented, the state root resolves from
 `CHEVRON_STATE_DIR`, then an explicit `CHEVRON_SOCKET_DIR` (one self-contained tree
 for tests and side-by-side instances), then `$XDG_STATE_HOME/chevron`, then
 `$HOME/.local/state/chevron`, then the runtime root; only absolute values count. The
-`confstr` fallbacks and the shared validation primitive below are not built yet.
+`confstr` fallbacks are not built yet. The validation primitive below is built in
+`src/private_dir.rs` with two differences: files inside are still opened by path
+(the client's peer-UID check covers the socket), and a directory owned by the user
+that only grants group or other read or search is tightened to 0700 rather than
+refused.
 
 Captured output (`outputs/<ULID>.log`) is pruned by the daemon at startup and then
 hourly from its watchdog. Logs older than `CHEVRON_CAPTURE_RETENTION_DAYS` (default 30)

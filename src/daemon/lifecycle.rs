@@ -26,7 +26,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -177,12 +177,20 @@ impl Claim {
     }
 }
 
-/// Create `dir` (and parents) and make it owner-only.
+/// Create `dir` owner-only, or check that the existing one is this user's
+/// alone. The runtime directory's default, `/tmp/chevrond-<uid>`, is a name
+/// any local user can create first; serving from it would hand that user
+/// the socket path the shell hooks publish command lines to.
 fn private_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let mut perms = fs::metadata(dir)?.permissions();
-    perms.set_mode(0o700);
-    fs::set_permissions(dir, perms)
+    use crate::private_dir::Refusal;
+    match crate::private_dir::ensure(dir) {
+        Ok(_) => Ok(()),
+        Err(refusal @ Refusal::Unsafe(_)) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to use an unsafe directory: {refusal}"),
+        )),
+        Err(refusal) => Err(refusal.into()),
+    }
 }
 
 /// Let go of what the spawning process handed down. A daemon started
@@ -219,8 +227,9 @@ fn detach_from_spawner() {
 /// unrecoverable startup error.
 ///
 /// Steps:
-///   1. Detach from the spawner; ensure the runtime and state
-///      directories exist with mode 0700.
+///   1. Detach from the spawner; create the runtime and state
+///      directories with mode 0700, or refuse to serve when an existing
+///      one is a symlink, another user's, or reachable by others.
 ///   2. Acquire exclusive flock on `chevrond.lock`. Lock failure (another
 ///      daemon is running) is reported as a benign `Ok(())` — there's
 ///      nothing for us to do.
@@ -473,6 +482,17 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Request orderly shutdown over a connection pinned to the accepting daemon.
 #[must_use]
 pub fn stop() -> i32 {
+    // Stopping locks and removes files in the runtime directory, so it is
+    // held to the daemon's own standard rather than merely read.
+    let runtime = paths::socket_dir();
+    if fs::symlink_metadata(&runtime).is_err() {
+        eprintln!("chevrond: not running");
+        return 1;
+    }
+    if let Err(error) = private_dir(&runtime) {
+        eprintln!("chevrond: {error}");
+        return 1;
+    }
     let sock = paths::socket_path();
     let pid_path = paths::pid_path();
     if !sock.exists() && !pid_path.exists() {
@@ -520,6 +540,17 @@ pub fn stop() -> i32 {
 /// Returns 0 if a live daemon is found, 1 otherwise.
 #[must_use]
 pub fn status() -> i32 {
+    match crate::private_dir::open(&paths::socket_dir()) {
+        Ok(_) => {}
+        Err(crate::private_dir::Refusal::Absent) => {
+            println!("chevrond: not running");
+            return 1;
+        }
+        Err(refusal) => {
+            println!("chevrond: not running (unsafe runtime directory: {refusal})");
+            return 1;
+        }
+    }
     let pid_path = paths::pid_path();
     let Ok(pid) = read_pidfile(&pid_path) else {
         println!("chevrond: not running");

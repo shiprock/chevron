@@ -120,7 +120,10 @@ fn main() {
                 }
             }
             Some("start") => {
-                chevron::daemon::client::try_spawn_async();
+                if let Err(e) = chevron::daemon::client::try_spawn_async() {
+                    eprintln!("chevrond: refusing to start: {e}");
+                    std::process::exit(1);
+                }
             }
             Some("stop") => std::process::exit(chevron::daemon::lifecycle::stop()),
             Some("status") => std::process::exit(chevron::daemon::lifecycle::status()),

@@ -73,10 +73,80 @@ pub enum Query {
     NoDaemon,
 }
 
+/// Connect to the daemon socket, after checking that the runtime directory
+/// holding it is this user's alone. A directory another user created or can
+/// write could hold their listener, which would receive every command line
+/// the shell hooks publish; callers treat the refusal as "no daemon".
+///
+/// # Errors
+///
+/// [`io::ErrorKind::PermissionDenied`] for a directory that fails the check
+/// (see [`crate::private_dir::open`]), otherwise the connect error.
+pub fn connect() -> io::Result<UnixStream> {
+    crate::private_dir::open(&paths::socket_dir())?;
+    let conn = UnixStream::connect(paths::socket_path())?;
+    // The check above and the connect resolve the path separately. A
+    // directory replaced in between — under a parent without the sticky
+    // bit, or after a cleaner removed it from /tmp — could still hand the
+    // connection to another user's listener; its owner settles that.
+    // SAFETY: geteuid() has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let peer = peer_uid(&conn)?;
+    if peer != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("daemon socket is served by uid {peer}, not by you"),
+        ));
+    }
+    Ok(conn)
+}
+
+/// The effective uid of the process on the other end of `conn`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_uid(conn: &UnixStream) -> io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len =
+        libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>()).map_err(io::Error::other)?;
+    // SAFETY: `conn` owns a valid socket descriptor, and `cred` and `len`
+    // describe a writable buffer of exactly `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+/// The effective uid of the process on the other end of `conn`.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_uid(conn: &UnixStream) -> io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut uid = 0;
+    let mut gid = 0;
+    // SAFETY: `conn` owns a valid socket descriptor; both out-pointers are
+    // valid for writes.
+    if unsafe { libc::getpeereid(conn.as_raw_fd(), &raw mut uid, &raw mut gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
 /// Ask the running daemon for `cwd`'s status.
 #[must_use]
 pub fn try_query(cwd: &Path) -> Query {
-    let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
+    let Ok(conn) = connect() else {
         return Query::NoDaemon;
     };
     query(&conn, cwd, query_timeout()).map_or(Query::Miss, Query::Status)
@@ -101,16 +171,16 @@ pub(super) fn prompt_status(
         Duration::from_millis,
     );
     let deadline = Instant::now().checked_add(response_timeout);
-    let socket = paths::socket_path();
     let mut first_branch = None;
-    let conn = if let Ok(conn) = UnixStream::connect(&socket) {
+    let conn = if let Ok(conn) = connect() {
         conn
     } else {
         first_branch = branch_only(cwd);
-        try_spawn_for_cwd(Some(cwd));
+        let starting = try_spawn_for_cwd(Some(cwd));
         let Some(conn) = first_branch
             .as_ref()
-            .and_then(|_| deadline.and_then(|deadline| wait_for_socket(&socket, deadline)))
+            .filter(|_| starting)
+            .and_then(|_| deadline.and_then(wait_for_socket))
         else {
             return (first_branch, PromptFreshness::BranchOnly);
         };
@@ -130,10 +200,10 @@ pub(super) fn prompt_status(
 }
 
 #[cfg(not(test))]
-fn wait_for_socket(socket: &Path, deadline: Instant) -> Option<UnixStream> {
+fn wait_for_socket(deadline: Instant) -> Option<UnixStream> {
     loop {
         let remaining = time_left(Duration::from_millis(5), Some(deadline))?;
-        if let Ok(conn) = UnixStream::connect(socket) {
+        if let Ok(conn) = connect() {
             return Some(conn);
         }
         std::thread::sleep(remaining);
@@ -272,7 +342,7 @@ fn write_line(mut writer: impl Write, line: &str) -> io::Result<()> {
 /// rather than an error.
 #[must_use]
 pub fn try_version() -> Option<proto::DaemonVersion> {
-    let conn = UnixStream::connect(paths::socket_path()).ok()?;
+    let conn = connect().ok()?;
     conn.set_read_timeout(Some(diagnostic_timeout())).ok()?;
     conn.set_write_timeout(Some(diagnostic_timeout())).ok()?;
 
@@ -378,7 +448,7 @@ pub(crate) fn try_publish_event_with_timeout(req: &proto::Request, timeout: Dura
         matches!(req, proto::Request::CmdStart(_) | proto::Request::CmdEnd(_)),
         "try_publish_event is for lifecycle events only"
     );
-    let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
+    let Ok(conn) = connect() else {
         return false;
     };
     matches!(
@@ -429,22 +499,32 @@ pub fn publish_event_or_spool_with_timeout(req: &proto::Request, timeout: Durati
 /// The lost-race daemons (multiple shells starting in parallel before any
 /// have spawned) still race for the same lock once they run
 /// [`lifecycle::serve`], so at most one daemon ends up bound to the socket.
-pub fn try_spawn_async() {
+///
+/// # Errors
+///
+/// The runtime directory could not be created or is not this user's alone
+/// (see [`crate::private_dir::ensure`]); nothing was spawned.
+pub fn try_spawn_async() -> io::Result<()> {
+    crate::private_dir::ensure(&paths::socket_dir())?;
     try_spawn_for_cwd(std::env::current_dir().ok().as_deref());
+    Ok(())
 }
 
-pub(super) fn try_spawn_for_cwd(cwd: Option<&Path>) {
-    let dir = paths::socket_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
+/// Spawn a daemon unless one is already being spawned. `false` when the
+/// runtime directory cannot be created or fails the ownership check: no
+/// daemon will come, so the caller should not wait for one.
+pub(super) fn try_spawn_for_cwd(cwd: Option<&Path>) -> bool {
+    if crate::private_dir::ensure(&paths::socket_dir()).is_err() {
+        return false;
     }
     // Briefly hold the spawn lock to keep N concurrent prompts from each
     // forking. Dropped after spawn returns — the daemon will re-acquire
     // it once it reaches lifecycle::serve.
     let Ok(_lock) = lifecycle::try_lock_exclusive(&paths::lock_path()) else {
-        return;
+        return true;
     };
     let _ = spawn_detached(cwd);
+    true
 }
 
 fn spawn_detached(cwd: Option<&Path>) -> std::io::Result<()> {
@@ -569,7 +649,10 @@ mod tests {
     /// socket path. Sets `CHEVRON_SOCKET_DIR` so `try_query` picks it up.
     /// Returns the dir so it lives as long as the test.
     fn spawn_daemon() -> TempDir {
+        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
+        // Clients connect only through an owner-only runtime directory.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         unsafe { std::env::set_var("CHEVRON_SOCKET_DIR", dir.path()) };
         let sock = dir.path().join("chevrond.sock");
         let listener_sock = UnixListener::bind(&sock).unwrap();
@@ -586,6 +669,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("spawn_daemon: daemon did not become ready");
+    }
+
+    /// The peer check reads the uid of the listening process; another
+    /// user's listener cannot be created unprivileged, so this pins the
+    /// value compared against.
+    #[test]
+    fn peer_uid_names_the_listening_process_owner() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        // SAFETY: geteuid() has no preconditions and cannot fail.
+        assert_eq!(peer_uid(&a).unwrap(), unsafe { libc::geteuid() });
     }
 
     #[test]

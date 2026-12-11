@@ -35,6 +35,7 @@ pub mod history;
 #[cfg(feature = "host")]
 pub mod host;
 pub mod legacy_cache;
+pub mod private_dir;
 pub(crate) mod process;
 #[cfg(any(feature = "daemon", feature = "host"))]
 pub mod pty;

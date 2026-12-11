@@ -41,7 +41,7 @@ use std::os::unix::process::parent_id;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::daemon::{paths, proto};
+use crate::daemon::proto;
 
 /// Generous connect timeout — chevrond is local and fast, but we
 /// shouldn't pin the shell init on a hung socket. If the daemon
@@ -191,7 +191,7 @@ fn connect_and_relay(
     live_shell: bool,
     reconnected: bool,
 ) -> Outcome {
-    let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
+    let Ok(conn) = crate::daemon::client::connect() else {
         return Outcome::ConnectFailed;
     };
     let _ = conn.set_read_timeout(Some(CONNECT_TIMEOUT));

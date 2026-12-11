@@ -144,11 +144,13 @@ pub fn run(args: &[String]) -> i32 {
 
     // Until a daemon that knows the state directory has started (and
     // imported it), the history is still the one a daemon from before
-    // keeps in the runtime directory.
+    // keeps in the runtime directory — when that directory is this
+    // user's alone, so another user cannot supply the history shown.
     let mut db_path = paths::db_path();
     if !db_path.exists() {
-        let legacy = paths::socket_dir().join(paths::DB_FILE);
-        if legacy.exists() {
+        let runtime = paths::socket_dir();
+        let legacy = runtime.join(paths::DB_FILE);
+        if legacy.exists() && crate::private_dir::open(&runtime).is_ok() {
             db_path = legacy;
         }
     }

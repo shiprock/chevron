@@ -137,13 +137,16 @@ pub fn run(args: &[String]) -> i32 {
     publish_cmd_start(&id, &session_id, &cwd, &cmd_text);
 
     // Set up the output file path and ensure the directory exists.
+    // Both directories owner-only, 0600 on files (umask plus explicit
+    // mode). The state directory falls back to the runtime directory,
+    // which another user may have created; output must not land there.
     let outputs_dir = paths::outputs_dir();
-    if let Err(e) = std::fs::create_dir_all(&outputs_dir) {
-        eprintln!("chevron capture: creating {}: {e}", outputs_dir.display());
-        return 1;
+    for dir in [paths::state_dir(), outputs_dir.clone()] {
+        if let Err(e) = crate::private_dir::ensure(&dir) {
+            eprintln!("chevron capture: {e}");
+            return 1;
+        }
     }
-    // 0700 on the dir, 0600 on files (umask plus explicit mode).
-    set_dir_mode(&outputs_dir, 0o700);
     let output_path = outputs_dir.join(format!("{id}.log"));
 
     let started_at_ms = now_unix_ms();
@@ -542,17 +545,6 @@ pub fn prune_outputs(dir: &Path, now: SystemTime, policy: &RetentionPolicy) -> u
         }
     }
     removed
-}
-
-// ── file mode helpers ───────────────────────────────────────────────────────
-
-fn set_dir_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mut perms = meta.permissions();
-        perms.set_mode(mode);
-        let _ = std::fs::set_permissions(path, perms);
-    }
 }
 
 // ── chevrond integration ────────────────────────────────────────────────────

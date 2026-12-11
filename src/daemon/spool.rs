@@ -24,7 +24,6 @@
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -52,15 +51,12 @@ fn spool_event_in(dir: &Path, req: &proto::Request, cap: usize, now: SystemTime)
         proto::Request::CmdEnd(event) => (&event.id, "finish"),
         _ => return false,
     };
-    if fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let Ok(meta) = fs::metadata(dir) else {
+    // The state directory falls back to the runtime directory, which
+    // another user may have created; command lines must not land there.
+    let Some(state) = dir.parent() else {
         return false;
     };
-    let mut permissions = meta.permissions();
-    permissions.set_mode(0o700);
-    if fs::set_permissions(dir, permissions).is_err() {
+    if crate::private_dir::ensure(state).is_err() || crate::private_dir::ensure(dir).is_err() {
         return false;
     }
 

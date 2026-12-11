@@ -3834,6 +3834,12 @@ impl LiveFixture {
 
     fn spawn_mode(extra_env: &str, real_watcher: bool) -> Self {
         let sockdir = tempfile::TempDir::new().unwrap();
+        // Clients connect only through an owner-only runtime directory.
+        std::fs::set_permissions(
+            sockdir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         // Match the real daemon's ownership lock. A status query exceeding
         // its 10 ms budget otherwise auto-spawns a real daemon, which
         // unlinks our socket and steals the reconnecting subscriber.

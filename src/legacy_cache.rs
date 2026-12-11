@@ -12,11 +12,12 @@
 //! security finding.
 
 use std::ffi::CStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+
+use crate::private_dir::Refusal;
 
 /// The entries the v1 shell integration wrote: the rendered prompt and the
 /// staging file it was renamed from.
@@ -67,45 +68,12 @@ pub fn retire() -> Cleanup {
 /// intact.
 #[must_use]
 pub fn retire_in(parent: &Path) -> Cleanup {
-    let handle = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(parent)
-    {
+    let handle = match crate::private_dir::open(parent) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Cleanup::Absent,
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Cleanup::UnsafeParent(format!(
-                "{} is a symlink where a directory is expected",
-                parent.display()
-            ));
-        }
-        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
-            return Cleanup::UnsafeParent(format!("{} is not a directory", parent.display()));
-        }
-        Err(e) => return Cleanup::Failed(format!("open {}: {e}", parent.display())),
+        Err(Refusal::Absent) => return Cleanup::Absent,
+        Err(Refusal::Unsafe(reason)) => return Cleanup::UnsafeParent(reason),
+        Err(Refusal::Failed(reason)) => return Cleanup::Failed(reason),
     };
-    let meta = match handle.metadata() {
-        Ok(m) => m,
-        Err(e) => return Cleanup::Failed(format!("stat {}: {e}", parent.display())),
-    };
-    if !meta.is_dir() {
-        return Cleanup::UnsafeParent(format!("{} is not a directory", parent.display()));
-    }
-    if meta.uid() != effective_uid() {
-        return Cleanup::UnsafeParent(format!(
-            "{} is owned by uid {}, not by you",
-            parent.display(),
-            meta.uid()
-        ));
-    }
-    if meta.mode() & 0o077 != 0 {
-        return Cleanup::UnsafeParent(format!(
-            "{} is accessible to other users (mode {:04o})",
-            parent.display(),
-            meta.mode() & 0o7777
-        ));
-    }
     let mut removed = false;
     for name in LEGACY_ENTRIES {
         match unlink_at(&handle, name) {

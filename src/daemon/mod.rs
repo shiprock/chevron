@@ -79,7 +79,9 @@ pub fn status_for_cwd(cwd: &Path) -> Option<RepoStatus> {
             // here: spawning after a mere miss made every prompt
             // outside a repository take the daemon lock, and start a
             // second daemon the moment the lock file had been purged.
-            client::Query::NoDaemon => client::try_spawn_for_cwd(Some(&canon)),
+            client::Query::NoDaemon => {
+                client::try_spawn_for_cwd(Some(&canon));
+            }
         }
     }
     let mut repo = git2::Repository::discover(&canon).ok()?;

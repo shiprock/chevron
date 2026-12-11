@@ -36,10 +36,26 @@ pub(super) fn section() -> Vec<Check> {
         ));
     } else {
         #[cfg(feature = "daemon")]
-        checks.push(daemon_check(
-            &crate::daemon::paths::socket_path(),
-            enabled && zsh,
-        ));
+        {
+            use crate::daemon::paths;
+            let runtime = paths::socket_dir();
+            let state = paths::state_dir();
+            let runtime_check =
+                private_dir_check("daemon_runtime_dir", "daemon runtime dir", &runtime);
+            // Never probe a socket in a directory another user controls.
+            let probe = runtime_check.is_none();
+            checks.extend(runtime_check);
+            if state != runtime {
+                checks.extend(private_dir_check(
+                    "daemon_state_dir",
+                    "daemon state dir",
+                    &state,
+                ));
+            }
+            if probe {
+                checks.push(daemon_check(&paths::socket_path(), enabled && zsh));
+            }
+        }
         #[cfg(not(feature = "daemon"))]
         {
             let _ = enabled;
@@ -217,6 +233,33 @@ mod probe {
             return Err(Failure::InvalidReply);
         }
         proto::decode_response(&text).map_err(|_| Failure::InvalidReply)
+    }
+}
+
+#[cfg(feature = "daemon")]
+/// A finding when the daemon directory `dir` exists but is not this user's
+/// alone; `None` when it is private or not created yet. Clients will not
+/// connect, spawn or spool there and the daemon refuses to serve from it.
+#[cfg(feature = "daemon")]
+fn private_dir_check(name: &'static str, label: &'static str, dir: &Path) -> Option<Check> {
+    use crate::private_dir::Refusal;
+    match crate::private_dir::open(dir) {
+        Ok(_) | Err(Refusal::Absent) => None,
+        Err(Refusal::Unsafe(reason)) => Some(Check::critical(
+            name,
+            label,
+            reason,
+            "security finding: another user may have created this directory to receive your \
+             command history. The daemon will not start while it exists. Remove it if it is \
+             not yours, or `chmod 700` it if it is; on multi-user hosts set XDG_RUNTIME_DIR to \
+             a private directory",
+        )),
+        Err(Refusal::Failed(reason)) => Some(Check::warn(
+            name,
+            label,
+            reason,
+            "check the directory's permissions and CHEVRON_SOCKET_DIR",
+        )),
     }
 }
 

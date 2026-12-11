@@ -1755,6 +1755,12 @@ fn scripted_foreground_prompt(
     repo.set_head("refs/heads/local-fallback").unwrap();
 
     let socket_dir = TempDir::new().unwrap();
+    // Clients connect only through an owner-only runtime directory.
+    std::fs::set_permissions(
+        socket_dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let listener = UnixListener::bind(socket_dir.path().join("chevrond.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
@@ -2972,6 +2978,12 @@ fn capture_publishes_lifecycle_when_daemon_handshake_is_slow() {
     use std::time::Duration;
 
     let dir = TempDir::new().unwrap();
+    // Clients connect only through an owner-only runtime directory.
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let listener = UnixListener::bind(dir.path().join("chevrond.sock")).unwrap();
     let server = std::thread::spawn(move || {
         let mut events = Vec::new();
@@ -3664,4 +3676,163 @@ fn capture_forwards_stdin_eof_to_the_child() {
         .read_to_string(&mut stdout)
         .unwrap();
     assert!(stdout.contains('x'), "stdout: {stdout:?}");
+}
+
+/// A runtime directory another user could have prepared: world-writable,
+/// as `/tmp/chevrond-<uid>` would be if a local attacker created it first
+/// with mode 0777 and listened on `chevrond.sock` there.
+fn planted_runtime_dir(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root.join("chevrond-planted");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    dir
+}
+
+/// Shell hooks publish every command line, and prompts spawn a daemon on
+/// a miss. With the runtime directory open to other users, neither may
+/// reach the listener planted there, lock or spawn into it, or spool
+/// into it (the state directory follows `CHEVRON_SOCKET_DIR` here, as it
+/// follows the runtime directory when HOME is unset).
+#[test]
+fn clients_never_connect_spawn_or_spool_into_an_unsafe_runtime_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let root = TempDir::new().unwrap();
+    let runtime = planted_runtime_dir(root.path());
+    let listener = UnixListener::bind(runtime.join("chevrond.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let repo = TempDir::new().unwrap();
+    init_repo(repo.path());
+    let client = || {
+        let mut c = cmd();
+        c.env_remove("CHEVRON_NO_DAEMON")
+            .env("CHEVRON_SOCKET_DIR", &runtime)
+            .env("CHEVRON_DAEMON_TIMEOUT_MS", "2000")
+            // Bounds a daemon that pre-fix code would have spawned.
+            .env("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "1000")
+            .current_dir(repo.path());
+        c
+    };
+    client()
+        .args(["event", "cmd-start", "sess", "/tmp", "echo secret"])
+        .assert()
+        .success();
+    client()
+        .args(["prompt", "20", "0", "0", "0"])
+        .assert()
+        .success();
+    let start = client().args(["daemon", "start"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&start.stderr);
+    assert!(!start.status.success(), "daemon start succeeded: {stderr}");
+    assert!(stderr.contains("writable by other users"), "{stderr}");
+    // A spawned daemon would have taken the lock and rebound the socket
+    // well within this window.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("a client connected to the planted listener: {other:?}"),
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(&runtime)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["chevrond.sock"], "nothing may be created there");
+    let mode = std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o777, "the directory is left as found");
+}
+
+/// `daemon serve` with a runtime directory others can write, or a symlink
+/// in its place, exits with an error instead of binding there.
+#[test]
+fn daemon_serve_refuses_an_unsafe_runtime_dir() {
+    let root = TempDir::new().unwrap();
+    let writable = planted_runtime_dir(root.path());
+    let private = root.path().join("private");
+    std::fs::create_dir(&private).unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&private, &link).unwrap();
+    for (dir, reason) in [(&writable, "writable by other users"), (&link, "symlink")] {
+        let mut child = std::process::Command::cargo_bin("chevron")
+            .unwrap()
+            .args(["daemon", "serve"])
+            .env("CHEVRON_SOCKET_DIR", dir)
+            .env("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "1000")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("daemon serve kept running in {}", dir.display());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(!status.success(), "{}", dir.display());
+        assert!(
+            stderr.contains("refusing to use an unsafe directory") && stderr.contains(reason),
+            "{stderr}"
+        );
+        assert!(!dir.join("chevrond.sock").exists());
+        assert!(!dir.join("chevrond.lock").exists());
+    }
+}
+
+/// `chevron doctor` names the problem with an unsafe runtime directory and
+/// does not probe the socket in it.
+#[test]
+fn doctor_flags_an_unsafe_runtime_dir() {
+    use std::os::unix::net::UnixListener;
+    let root = TempDir::new().unwrap();
+    let runtime = planted_runtime_dir(root.path());
+    let listener = UnixListener::bind(runtime.join("chevrond.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let output = cmd()
+        .args(["doctor", "--json"])
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("CHEVRON_CONFIG", root.path().join("absent.toml"))
+        .env("CHEVRON_SOCKET_DIR", &runtime)
+        .env_remove("CHEVRON_NO_DAEMON")
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks: Vec<_> = report["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["checks"].as_array().unwrap())
+        .collect();
+    let finding = checks
+        .iter()
+        .find(|c| c["name"] == "daemon_runtime_dir")
+        .expect("no daemon_runtime_dir finding");
+    assert_eq!(finding["severity"], "critical");
+    let value = finding["value"].as_str().unwrap();
+    assert!(value.contains("accessible to other users"), "{value}");
+    assert!(value.contains("0777"), "{value}");
+    assert!(
+        !checks.iter().any(|c| c["name"] == "daemon_connection"),
+        "the planted socket must not be probed"
+    );
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("doctor connected to the planted listener: {other:?}"),
+    }
 }
