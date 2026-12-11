@@ -1840,7 +1840,11 @@ fn events_acknowledged_during_shutdown_are_recorded() {
 
     /// Publish command starts over one connection until the daemon
     /// stops acknowledging; return the ids it did acknowledge.
-    fn publish_until_refused(sock: &std::path::Path, tag: usize) -> Vec<String> {
+    fn publish_until_refused(
+        sock: &std::path::Path,
+        tag: usize,
+        acks: &std::sync::atomic::AtomicUsize,
+    ) -> Vec<String> {
         let mut acked = Vec::new();
         let mut conn = UnixStream::connect(sock).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1869,7 +1873,10 @@ fn events_acknowledged_during_shutdown_are_recorded() {
                 break;
             }
             match proto::decode_response(&line) {
-                Ok(Response::Ack) => acked.push(id),
+                Ok(Response::Ack) => {
+                    acked.push(id);
+                    acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 _ => break,
             }
             std::thread::sleep(Duration::from_micros(300));
@@ -1882,13 +1889,20 @@ fn events_acknowledged_during_shutdown_are_recorded() {
         let sock = daemon.socket_dir().join("chevrond.sock");
         let db_path = daemon.socket_dir().join("commands.db");
         let pid = pidfile(daemon.socket_dir()).unwrap();
+        let acks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let publishers: Vec<_> = (0..4)
             .map(|tag| {
                 let sock = sock.clone();
-                std::thread::spawn(move || publish_until_refused(&sock, tag))
+                let acks = std::sync::Arc::clone(&acks);
+                std::thread::spawn(move || publish_until_refused(&sock, tag, &acks))
             })
             .collect();
-        std::thread::sleep(Duration::from_millis(150));
+        // Shut down mid-stream once enough events are acknowledged for the
+        // fixture check below to mean something, not after a fixed delay a
+        // loaded machine may not fill.
+        wait_until("the publishers to get events acknowledged", 10, || {
+            acks.load(std::sync::atomic::Ordering::SeqCst) > 20
+        });
         std::process::Command::new("kill")
             .arg(&pid)
             .status()
