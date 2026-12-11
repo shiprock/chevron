@@ -601,8 +601,8 @@ impl Bar {
     }
 }
 
-/// Compose the bar text and pad/truncate to exactly `cols` cells. Content
-/// is width-1 characters, so cell width equals `chars().count()`.
+/// Compose the bar text and pad/truncate to exactly `cols` cells. Control
+/// characters are spelled out; content is width-1 characters, so cell width equals `chars().count()`.
 fn bar_line(
     cols: u16,
     secs: u64,
@@ -624,7 +624,12 @@ fn bar_line(
     } else {
         format!("   {debug}")
     };
-    let label = format!(" chevron host   {place}   {status}   {host}   {h:02}:{m:02}:{s:02}{dbg} ");
+    // The fields come from the child (OSC 7 cwd), the repo (branch names)
+    // and the environment (host); spell out their control characters so
+    // none reaches the terminal raw.
+    let label = crate::color::printable(&format!(
+        " chevron host   {place}   {status}   {host}   {h:02}:{m:02}:{s:02}{dbg} "
+    ));
     let mut text: String = label.chars().take(width).collect();
     let len = text.chars().count();
     if len < width {
@@ -806,8 +811,13 @@ fn parse_osc(buf: &[u8]) -> Option<OscEvent> {
     }
     if let Some(url) = s.strip_prefix("7;").and_then(|r| r.strip_prefix("file://")) {
         // Skip the host part; the absolute path starts at the first '/'.
-        let idx = url.find('/')?;
-        return Some(OscEvent::Cwd(url[idx..].to_string()));
+        // The path is printed on the bar, so a report carrying a control
+        // character (C0, DEL, C1) is not a working directory we accept.
+        let path = &url[url.find('/')?..];
+        if path.chars().any(char::is_control) {
+            return None;
+        }
+        return Some(OscEvent::Cwd(path.to_string()));
     }
     None
 }
@@ -1519,6 +1529,47 @@ mod tests {
             [(_, OscEvent::Cwd(p))] => assert_eq!(p.as_str(), "/Users/mim/src"),
             other => panic!("expected one Cwd event, got {}", other.len()),
         }
+    }
+
+    #[test]
+    fn parse_osc_rejects_a_cwd_with_control_characters_or_no_absolute_path() {
+        for payload in [
+            "7;file://h/tmp/a\x01b",
+            "7;file://h/tmp/\u{9b}2J",
+            "7;file://h/tmp/a\x7fb",
+            "7;file://h/tmp/a\nb",
+            "7;file://h",
+            "7;file://",
+            "7;tmp/x",
+        ] {
+            assert!(
+                !matches!(parse_osc(payload.as_bytes()), Some(OscEvent::Cwd(_))),
+                "accepted {payload:?}"
+            );
+        }
+        match parse_osc(b"7;file://h/tmp/a b") {
+            Some(OscEvent::Cwd(p)) => assert_eq!(p, "/tmp/a b"),
+            _ => panic!("rejected a plain path"),
+        }
+    }
+
+    #[test]
+    fn bar_line_spells_out_control_characters_in_every_field() {
+        let text = bar_line(
+            400,
+            0,
+            "~/x\x1b]0;pwned\x07\u{9b}6n",
+            "main\x1b[2J\x7f*",
+            "ok",
+            "h\x01",
+            "d\x1b",
+        );
+        assert!(!text.chars().any(char::is_control), "got: {text:?}");
+        assert!(
+            text.contains(r"~/x\u{1b}]0;pwned\u{7}\u{9b}6n"),
+            "got: {text:?}"
+        );
+        assert!(text.contains(r"main\u{1b}[2J\u{7f}*"), "got: {text:?}");
     }
 
     #[test]
