@@ -1292,18 +1292,11 @@ fn daemon_sigterm_shuts_down_cleanly_and_removes_files() {
         .status()
         .expect("spawn kill");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if !pid_path.exists() && !sock_path.exists() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    panic!(
-        "daemon left files behind after SIGTERM: pid={} sock={}",
-        pid_path.exists(),
-        sock_path.exists()
-    );
+    // The drain has no deadline of its own; the bound only catches a
+    // daemon that never finishes, not a slow one on a loaded machine.
+    wait_until("the daemon to remove its socket and pidfile", 10, || {
+        !pid_path.exists() && !sock_path.exists()
+    });
 }
 
 /// Shutdown targets the accepting socket even if the PID file is stale.
