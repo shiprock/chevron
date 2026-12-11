@@ -1086,11 +1086,15 @@ impl DaemonGuard {
             daemon_cmd.env(k, v);
         }
         let mut child = daemon_cmd.spawn().unwrap();
-        // A bound socket precedes database initialization. Wait for a real
-        // protocol response so callers cannot publish before the schema
-        // exists or mistake an inline CLI fallback for daemon readiness.
+        // A bound socket precedes database initialization and the startup
+        // spool replay. Wait for a real protocol response so callers cannot
+        // publish before the schema exists or read history before replay.
+        // `daemon version` exits 0 with "not running" when the daemon does
+        // not answer in time, so the exit status alone proves nothing.
+        // Under the pre-push stress load a correct startup can take longer
+        // than a few seconds; the deadline only bounds a broken one.
         let sock = dir.path().join("chevrond.sock");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while std::time::Instant::now() < deadline {
             if sock.exists()
                 && cmd()
@@ -1099,7 +1103,12 @@ impl DaemonGuard {
                     .env("CHEVRON_DAEMON_TIMEOUT_MS", "2000")
                     .current_dir(dir.path())
                     .output()
-                    .is_ok_and(|out| out.status.success())
+                    .is_ok_and(|out| {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        out.status.success()
+                            && stdout.contains("chevron daemon:")
+                            && !stdout.contains("not running")
+                    })
             {
                 return Self {
                     socket_dir: dir,
