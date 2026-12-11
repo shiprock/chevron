@@ -49,6 +49,16 @@ fn query_timeout() -> Duration {
     timeout_override_ms().map_or(QUERY_TIMEOUT, Duration::from_millis)
 }
 
+/// Per-syscall timeout for `chevron daemon version`. A diagnostic someone
+/// runs by hand is not on the keystroke path: with the prompt's 10 ms
+/// budget, a daemon that was merely slow to be scheduled on a busy
+/// machine was reported as "not running".
+const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn diagnostic_timeout() -> Duration {
+    timeout_override_ms().map_or(DIAGNOSTIC_TIMEOUT, Duration::from_millis)
+}
+
 /// What asking the daemon for a status came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Query {
@@ -263,8 +273,8 @@ fn write_line(mut writer: impl Write, line: &str) -> io::Result<()> {
 #[must_use]
 pub fn try_version() -> Option<proto::DaemonVersion> {
     let conn = UnixStream::connect(paths::socket_path()).ok()?;
-    conn.set_read_timeout(Some(query_timeout())).ok()?;
-    conn.set_write_timeout(Some(query_timeout())).ok()?;
+    conn.set_read_timeout(Some(diagnostic_timeout())).ok()?;
+    conn.set_write_timeout(Some(diagnostic_timeout())).ok()?;
 
     let mut reader = BufReader::new(&conn);
     let mut line = String::new();
