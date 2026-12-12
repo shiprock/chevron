@@ -503,9 +503,12 @@ live-worktree watch slot, a newly created directory, and a directory budget
 overflow. TLC checks that shared refs reach both registered worktrees,
 private changes reach only their owner, and evicting one worktree preserves
 the shared watch for the other. A new directory is eventually enrolled
-if the root remains active and within budget. The counterexample run
-independently disables fan-out, shared-watch retention, the watch cap, and
-topology reconciliation.
+if the root remains active and within budget. Listing the directories and
+starting the watch are separate steps. A directory created between them
+raises no event, so the daemon lists again once the watch is running and
+queues a rescan if the result differs. The counterexample run independently
+disables fan-out, shared-watch retention, the watch cap, topology
+reconciliation, and that second listing.
 
 In Rust, the cache actor owns recursive Git metadata watches and keeps a
 shared root until its last worktree is evicted. The live subscription's
@@ -514,12 +517,13 @@ A separate thread enumerates and installs non-recursive watches, updating
 the directory set when a watched path gains or loses a subdirectory. The
 eight-worktree and 128-directory limits apply to live watches. An oversized
 worktree uses a root-only watch and the idle heartbeat covers deeper edits.
-The model assumes topology events arrive and a watch can be installed.
-The PTY regression creates a nested directory and verifies redraw after
-another write inside it. Rust also checks native shared-watch retention
-and the directory-budget fallback. The existing branch-cycle model
-checks rejection when the filesystem event from an A → B → A checkout
-has reached the cache actor. `WatchReplacement.tla` and the Rust
+The model assumes a running watch reports new directories and that a watch
+can be installed. The PTY regression creates a nested directory and verifies
+redraw after another write inside it. Rust also checks a directory created
+while the watch starts, native shared-watch retention, and the
+directory-budget fallback. The existing branch-cycle model checks rejection
+when the filesystem event from an A → B → A checkout has reached the cache
+actor. `WatchReplacement.tla` and the Rust
 reference test cover moving or replacing the Git directory. A late scan
 cannot restore the previous watch or install after two observed
 replacements have restored the original pathname.

@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 
-use notify::{Event, PathOp, RecommendedWatcher, Watcher};
+use notify::event::Flag;
+use notify::{Event, EventKind, PathOp, RecommendedWatcher, Watcher};
 
 use super::state::{StateMsg, is_fs_change, worktree_watch_dirs_for_repo};
 
@@ -138,21 +139,33 @@ fn discover(cwd: &Path) -> Option<(PathBuf, git2::Repository)> {
 }
 
 fn configure(root: &Path, tree: &mut Worktree, events: &Sender<Message>, generation: u64) {
+    let dirs = list_dirs(root, tree);
+    if tree.watch.as_ref().is_none_or(|watch| watch.dirs != dirs) {
+        replace_watch(root, tree, &dirs, events, generation);
+    }
+}
+
+fn list_dirs(root: &Path, tree: &mut Worktree) -> HashSet<PathBuf> {
     if let Ok(repo) = git2::Repository::open(root) {
         tree.repo = repo;
     }
-    let dirs: HashSet<_> = worktree_watch_dirs_for_repo(&tree.repo, root, MAX_DIRS_PER_WORKTREE)
+    worktree_watch_dirs_for_repo(&tree.repo, root, MAX_DIRS_PER_WORKTREE)
         .unwrap_or_else(|| vec![root.to_path_buf()])
         .into_iter()
-        .collect();
-    if tree.watch.as_ref().is_some_and(|watch| watch.dirs == dirs) {
-        return;
-    }
+        .collect()
+}
 
+fn replace_watch(
+    root: &Path,
+    tree: &mut Worktree,
+    dirs: &HashSet<PathBuf>,
+    events: &Sender<Message>,
+    generation: u64,
+) {
     // Drop the previous set before starting another so reconfiguration
     // cannot temporarily exceed the directory budget.
     tree.watch = None;
-    tree.watch = open_watch(root, dirs, events, generation).or_else(|| {
+    tree.watch = open_watch(root, dirs.clone(), events, generation).or_else(|| {
         open_watch(
             root,
             HashSet::from([root.to_path_buf()]),
@@ -160,6 +173,14 @@ fn configure(root: &Path, tree: &mut Worktree, events: &Sender<Message>, generat
             generation,
         )
     });
+    // A directory created or removed between the listing and the start of the
+    // watch raises no event, so compare again now that the watch is running.
+    // Queue the repair instead of looping so that constant directory churn in
+    // one worktree cannot hold up the others.
+    if list_dirs(root, tree) != *dirs {
+        let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        let _ = events.send(Message::Changed(root.to_path_buf(), generation, rescan));
+    }
 }
 
 fn open_watch(
@@ -253,5 +274,56 @@ mod tests {
         configure(&root, &mut tree, &events, 1);
         let watch = tree.watch.as_ref().unwrap();
         assert_eq!(watch.dirs, HashSet::from([root.clone()]));
+    }
+
+    /// Start a watch from a listing that `change` has made stale, then do what
+    /// the watch thread does with the rescan. Returns the watched directories.
+    fn watched_after_stale_listing(root: &Path, change: impl FnOnce()) -> HashSet<PathBuf> {
+        let (events, rx) = mpsc::channel();
+        let mut tree = Worktree {
+            repo: git2::Repository::init(root).unwrap(),
+            subscribers: 1,
+            watch: None,
+        };
+        let rescan = || {
+            rx.try_iter().find_map(|message| match message {
+                Message::Changed(_, generation, event) if event.need_rescan() => {
+                    Some((generation, event))
+                }
+                _ => None,
+            })
+        };
+
+        let listed = list_dirs(root, &mut tree);
+        change();
+        replace_watch(root, &mut tree, &listed, &events, 1);
+
+        let (generation, event) = rescan().expect("the stale listing went unnoticed");
+        let watch = tree.watch.as_ref().unwrap();
+        assert_eq!(generation, watch.generation);
+        assert_eq!(classify(root, &tree, watch, &event), (true, true));
+        configure(root, &mut tree, &events, 2);
+        assert!(rescan().is_none(), "a listing that held was repeated");
+        tree.watch.unwrap().dirs
+    }
+
+    #[test]
+    fn directory_created_while_the_watch_starts_is_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let late = root.join("late");
+        let dirs = watched_after_stale_listing(&root, || std::fs::create_dir(&late).unwrap());
+        assert_eq!(dirs, HashSet::from([root, late]));
+    }
+
+    #[test]
+    fn directory_removed_while_the_watch_starts_leaves_the_rest_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (kept, gone) = (root.join("kept"), root.join("gone"));
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::create_dir(&gone).unwrap();
+        let dirs = watched_after_stale_listing(&root, || std::fs::remove_dir(&gone).unwrap());
+        assert_eq!(dirs, HashSet::from([root, kept]));
     }
 }

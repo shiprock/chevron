@@ -50,6 +50,7 @@ WatchCoverage FanOut INVARIANT Routing
 WatchCoverage KeepShared INVARIANT WatchRetained
 WatchCoverage RespectBudget INVARIANT Bounded
 WatchCoverage Replan PROPERTY NewDirEventuallyWatched
+WatchCoverage CompareListing PROPERTY NewDirEventuallyWatched
 WatchReplacement KeepDiscovery INVARIANT WatchTracksDiscovery
 WatchReplacement VerifyEpoch INVARIANT NoObsoleteSnapshot
 StalledRefresh ShareRequests INVARIANT UniqueRefresh
