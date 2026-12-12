@@ -34,16 +34,19 @@ check() {
     local model="$1" config="$2"
     shift 2
     printf '\nChecking %s (%s)\n' "$model" "$config"
+    # TLC names its work directory after the current second, so two quick
+    # checks would collide in a shared one.
     java -Xmx1024m -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
-        -workers 2 "$@" -config "$config.cfg" "$model.tla"
+        -workers 2 -metadir "states/$config" "$@" -config "$config.cfg" "$model.tla"
 }
 
 counterexample() {
     local config="$1" constant="$2" kind="$3" property="$4" result=0
     local variant="$config-$constant-$property" expected message
     case "$kind" in
-        INVARIANT) expected=12; message="Error: Invariant $property is violated." ;;
-        PROPERTY) expected=13; message="Error: Temporal property $property was violated." ;;
+        INVARIANT) expected=12; message="Error: Invariant $property is violated\." ;;
+        # TLC 1.7 leaves the property unnamed. It is the only one in the variant.
+        PROPERTY) expected=13; message="Error: Temporal propert(y $property was|ies were) violated\." ;;
         *) echo "Invalid TLC check type: $kind" >&2; return 2 ;;
     esac
     awk -v constant="$constant" '
@@ -59,7 +62,7 @@ counterexample() {
     printf '\n%s %s\n' "$kind" "$property" >> "$variant.cfg" || return
     check "${config%%.*}" "$variant" > "$variant.log" 2>&1 || result=$?
     cat "$variant.log"
-    if [[ "$result" -ne "$expected" ]] || ! grep -Fq "$message" "$variant.log"; then
+    if [[ "$result" -ne "$expected" ]] || ! grep -Eq "^$message" "$variant.log"; then
         echo "Expected $kind $property to fail with $constant disabled in $config" >&2
         return 1
     fi

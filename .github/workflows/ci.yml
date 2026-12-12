@@ -69,14 +69,23 @@ jobs:
         # --all-features so the non-default `host` feature (src/host.rs, the
         # Stage 2 compositor) is linted too; it is otherwise never checked.
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+  # Separate from `check` so that a failure here, including a failed download,
+  # does not skip the tests. `release` still waits for it.
+  tla:
+    name: TLA+ Models
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       - name: Check TLA+ models and expected counterexamples
-        if: runner.os == 'Linux'
+        # 1.7.4 is the latest stable release. The v1.8.0 tag is a prerelease
+        # whose jar is rebuilt in place, so a checksum for it stops matching.
         run: |
           jar="$RUNNER_TEMP/tla2tools.jar"
           curl --fail --silent --show-error --location \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar \
             --output "$jar"
-          echo "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  $jar" \
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" \
             | sha256sum --check
           bash scripts/check-tla.sh "$jar"
           bash scripts/check-tla.sh "$jar" --counterexamples
@@ -208,7 +217,7 @@ jobs:
   # caught on PRs/master too; publishing is deferred to `publish` below.
   release:
     name: Release / ${{ matrix.target }}
-    needs: [test, nix-build]
+    needs: [test, nix-build, tla]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

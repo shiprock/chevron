@@ -557,7 +557,7 @@ the capped file, and that the loop returns without retrying the queued input.
 ## Running the checks
 
 Run the checker with Java and the official
-[TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
+[TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
 The runner discovers every checked-in `.cfg` in this directory. Name a
 configuration `Module.cfg` or `Module.variant.cfg` to select `Module.tla`.
 Pass configuration names without `.cfg` to check a subset. CI runs all
