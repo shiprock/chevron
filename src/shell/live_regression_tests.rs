@@ -859,3 +859,73 @@ fn fish_prompt_reports_the_last_exit_status() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// The title helper's definition in a generated script: a POSIX-style
+/// `name() {` body for zsh and Bash, a `function name` block for fish.
+fn defined(script: &str, name: &str) -> String {
+    let (head, tail) = if script.contains(&format!("function {name}\n")) {
+        (format!("function {name}\n"), "\nend\n")
+    } else {
+        (format!("{name}() {{"), "\n}\n")
+    };
+    let start = script.find(&head).unwrap();
+    let end = start + script[start..].find(tail).unwrap() + tail.len();
+    script[start..end].to_string()
+}
+
+/// tmux calls the title helper makes for the titles `x;y;` and `plain`,
+/// one line per call with the arguments joined by `|`. A stub `tmux`
+/// answers `show-options` with no priority title.
+const TITLE_CALLS: &str = r"set-option|-p|-t|%7|@custom_title||;|set-option|-p|-t|%7|@dir_title|x;y\;|;|rename-window|-t|%7|x;y\;
+set-option|-p|-t|%7|@custom_title||;|set-option|-p|-t|%7|@dir_title|plain|;|rename-window|-t|%7|plain
+";
+
+/// Each shell's title helper targets its own pane and passes a title that
+/// ends in `;` as `\;`: tmux reads an argument that ends in `;` as a
+/// command separator and drops the `;` (chevron-rhn).
+#[test]
+fn tmux_title_helper_targets_the_pane_and_keeps_a_trailing_semicolon() {
+    let stub = "tmux() { [[ $1 == show-options ]] && return 0; local IFS='|'; printf '%s\\n' \"$*\"; }\n\
+                TMUX_PANE=%7\n\
+                _chevron_set_tmux_title 'x;y;'\n\
+                _chevron_set_tmux_title plain\n";
+    let tmp = tempfile::tempdir().unwrap();
+    let zsh_script = format!(
+        "{}\n{stub}",
+        defined(&super::init_zsh(), "_chevron_set_tmux_title")
+    );
+    assert_eq!(zsh(&zsh_script, tmp.path()), TITLE_CALLS, "zsh");
+    let bash_script = format!(
+        "{}\n{stub}",
+        defined(&super::init_bash(), "_chevron_set_tmux_title")
+    );
+    for (bash, _) in bashes() {
+        let output = Command::new(&bash)
+            .args(["--noprofile", "--norc", "-c", &bash_script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{bash}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            TITLE_CALLS,
+            "{bash}"
+        );
+    }
+    let fish_script = format!(
+        "{}\nfunction tmux\n    test \"$argv[1]\" = show-options; and return 0\n    string join '|' -- $argv\nend\n\
+         set TMUX_PANE %7\n_chevron_set_tmux_title 'x;y;'\n_chevron_set_tmux_title plain\n",
+        defined(&super::init_fish(), "_chevron_set_tmux_title")
+    );
+    let Ok(output) = Command::new("fish")
+        .args(["--no-config", "-c", &fish_script])
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .output()
+    else {
+        eprintln!("SKIPPED: the fish part of this test requires fish on PATH");
+        return;
+    };
+    assert!(output.status.success(), "fish: {output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), TITLE_CALLS, "fish");
+}

@@ -1,6 +1,16 @@
 use crate::color::{BRANCH_ICON, PENCIL_ICON};
 use crate::segments::git::RepoStatus;
 
+/// Double each `#` so a name reads as written in a tmux format. The shell
+/// hooks pass the title to `rename-window`, which expands its argument as a
+/// format: there `#{...}` inserts tmux data, `#(...)` runs a shell command
+/// and `#[...]` sets a style, while `##` stands for one `#`. A status line
+/// drawing the window name, or the output of `#(chevron tmux-title)`, also
+/// shows `##` as `#`.
+fn tmux_literal(name: &str) -> String {
+    name.replace('#', "##")
+}
+
 /// Render tmux title from a pre-computed [`RepoStatus`], avoiding redundant
 /// repo discovery. Used by the prompt path which has already computed status
 /// for the git segment and stashes it in `PromptContext::repo_status`.
@@ -15,19 +25,16 @@ pub fn render_from_status(home: &str, pwd: &str, status: Option<&RepoStatus>) ->
         .map_or_else(|| pwd.to_string(), |n| n.to_string_lossy().to_string());
 
     let Some(s) = status else {
-        return format!("\u{1F4C1} {dir_name}");
+        return format!("\u{1F4C1} {}", tmux_literal(&dir_name));
     };
 
+    let (repo, branch) = (tmux_literal(&s.repo_name), tmux_literal(&s.branch));
     if s.is_dirty() {
         format!(
-            "#[fg=colour174]{BRANCH_ICON}#[default] {} {} #[fg=colour245]{PENCIL_ICON}#[default]",
-            s.repo_name, s.branch
+            "#[fg=colour174]{BRANCH_ICON}#[default] {repo} {branch} #[fg=colour245]{PENCIL_ICON}#[default]"
         )
     } else {
-        format!(
-            "#[fg=colour117]{BRANCH_ICON}#[default] {} {}",
-            s.repo_name, s.branch
-        )
+        format!("#[fg=colour117]{BRANCH_ICON}#[default] {repo} {branch}")
     }
 }
 
@@ -104,6 +111,26 @@ mod tests {
     #[test]
     fn snap_non_repo_directory() {
         insta::assert_snapshot!(render_from_status("/home/user", "/tmp/scratch", None));
+    }
+
+    /// rename-window expands the title as a tmux format, so a `#` in a
+    /// directory, repo or branch name must not start a format sequence: a
+    /// directory named `#(cmd)` would otherwise run `cmd` (chevron-rhn).
+    #[test]
+    fn names_are_literal_in_tmux_formats() {
+        let out = render_from_status("/home/user", "/tmp/#(touch x)#{pane_id}#[bg=red]##", None);
+        assert_eq!(out, "\u{1F4C1} ##(touch x)##{pane_id}##[bg=red]####");
+        let s = RepoStatus {
+            modified: 1,
+            ..clean_status("#S#W", "#(id)")
+        };
+        let out = render_from_status("/home/user", "/home/user/src", Some(&s));
+        assert_eq!(
+            out,
+            format!(
+                "#[fg=colour174]{BRANCH_ICON}#[default] ##S##W ##(id) #[fg=colour245]{PENCIL_ICON}#[default]"
+            )
+        );
     }
 
     #[test]

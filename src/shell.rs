@@ -281,6 +281,19 @@ _chevron_finish_dsr_drain() {
         _chevron_dsr_inflight=""
     fi
 }
+# Retitle this shell's tmux pane and window, unless a priority title
+# holds the window. Target the pane: without -t, a tmux command run from
+# a pane acts on the session's current window and its active pane, so a
+# prompt in a background pane would retitle whatever pane has focus. tmux
+# reads an argument that ends in ';' as a command separator and drops
+# the ';', so a title that ends in one passes it as '\;'.
+_chevron_set_tmux_title() {
+    local title=$1 priority
+    [[ $title == *\; ]] && title="${title%\;}\\;"
+    priority=$(tmux show-options -w -t "$TMUX_PANE" -v @priority_title 2>/dev/null)
+    [[ -z "$priority" ]] || return 0
+    tmux set-option -p -t "$TMUX_PANE" @custom_title "" \; set-option -p -t "$TMUX_PANE" @dir_title "$title" \; rename-window -t "$TMUX_PANE" "$title"
+}
 _chevron_precmd() {
     local exit_status=$?
     setopt localoptions unset nowarncreateglobal
@@ -535,15 +548,8 @@ _chevron_precmd() {
     # command's exit status. precmd does the color correction in place
     # via the cursor-rewrite block above, once the exit is known.
     _chevron_transient_prompt='❯ '
-    # Target this shell's own pane. Without -t, a tmux command run from a
-    # pane acts on the session's current window and its active pane, so a
-    # prompt in a background pane would retitle whatever pane has focus.
     if [[ -n "$TMUX" && -n "$TMUX_PANE" && "$chevron_output" == *$'\n'* ]]; then
-        local tmux_title="${chevron_output#*$'\n'}"
-        local priority=$(tmux show-options -w -t "$TMUX_PANE" -v @priority_title 2>/dev/null)
-        if [[ -z "$priority" ]]; then
-            tmux set-option -p -t "$TMUX_PANE" @custom_title "" \; set-option -p -t "$TMUX_PANE" @dir_title "$tmux_title" \; rename-window -t "$TMUX_PANE" "$tmux_title"
-        fi
+        _chevron_set_tmux_title "${chevron_output#*$'\n'}"
     fi
     unset _chevron_cmd_title
     # Phase 3 (chevron-1yn.3): stash exit_status + duration_ms so the
@@ -603,13 +609,8 @@ _chevron_async_callback() {
     [[ -n "$fresh" ]] || return
     _chevron_make_prompt "${fresh%%$'\n'*}"
     PROMPT="$REPLY"
-    # Target this shell's own pane, as in precmd.
     if [[ -n "$TMUX" && -n "$TMUX_PANE" && "$fresh" == *$'\n'* ]]; then
-        local _chevron_tmux_title="${fresh#*$'\n'}"
-        local _chevron_priority=$(tmux show-options -w -t "$TMUX_PANE" -v @priority_title 2>/dev/null)
-        if [[ -z "$_chevron_priority" ]]; then
-            tmux set-option -p -t "$TMUX_PANE" @custom_title "" \; set-option -p -t "$TMUX_PANE" @dir_title "$_chevron_tmux_title" \; rename-window -t "$TMUX_PANE" "$_chevron_tmux_title"
-        fi
+        _chevron_set_tmux_title "${fresh#*$'\n'}"
     fi
     # PS2 continuation lines: a reset-prompt there re-expands PS2 (%_)
     # MID-HANDLER, so the user's `quote>` visibly mutates into the
@@ -974,6 +975,19 @@ _chevron_publish_start() {
         _chevron_cmd_id=$(chevron event cmd-start "${_chevron_session_id-}" "$PWD" "$text")
     fi
 }
+# Retitle this shell's tmux pane and window, unless a priority title
+# holds the window. Target the pane: without -t, a tmux command run from
+# a pane acts on the session's current window and its active pane, so a
+# prompt in a background pane would retitle whatever pane has focus. tmux
+# reads an argument that ends in ';' as a command separator and drops
+# the ';', so a title that ends in one passes it as '\;'.
+_chevron_set_tmux_title() {
+    local title=$1 priority
+    [[ $title == *\; ]] && title="${title%\;}\\;"
+    priority=$(tmux show-options -w -t "$TMUX_PANE" -v @priority_title 2>/dev/null)
+    [[ -z "$priority" ]] || return 0
+    tmux set-option -p -t "$TMUX_PANE" @custom_title "" \; set-option -p -t "$TMUX_PANE" @dir_title "$title" \; rename-window -t "$TMUX_PANE" "$title"
+}
 _chevron_precmd() {
     local exit_status=$?
     # OSC 133 D: previous command finished with $exit_status.
@@ -1041,14 +1055,8 @@ _chevron_precmd() {
     else
         PS1="$_chevron_ps1_body "
     fi
-    # Target this shell's own pane. Without -t, a tmux command run from a
-    # pane acts on the session's current window and its active pane.
     if [[ -n "${TMUX-}" && -n "${TMUX_PANE-}" && "$chevron_output" == *$'\n'* ]]; then
-        local tmux_title="${chevron_output#*$'\n'}"
-        local priority=$(tmux show-options -w -t "$TMUX_PANE" -v @priority_title 2>/dev/null)
-        if [[ -z "$priority" ]]; then
-            tmux set-option -p -t "$TMUX_PANE" @custom_title "" \; set-option -p -t "$TMUX_PANE" @dir_title "$tmux_title" \; rename-window -t "$TMUX_PANE" "$tmux_title"
-        fi
+        _chevron_set_tmux_title "${chevron_output#*$'\n'}"
     fi
     # PS0: arm preexec and stamp the moment the line was accepted (an
     # arithmetic side effect in the subscript of a never-set array
@@ -1139,6 +1147,21 @@ function _chevron_mark
     and printf '\e]133;%s\a' $argv[1]
 end
 
+# Retitle this shell's tmux pane and window, unless a priority title
+# holds the window. Target the pane: without -t, a tmux command run from
+# a pane acts on the session's current window and its active pane. tmux
+# reads an argument that ends in ';' as a command separator and drops
+# the ';', so a title that ends in one passes it as '\;'.
+function _chevron_set_tmux_title
+    set -l title $argv[1]
+    if string match -q -- '*;' $title
+        set title (string sub -l (math (string length -- $title) - 1) -- $title)'\;'
+    end
+    set -l priority (tmux show-options -w -t "$TMUX_PANE" -v @priority_title 2>/dev/null)
+    test -z "$priority"; or return 0
+    tmux set-option -p -t "$TMUX_PANE" @custom_title "" \; set-option -p -t "$TMUX_PANE" @dir_title "$title" \; rename-window -t "$TMUX_PANE" "$title"
+end
+
 function fish_prompt
     # $status FIRST: every statement resets it — an `if` whose condition
     # is false included. Read below the transient branch, it was 0 for
@@ -1175,13 +1198,8 @@ function fish_prompt
     _chevron_mark A
     echo -n "$lines[1] "
     _chevron_mark B
-    # Target this shell's own pane. Without -t, a tmux command run from a
-    # pane acts on the session's current window and its active pane.
     if set -q TMUX; and test -n "$TMUX_PANE"; and test (count $lines) -gt 1
-        set -l priority (tmux show-options -w -t "$TMUX_PANE" -v @priority_title 2>/dev/null)
-        if test -z "$priority"
-            tmux set-option -p -t "$TMUX_PANE" @custom_title "" \; set-option -p -t "$TMUX_PANE" @dir_title "$lines[2]" \; rename-window -t "$TMUX_PANE" "$lines[2]"
-        end
+        _chevron_set_tmux_title "$lines[2]"
     end
 end
 
@@ -2533,7 +2551,7 @@ mod tests {
         // and its active pane, so a prompt finishing in a background pane
         // would retitle the focused one (chevron-748).
         for (shell, script, sites) in [
-            ("zsh", init_zsh(), 2),
+            ("zsh", init_zsh(), 1),
             ("bash", init_bash(), 1),
             ("fish", init_fish(), 1),
         ] {
