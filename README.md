@@ -283,6 +283,31 @@ The fixture disables shell history, live repaint, and transient prompts to
 isolate foreground rendering. Compare these timings alongside the function
 benchmarks in `cargo bench --bench segments`.
 
+### Stress and soak
+
+```bash
+cargo build --release --locked
+python3 scripts/stress.py run --duration 120
+python3 scripts/stress.py watch    # from another pane, read-only; q leaves
+```
+
+The stress harness runs six real zsh shells in a private tmux server
+against an isolated daemon, under a seeded random load of Git mutations,
+directory hops, and exit statuses. Each shell writes a journal of what it
+ran. The harness checks:
+
+- the history database against the journals, including the rule that
+  space-prefixed commands are never recorded;
+- the daemon's Git status against `git status` whenever a repository is
+  quiet;
+- that each pane's tmux title names its own directory;
+- daemon and shell liveness and clean teardown.
+
+It never touches your tmux server, daemon, or history. A failure exits 1,
+prints a command that reruns the seed, and leaves an evidence bundle in
+`target/stress/`. The [design](docs/stress-harness.md) covers the checks
+and how each one was shown to fail on purpose.
+
 The [TLA+ verification suite](tests/tla/README.md) checks Git caching,
 daemon ownership, command history, and shell prompt behavior. The guide
 shows how to run selected models and inspect TLC action coverage. Proptest

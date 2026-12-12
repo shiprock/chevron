@@ -60,6 +60,10 @@ nix build --no-link
   [TLA+ verification guide](tests/tla/README.md) for model coverage,
   counterexamples, and the independent Rust cache reference model. CI runs
   the passing configurations and expected counterexamples on Linux.
+- Run `python3 scripts/stress.py run` after a release build when changing the
+  daemon, history, or shell hooks. It drives real zsh panes in a private tmux
+  server and leaves evidence in `target/stress/` on failure. See the
+  [stress harness design](docs/stress-harness.md).
 - Run `python3 scripts/bench-prompt.py` after a release build when comparing
   prompt latency. The [benchmark notes](README.md#prompt-benchmarks) describe
   the scenarios and reported measurements.
