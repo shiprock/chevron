@@ -77,7 +77,7 @@ fn read_result(mut stream: &UnixStream, deadline: Instant) -> Option<RepoStatus>
     let mut result = Vec::new();
     let mut chunk = [0; 1024];
     loop {
-        stream.set_read_timeout(Some(remaining(deadline)?)).ok()?;
+        super::bound_next_read(stream, remaining(deadline)?).ok()?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) if result.len() + n <= MAX_RESULT_BYTES => result.extend_from_slice(&chunk[..n]),
@@ -122,4 +122,28 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
         "{}",
         proto::encode_response(&Response::Status(status))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scanner writes its result and exits, often before the
+    /// supervisor looks for EOF. macOS refuses to set a timeout on a
+    /// socket whose peer has closed, and that error discarded the result.
+    #[test]
+    fn result_survives_the_scanner_exiting_first() {
+        let status = RepoStatus {
+            branch: "main".into(),
+            ..RepoStatus::default()
+        };
+        let (parent, mut scanner) = UnixStream::pair().unwrap();
+        let response = proto::encode_response(&Response::Status(Some(status.clone())));
+        writeln!(scanner, "{response}").unwrap();
+        drop(scanner);
+        assert_eq!(
+            read_result(&parent, Instant::now() + Duration::from_secs(5)),
+            Some(status)
+        );
+    }
 }

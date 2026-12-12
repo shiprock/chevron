@@ -290,7 +290,7 @@ impl Read for RequestSocket<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let remaining =
             time_left(self.read_timeout, self.deadline).ok_or(io::ErrorKind::TimedOut)?;
-        self.conn.set_read_timeout(Some(remaining))?;
+        super::bound_next_read(self.conn, remaining)?;
         self.conn.read(buf)
     }
 }
@@ -575,6 +575,25 @@ mod tests {
     /// of parallel tests compete for CPU. The production `QUERY_TIMEOUT`
     /// (10 ms) is deliberately tight; tests must not depend on it.
     const TEST_TIMEOUT: Duration = Duration::from_millis(500);
+
+    /// After `SHUTDOWN` the daemon answers and closes at once. macOS
+    /// refuses to set a timeout on a socket whose peer has closed, and
+    /// that error lost the answer.
+    #[test]
+    fn reply_survives_the_daemon_closing_first() {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        daemon.write_all(b"ACK\n").unwrap();
+        drop(daemon);
+        let mut reader = BufReader::new(RequestSocket {
+            conn: &client,
+            deadline: Some(Instant::now() + TEST_TIMEOUT),
+            read_timeout: TEST_TIMEOUT,
+            write_timeout: TEST_TIMEOUT,
+        });
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "ACK\n");
+    }
 
     /// Like [`try_version`] but with [`TEST_TIMEOUT`].
     fn try_version_patient() -> Option<proto::DaemonVersion> {

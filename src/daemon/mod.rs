@@ -53,6 +53,21 @@ const PROMPT_COLD_WAIT: std::time::Duration = std::time::Duration::from_millis(1
 #[cfg(feature = "daemon")]
 const INITIAL_CWD_ENV: &str = "CHEVRON_DAEMON_INITIAL_CWD";
 
+/// Bound the next read on `conn` by `timeout`. Once the peer has closed,
+/// macOS refuses every socket option with `EINVAL`, even while the peer's
+/// last bytes wait to be read. Such a read returns at once, so it needs no
+/// bound.
+#[cfg(feature = "daemon")]
+fn bound_next_read(
+    conn: &std::os::unix::net::UnixStream,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    match conn.set_read_timeout(Some(timeout)) {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
+}
+
 /// Unified status entry point used by `chevron git`, the prompt path, and
 /// `chevron tmux-title`. With the `daemon` feature enabled (default), this
 /// tries the running daemon first and falls back to inline compute on any
