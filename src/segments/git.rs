@@ -205,7 +205,10 @@ fn status_counts(repo: &Repository) -> (u32, u32, u32, u32) {
             conflicted += 1;
             continue;
         }
-        let is_staged = s.is_index_new()
+        // `git add -N` leaves a placeholder index entry that libgit2 reports
+        // as both index-new and workdir-modified. A commit would not include
+        // it, so count it as an unstaged change only, as Git does.
+        let is_staged = (s.is_index_new() && !is_intent_to_add(repo, &entry))
             || s.is_index_modified()
             || s.is_index_deleted()
             || s.is_index_renamed()
@@ -224,6 +227,21 @@ fn status_counts(repo: &Repository) -> (u32, u32, u32, u32) {
     }
 
     (staged, modified, untracked, conflicted)
+}
+
+fn is_intent_to_add(repo: &Repository, entry: &git2::StatusEntry<'_>) -> bool {
+    let Some(delta) = entry.head_to_index() else {
+        return false;
+    };
+    let Some(path) = delta.new_file().path() else {
+        return false;
+    };
+    repo.index()
+        .ok()
+        .and_then(|index| index.get_path(path, 0))
+        .is_some_and(|e| {
+            git2::IndexEntryExtendedFlag::from_bits_truncate(e.flags_extended).is_intent_to_add()
+        })
 }
 
 fn ahead_behind(repo: &Repository) -> (u32, u32) {
@@ -719,6 +737,38 @@ mod tests {
         assert_eq!(s.staged, 0);
         assert_eq!(s.modified, 0);
         assert!(s.is_dirty());
+    }
+
+    #[test]
+    fn compute_counts_intent_to_add_as_modified_not_staged() {
+        let tmp = TempDir::new().unwrap();
+        let mut repo = init_repo(tmp.path());
+        fs::write(tmp.path().join("new.txt"), "content").unwrap();
+
+        // Equivalent of `git add -N new.txt`: an index entry for the empty
+        // blob carrying the intent-to-add flag.
+        let mut index = repo.index().unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o100_644,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: repo.blob(b"").unwrap(),
+                flags: 0,
+                flags_extended: git2::IndexEntryExtendedFlag::INTENT_TO_ADD.bits(),
+                path: b"new.txt".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+        drop(index);
+
+        let s = RepoStatus::compute(&mut repo);
+        assert_eq!((s.staged, s.modified, s.untracked), (0, 1, 0));
     }
 
     #[test]
