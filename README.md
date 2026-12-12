@@ -288,6 +288,7 @@ benchmarks in `cargo bench --bench segments`.
 ```bash
 cargo build --release --locked
 python3 scripts/stress.py run --duration 120
+python3 scripts/stress.py run --fuzz   # hostile names and command text
 python3 scripts/stress.py watch    # from another pane, read-only; q leaves
 ```
 
@@ -300,8 +301,13 @@ ran. The harness checks:
   space-prefixed commands are never recorded;
 - the daemon's Git status against `git status` whenever a repository is
   quiet;
-- that each pane's tmux title names its own directory;
+- that each pane's tmux title names its own directory, literally;
 - daemon and shell liveness and clean teardown.
+
+With `--fuzz`, directory, repository, branch and file names and one typed
+line in five are generated from tmux format syntax, zsh prompt syntax,
+protocol escapes, unusual Unicode and control characters. Some names carry
+a canary command that must never run.
 
 It never touches your tmux server, daemon, or history. A failure exits 1,
 prints a command that reruns the seed, and leaves an evidence bundle in

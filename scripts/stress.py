@@ -5,7 +5,7 @@ Runs real zsh shells in a private tmux server against an isolated chevrond
 under a seeded random workload, checks invariants as it goes, and keeps an
 evidence bundle when one fails. Design: docs/stress-harness.md.
 
-    python3 scripts/stress.py run [--duration 120] [--shells 6] [--seed N]
+    python3 scripts/stress.py run [--duration 120] [--shells 6] [--seed N] [--fuzz]
     python3 scripts/stress.py watch          # read-only view of the newest run
     python3 scripts/stress.py cleanup [RUN_DIR ...]
     python3 scripts/stress.py selftest
@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -52,6 +53,25 @@ DAEMON_TTL = 0.1  # TTL in src/daemon/state.rs
 TAG_RE = re.compile(r"^ ?: (s\d+-\d{6}); ")
 TAG_ANY = re.compile(r"s\d+-\d{6}")
 NAMESPACE_RE = re.compile(r"(?<![\w-])r(\d+)-")
+
+# Fuzz mode builds names and command text from these fragments: tmux format
+# syntax, zsh prompt and expansion syntax, the wire protocol's escapes, shell
+# syntax, awkward Unicode, and control characters. Typed text holds no NUL,
+# ^C, ^Q or ^S: the terminal turns those into a signal or flow control, even
+# after zle's quoted-insert. No fragment is invalid UTF-8, which tmux and zle
+# cannot deliver intact.
+FUZZ_FRAGMENTS = (
+    "#{pane_id}", "#S", "#W", "#[fg=red]", "##", "#", "#,", "#}", "#{",
+    "%F{red}", "%~", "%(?.a.b)", "%{", "%%", "$HOME", "${HOME}", "!", "!!",
+    "%41", "%0A", "%2", "%zz", "%", " ", "=", "a=b", "+", "&", '"', "'", "\\",
+    ";", "|", "*", "?", "[a]", "~", "<", ">", "(", ")", "{", "}", "-",
+    "\u00e9", "e\u0301", "\U0001F600", "\u202e", "\u200b", "\ufeff", "\u2028", "\u65e5\u672c", "\u0085",
+    "\x1b[31m",
+)
+FUZZ_CONTROLS = tuple(chr(c) for c in range(1, 32) if c not in (3, 17, 19)) + ("\x7f",)
+# A canary command creates HOME/canary-<id>; the file must never appear.
+CANARY_FORMS = ("#(cd;touch${IFS}canary-%s)", "$(cd;touch${IFS}canary-%s)", "`cd;touch${IFS}canary-%s`")
+REF_FORBIDDEN = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
 
 
 class Violation(Exception):
@@ -122,7 +142,7 @@ def parse_porcelain(text):
     conflicted; git omits the stash and ahead/behind lines when they are 0."""
     status: dict = dict.fromkeys(COUNTS, 0)
     status["branch"] = None
-    for line in text.splitlines():
+    for line in text.split("\n"):  # not splitlines: branch names can hold U+0085 and U+2028
         if line.startswith("# branch.head "):
             status["branch"] = line[len("# branch.head "):]
         elif line.startswith("# branch.ab "):
@@ -287,11 +307,13 @@ def death(status, sig):
     return f"was killed by SIG{sig.upper()}" if sig.isalpha() else f"was killed by signal {sig}"
 
 
-def repo_index(path, repos_dir):
-    if path is None:
-        return None
-    m = re.match(re.escape(str(repos_dir)) + r"/repo(\d+)(/|$)", path)
-    return int(m.group(1)) if m else None
+def repo_index(path, repos):
+    """Index of the repo that `path` lies in, given each repo's path."""
+    if path is not None:
+        for k, repo in enumerate(repos):
+            if path == repo or path.startswith(repo + "/"):
+                return k
+    return None
 
 
 def title_foreign(repo, title):
@@ -299,17 +321,89 @@ def title_foreign(repo, title):
     return {int(n) for n in NAMESPACE_RE.findall(title)} - {repo}
 
 
-def title_problem(title, repo, cwd):
-    """Why a pane title does not describe its shell's directory, else None.
+def nfc(text):
+    """Canonical composition, for comparing names. libgit2 precomposes
+    reference names when core.precomposeUnicode is set, as `git init` sets it
+    on macOS, while `git status` prints a branch as HEAD stores it. A branch
+    created decomposed therefore reads as NFC from Chevron and NFD from git,
+    and the two display the same."""
+    return text if text is None else unicodedata.normalize("NFC", text)
+
+
+def shown(text):
+    """Text as Chevron prints it on the title line: color::printable writes
+    each control character as Rust's char::escape_default does."""
+    names = {"\t": "\\t", "\n": "\\n", "\r": "\\r"}
+    return "".join(names.get(c, f"\\u{{{ord(c):x}}}") if unicodedata.category(c) == "Cc" else c
+                   for c in text)
+
+
+def tmux_text(title):
+    """The text tmux shows for a title: Chevron's own #[...] style
+    directives dropped and ## read as #. None if a lone # would start a tmux
+    format sequence, which can insert tmux data or run a command."""
+    out, i = [], 0
+    while i < len(title):
+        if title[i] != "#":
+            out.append(title[i])
+            i += 1
+        elif title.startswith("##", i):
+            out.append("#")
+            i += 2
+        elif title.startswith("#[", i) and "]" in title[i:]:
+            i = title.index("]", i) + 1
+        else:
+            return None
+    return "".join(out)
+
+
+def title_problem(title, cwd, repo=None):
+    """Why a pane title does not show its shell's directory, else None.
+    `repo` is (index, directory name, branch prefix) for a shell in a repo.
     Titles come from src/segments/tmux_title.rs: `<icon> <repo> <branch>`
     in a repo, `<folder icon> <dir name>` elsewhere."""
-    names = {int(n) for n in NAMESPACE_RE.findall(title)}
+    text = tmux_text(title)
+    if text is None:
+        return f"the title {title!r} holds a tmux format sequence"
+    text = nfc(text)
+    names = {int(n) for n in NAMESPACE_RE.findall(text)}
     if repo is None:
-        if names or not title.endswith(f" {Path(cwd).name}"):
+        if names or not text.endswith(nfc(f" {shown(Path(cwd).name)}")):
             return f"the title {title!r} does not name the directory"
-    elif names != {repo} or f" repo{repo} r{repo}-" not in title:
-        return f"the title {title!r} does not name repo{repo} and its branch"
+    else:
+        k, name, prefix = repo
+        if names != {k} or nfc(f" {shown(name)} {shown(prefix)}") not in text:
+            return f"the title {title!r} does not name {name!r} and its branch"
     return None
+
+
+def sq(text):
+    """`text` as one zsh word, in single quotes."""
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def zle_keys(line):
+    """Bytes that leave `line` in zle's buffer: a control character goes in
+    behind ^V (quoted-insert), so zle inserts it rather than running the
+    widget bound to it."""
+    return b"".join(b"\x16" + c.encode() if c < " " or c == "\x7f" else c.encode() for c in line)
+
+
+def fragment(rng):
+    return rng.choice(FUZZ_CONTROLS) if rng.random() < 0.1 else rng.choice(FUZZ_FRAGMENTS)
+
+
+def fuzz_text(rng):
+    """Command text for fuzz mode. Some lines straddle the daemon's 8 KiB
+    request line (src/daemon/listener.rs), past which the client spools the
+    event, and a few go well past it."""
+    roll = rng.random()
+    size = (rng.randint(7600, 8800) if roll < 0.04 else rng.randint(12000, 16000) if roll < 0.05
+            else rng.randint(200, 3000) if roll < 0.2 else 0)
+    text = "".join(fragment(rng) for _ in range(rng.randint(1, 8)))
+    while len(text.encode()) < size:
+        text += fragment(rng) if rng.random() < 0.3 else "x" * rng.randint(10, 300)
+    return text
 
 
 def history_findings(actions, rows, spool_texts, now, final, age=HISTORY_AGE):
@@ -370,9 +464,10 @@ def history_findings(actions, rows, spool_texts, now, final, age=HISTORY_AGE):
 def processes():
     """(pid, text) for every process; text holds arguments and environment."""
     if sys.platform == "darwin":
-        out = subprocess.run(["ps", "-Eww", "-A", "-o", "pid=,command="], capture_output=True, text=True).stdout
+        out = subprocess.run(["ps", "-Eww", "-A", "-o", "pid=,command="], capture_output=True, text=True,
+                             errors="replace").stdout
         result = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # environments hold fuzzed paths; U+2028 must not split a line
             pid, _, text = line.strip().partition(" ")
             if pid.isdigit():
                 result.append((int(pid), text))
@@ -443,12 +538,14 @@ class Run:
         self.torn_down = False
         self.freezer = Freezer(self)
         self.last_summary = 0.0
+        self.fuzz_rng = random.Random(f"{self.seed}:fuzz")
+        self.canaries = {}
 
     # Setup
 
     def setup(self):
         root = self.root
-        for d in ("bin", "home", "journal", "repos", "plain", "config", "cache", "xstate", "tmp"):
+        for d in ("bin", "home", "journal", "repos", "plain", "config", "cache", "xstate", "tmp", "typing"):
             (root / d).mkdir()
         for d in ("rt", "state", "xrt"):
             (root / d).mkdir(mode=0o700)
@@ -539,21 +636,61 @@ class Run:
             raise HarnessFault(f"git {' '.join(args)} failed in {cwd}: {proc.stderr.strip()}")
         return proc
 
+    def fuzz_name(self, where, taken, ok, canary=True):
+        """A seeded name of one to four fragments, perhaps holding a canary
+        command, distinct within `taken` as macOS compares names (case and
+        Unicode normalization ignored), and accepted by `ok`."""
+        rng = self.fuzz_rng
+        while True:
+            parts = [fragment(rng) for _ in range(rng.randint(1, 4))]
+            cid = None
+            if canary and rng.random() < 0.3:
+                cid = str(len(self.canaries))
+                parts.insert(rng.randrange(len(parts) + 1), rng.choice(CANARY_FORMS) % cid)
+            name = "".join(parts)
+            key = unicodedata.normalize("NFD", name).casefold()
+            if key in taken or NAMESPACE_RE.search(name) or len(name.encode()) > 120 or not ok(name):
+                continue
+            taken.add(key)
+            if cid is not None:
+                self.canaries[cid] = (where, name)
+            return name
+
+    def branch_part_ok(self, k):
+        """Whether git takes every branch built on r<k>-<part>."""
+        def ok(part):
+            return not REF_FORBIDDEN.search(part) and all(
+                self.git(self.root, "check-ref-format", "--branch", f"r{k}-{part}{end}", check=False).returncode == 0
+                for end in ("main", "b1", "b2", "b3"))
+        return ok
+
     def make_repos(self):
+        """repo<k> on branch r<k>-main with f0 to f2 committed (mutations also
+        use f3 to f5), and plain directories. In fuzz mode every name past
+        the fixed prefixes repo<k>- and r<k>- is fuzzed."""
+        fuzz, taken, anything = self.args.fuzz, set(), (lambda name: True)
+        self.file_names = [self.fuzz_name("file", taken, anything, canary=False) if fuzz else f"f{j}"
+                           for j in range(6)]
+        self.repo_paths, self.repo_names, self.branch_prefixes = [], [], []
         for k in range(self.args.repos):
-            repo = self.repos_dir / f"repo{k}"
+            name = f"repo{k}-{self.fuzz_name('repository', taken, anything)}" if fuzz else f"repo{k}"
+            prefix = f"r{k}-{self.fuzz_name('branch', taken, self.branch_part_ok(k))}" if fuzz else f"r{k}-"
+            repo = self.repos_dir / name
             (repo / "sub").mkdir(parents=True)
-            self.git(repo, "init", "-q", "-b", f"r{k}-main")
+            self.git(repo, "init", "-q", "-b", f"{prefix}main")
             self.git(repo, "config", "gc.auto", "0")
             self.git(repo, "config", "maintenance.auto", "false")
             for j in range(3):
-                (repo / f"f{j}").write_text(f"{j}\n")
+                (repo / self.file_names[j]).write_text(f"{j}\n")
             (repo / "sub/keep").write_text("keep\n")
             self.git(repo, "add", "-A")
             self.git(repo, "commit", "-qm", "init")
+            self.repo_paths.append(str(repo))
+            self.repo_names.append(name)
+            self.branch_prefixes.append(prefix)
         self.plain_dirs = []
-        for j in range(3):
-            d = self.root / "plain" / f"p{j}"
+        for j in range(6 if fuzz else 3):
+            d = self.root / "plain" / (self.fuzz_name("directory", taken, anything) if fuzz else f"p{j}")
             d.mkdir()
             self.plain_dirs.append(str(d))
 
@@ -580,7 +717,9 @@ class Run:
     def start_shells(self):
         width, height = self.args.size
         zsh = self.tools["zsh"]
-        start = [str(self.repos_dir / f"repo{i % self.args.repos}") for i in range(self.args.shells)]
+        # tmux expands -c as a format, so a fuzzed path there would run a canary itself.
+        start = [str(self.root / "plain") if self.args.fuzz else self.repo_paths[i % self.args.repos]
+                 for i in range(self.args.shells)]
         self.window, first = self.tmux("new-session", "-d", "-s", "stress", "-n", "wall", "-x", str(width),
                                        "-y", str(height), "-c", start[0], "-P", "-F",
                                        "#{window_id} #{pane_id}", "--", zsh, "-i").split()
@@ -676,8 +815,6 @@ class Run:
         shell.seq += 1
         tag = f"s{shell.idx}-{shell.seq:06d}"
         line = f"{' ' if private else ''}: {tag}; {body}"
-        if line.endswith(";"):
-            raise HarnessFault(f"tmux would read the trailing ';' of {line!r} as a separator")
         act = Action(shell.idx, shell.session, tag, line, kind, private, repo, mutating, duration)
         self.actions[tag] = act
         return act
@@ -685,18 +822,23 @@ class Run:
     def plan(self, shell):
         """The next line for a shell. Draws the same random numbers whatever
         the freeze state, so a seed fixes each shell's plan."""
-        rng = shell.rng
+        rng, fuzz = shell.rng, self.args.fuzz
         empty = rng.random() < 0.03
         private = rng.random() < 0.05
-        kind = rng.choices(("churn", "mutate", "hop"), weights=(45, 40, 15))[0]
+        if fuzz:
+            kind = rng.choices(("churn", "mutate", "hop", "text"), weights=(30, 35, 15, 20))[0]
+        else:
+            kind = rng.choices(("churn", "mutate", "hop"), weights=(45, 40, 15))[0]
         pick, j, b, code = rng.random(), rng.randrange(6), rng.randrange(4), rng.choice((0, 0, 0, 1, 2, 3, 7, 42, 127))
         target = rng.randrange(self.args.repos)
         nap = rng.choice((0.01, 0.02, 0.05, 0.1))
         if empty:
             return Action(shell.idx, shell.session, None, "", "empty", phase="E")
-        repo = repo_index(shell.cwd, self.repos_dir)
+        repo = repo_index(shell.cwd, self.repo_paths)
         if kind == "mutate" and (repo is None or repo in self.freezer.frozen):
             kind, pick = "churn", 0.5
+        if kind == "text":
+            return self.new_action(shell, f": {sq(fuzz_text(rng))}", kind, private, repo)
         if kind == "churn":
             if pick < 0.45:
                 return self.new_action(shell, f"(exit {code})", kind, private, repo)
@@ -706,33 +848,39 @@ class Run:
                 return self.new_action(shell, f"sleep {nap}", kind, private, repo, duration=nap)
             return self.new_action(shell, "sleep 2.1", kind, private, repo, duration=2.1)
         if kind == "mutate":
-            branch = f"r{repo}-main" if b == 0 else f"r{repo}-b{b}"
-            body = [f"print -r -- {shell.idx}-{shell.seq} >> f{j}", f"print -r -- x >> f{j}", "git add -A",
-                    f"git commit -qm s{shell.idx}", f"git switch -q -c {branch}", f"git switch -q {branch}",
-                    "git stash -q", "git stash pop -q", f"rm -f f{j}", "git reset -q --hard"][int(pick * 10)]
+            assert repo is not None  # a mutation outside a repo became churn above
+            branch = self.branch_prefixes[repo] + ("main" if b == 0 else f"b{b}")
+            f, br, opts = (sq(self.file_names[j]), sq(branch), "-- ") if fuzz else (f"f{j}", branch, "")
+            body = [f"print -r -- {shell.idx}-{shell.seq} >> {f}", f"print -r -- x >> {f}", "git add -A",
+                    f"git commit -qm s{shell.idx}", f"git switch -q -c {br}", f"git switch -q {br}",
+                    "git stash -q", "git stash pop -q", f"rm -f {opts}{f}", "git reset -q --hard"][int(pick * 10)]
             return self.new_action(shell, body, kind, private, repo, mutating=True)
         if pick < 0.6:
-            where = str(self.repos_dir / f"repo{target}")
+            where = self.repo_paths[target]
         elif pick < 0.8:
-            where = str(self.repos_dir / f"repo{target}" / "sub")
+            where = self.repo_paths[target] + "/sub"
         else:
             where = self.plain_dirs[j % len(self.plain_dirs)]
-        return self.new_action(shell, f"cd {where}", kind, private, repo)
+        return self.new_action(shell, f"cd {sq(where) if fuzz else where}", kind, private, repo)
 
-    @staticmethod
-    def typing(pane, text):
-        """tmux commands that type text into a pane as raw bytes. Not send-keys:
-        tmux 3.8 refuses it while the only attached client is read-only, as the
-        watch viewer is. The text ends in CR, so tmux never reads a trailing ';'
-        as a command separator."""
-        return [";", "set-buffer", "-b", f"in{pane[1:]}", "--", text,
-                ";", "paste-buffer", "-d", "-r", "-b", f"in{pane[1:]}", "-t", pane]
+    def typing(self, pane, line):
+        """tmux commands that type `line` and Enter into a pane. The bytes go
+        through a file and a paste buffer. Not send-keys, which tmux 3.8
+        refuses while the only attached client is read-only, as the watch
+        viewer is; not set-buffer, since a tmux command line holds at most
+        16 KiB. paste-buffer -S passes control characters, which tmux
+        otherwise shows as ^X, and -r keeps line feeds."""
+        name = f"in{pane[1:]}"
+        path = self.root / "typing" / name
+        path.write_bytes(zle_keys(line) + b"\r")
+        return [";", "load-buffer", "-b", name, str(path),
+                ";", "paste-buffer", "-d", "-r", "-S", "-b", name, "-t", pane]
 
     def send(self, batch):
         args = []
         for shell, act in batch:
             shell.current = act
-            args += self.typing(shell.pane, act.line + "\r")
+            args += self.typing(shell.pane, act.line)
         self.tmux(*args[1:])
         now, wall = time.monotonic(), time.time()
         for shell, act in batch:
@@ -754,7 +902,7 @@ class Run:
                         # A builtin runs in about a millisecond, so preexec to
                         # the next prompt is Chevron's prompt latency.
                         self.slowest_prompt = max(self.slowest_prompt, act.r_wall - act.s_wall)
-                    self.last = f"s{shell.idx} {act.line or '(Enter)'} -> {act.e_status}"
+                    self.last = f"s{shell.idx} {repr(act.line[:200]) if act.line else '(Enter)'} -> {act.e_status}"
                     shell.next_at = now + shell.rng.uniform(0, 0.03)
             shell.check_deadline(now)
 
@@ -807,6 +955,7 @@ class Run:
             con.close()
         if pending:
             raise Violation("history", f"{pending} command ends are still pending at the end")
+        self.check_canaries()
         if self.inconclusive:
             raise HarnessFault(f"history presence is inconclusive: {self.inconclusive}")
         if self.freezer.converged == 0:
@@ -909,6 +1058,7 @@ class Run:
         if pid != daemon.pid:
             raise Violation("daemon", f"pid file names {pid}; the harness started {daemon.pid}")
         self.check_panes()
+        self.check_canaries()
         reqs, _ = self.spool()
         self.spool_now = len(reqs)
         self.spool_max = max(self.spool_max, len(reqs))
@@ -918,19 +1068,29 @@ class Run:
                                            "typed": self.typed, "done": self.done}) + "\n")
         self.display(now)
 
+    def check_canaries(self):
+        """A canary file in HOME means a command embedded in a name ran."""
+        for path in sorted((self.root / "home").glob("canary-*")):
+            where, name = self.canaries.get(path.name[len("canary-"):], ("unknown", "?"))
+            raise Violation("injection", f"{path.name} appeared: the {where} name {name!r} ran a command")
+
     def check_panes(self):
         """Every pane is alive, and each idle shell's title describes its own
         directory. The driver types nothing between its last journal read and
         this call, so a shell it sees idle is waiting at its prompt."""
         out = self.tmux("list-panes", "-s", "-t", "stress", "-F",
                         "#{pane_id}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}\t#{@dir_title}")
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not splitlines: a title can hold U+2028
+            if not line:
+                continue
             pane, dead, status, sig, title = (line.split("\t") + ["", "", "", ""])[:5]
             if dead == "1":
                 raise Violation("shells", f"pane {pane}: the shell {death(status, sig)}")
             shell = self.by_pane.get(pane)
             if shell is not None and shell.ready and shell.current is None:
-                problem = title_problem(title, repo_index(shell.cwd, self.repos_dir), shell.cwd)
+                k = repo_index(shell.cwd, self.repo_paths)
+                repo = None if k is None else (k, self.repo_names[k], self.branch_prefixes[k])
+                problem = title_problem(title, shell.cwd, repo)
                 if problem:
                     raise Violation("identity", f"pane {pane} (shell s{shell.idx} in {shell.cwd}): {problem}")
 
@@ -944,7 +1104,8 @@ class Run:
         elapsed = now - self.started
         f = self.freezer
         lines = [
-            f"chevron-stress  run {self.run_id}   {self.phase}   {elapsed:.0f} s elapsed, "
+            f"chevron-stress  run {self.run_id}{'  fuzz' if self.args.fuzz else ''}   {self.phase}   "
+            f"{elapsed:.0f} s elapsed, "
             f"{self.args.duration} s of load",
             f"binary   {self.binary}  {self.version} ({self.build}, sha256 {self.digest[:12]})   "
             f"daemon pid {self.daemon.pid if self.daemon else '-'}",
@@ -982,7 +1143,7 @@ class Run:
         problems, left = [], []
         if self.window:
             for s in self.shells:
-                self.tmux(*self.typing(s.pane, "exit 0\r")[1:], check=False)
+                self.tmux(*self.typing(s.pane, "exit 0")[1:], check=False)
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 out = self.tmux("list-panes", "-s", "-t", "stress", "-F", "#{pane_dead} #{pane_dead_status}",
@@ -1034,7 +1195,8 @@ class Run:
                 (out / f"{name}.error.txt").write_text(f"{type(err).__name__}: {err}\n")
 
         reproduce = (f"python3 scripts/stress.py run --seed {self.seed} --shells {self.args.shells} "
-                     f"--repos {self.args.repos} --duration {self.args.duration} --chevron {self.args.chevron}")
+                     f"--repos {self.args.repos} --duration {self.args.duration} --chevron {self.args.chevron}"
+                     + (" --fuzz" if self.args.fuzz else ""))
         evidence = getattr(failure, "evidence", {})
         (out / "FAILURE.txt").write_text(
             f"check     {getattr(failure, 'check', 'harness')}\nmessage   {getattr(failure, 'message', failure)}\n"
@@ -1139,11 +1301,11 @@ class Probe:
         kind, fields = parse_reply(reply)
         if kind in ("OK", "RECENT", "STALE", "BRANCH"):
             foreign = title_foreign(self.repo, fields.get("branch", "")) if self.repo is not None else set()
-            if fields.get("repo_name") != self.path.name or foreign:
+            if nfc(fields.get("repo_name")) != nfc(self.path.name) or foreign:
                 raise Violation("identity", f"PROMPT_STATUS for {self.path.name} answered {reply!r}",
                                 replies=self.replies)
         if kind in ("OK", "RECENT", "STALE"):
-            same = fields.get("branch") == self.want["branch"] and all(
+            same = nfc(fields.get("branch")) == nfc(self.want["branch"]) and all(
                 int(fields[k]) == self.want[k] for k in COUNTS)
             if self.agreed and not same:
                 return f"the daemon changed its answer after agreeing with git: {reply}"
@@ -1185,7 +1347,7 @@ class Freezer:
             if any(s.current is not None and s.current.mutating and s.current.repo == self.repo
                    for s in run.shells):
                 return
-            path = run.repos_dir / f"repo{self.repo}"
+            path = Path(run.repo_paths[self.repo])
             self.probe = Probe(run, path, self.repo, run.oracle(path), now)
             return
         result = self.probe.step(now)
@@ -1409,7 +1571,7 @@ class SelfTest(unittest.TestCase):
     OK = ("OK repo_name=repo1 branch=r1-main detached=0 staged=0 modified=0 untracked=0 conflicted=0 "
           "ahead=0 behind=0 stashed=0")
 
-    def probe(self, *replies):
+    def probe(self, *replies, branch="r1-main"):
         """Run a Probe against scripted replies; the last one repeats."""
         script = list(replies)
 
@@ -1417,7 +1579,7 @@ class SelfTest(unittest.TestCase):
             def prompt_status(self, path):
                 return script.pop(0) if len(script) > 1 else script[0]
 
-        want = {"branch": "r1-main", **dict.fromkeys(COUNTS, 0)}
+        want = {"branch": branch, **dict.fromkeys(COUNTS, 0)}
         p = Probe(Daemon(), "/r/repos/repo1", 1, want, 0.0)
         result = None
         while result is None:
@@ -1435,6 +1597,9 @@ class SelfTest(unittest.TestCase):
             "untracked=0", "untracked=2"))))
         self.assertIn("fresh OK differs", str(self.probe(self.OK.replace("stashed=0", "stashed=1"))))
         self.assertIn("fresh OK differs", str(self.probe(self.OK.replace("r1-main", "r1-b2"))))
+        # git prints a decomposed branch as stored; libgit2 precomposes it.
+        precomposed = self.OK.replace("r1-main", "r1-%C3%A9")
+        self.assertIs(self.probe(precomposed, branch="r1-e\u0301"), True)
 
     def test_probe_identity(self):
         with self.assertRaises(Violation):
@@ -1445,17 +1610,42 @@ class SelfTest(unittest.TestCase):
     def test_title_and_repo_index(self):
         self.assertEqual(title_foreign(1, "#[fg=colour117]#[default] repo1 r1-b2"), set())
         self.assertEqual(title_foreign(1, "#[fg=colour117]#[default] repo3 r3-main"), {3})
-        self.assertIsNone(title_problem("#[fg=colour117]x#[default] repo1 r1-b2", 1, "/r/repos/repo1/sub"))
+        r1 = (1, "repo1", "r1-")
+        self.assertIsNone(title_problem("#[fg=colour117]x#[default] repo1 r1-b2", "/r/repos/repo1/sub", r1))
         self.assertIsNone(title_problem("#[fg=colour174]x#[default] repo1 r1-main #[fg=colour245]y#[default]",
-                                        1, "/r/repos/repo1"))
-        self.assertIsNone(title_problem("\U0001F4C1 p0", None, "/r/plain/p0"))
-        self.assertIsNotNone(title_problem("", 1, "/r/repos/repo1"))
-        self.assertIsNotNone(title_problem("#[fg=colour117]x#[default] repo3 r3-main", 1, "/r/repos/repo1"))
-        self.assertIsNotNone(title_problem("", None, "/r/plain/p0"))
-        self.assertIsNotNone(title_problem("#[fg=colour117]x#[default] repo1 r1-main", None, "/r/plain/p0"))
-        self.assertEqual(repo_index("/r/repos/repo12/sub", Path("/r/repos")), 12)
-        self.assertIsNone(repo_index("/r/repos/repo1x", Path("/r/repos")))
-        self.assertIsNone(repo_index("/r/plain/p0", Path("/r/repos")))
+                                        "/r/repos/repo1", r1))
+        self.assertIsNone(title_problem("\U0001F4C1 p0", "/r/plain/p0"))
+        self.assertIsNotNone(title_problem("", "/r/repos/repo1", r1))
+        self.assertIsNotNone(title_problem("#[fg=colour117]x#[default] repo3 r3-main", "/r/repos/repo1", r1))
+        self.assertIsNotNone(title_problem("", "/r/plain/p0"))
+        self.assertIsNotNone(title_problem("#[fg=colour117]x#[default] repo1 r1-main", "/r/plain/p0"))
+        repos = ["/r/repos/repo1", "/r/repos/repo12"]
+        self.assertEqual(repo_index("/r/repos/repo12/sub", repos), 1)
+        self.assertIsNone(repo_index("/r/repos/repo1x", repos))
+        self.assertIsNone(repo_index("/r/plain/p0", repos))
+
+    def test_fuzzed_titles(self):
+        self.assertEqual(tmux_text("#[fg=colour117]x#[default] a##b ##[c] ##(d)"), "x a#b #[c] #(d)")
+        self.assertIsNone(tmux_text("\U0001F4C1 #(touch x)"))
+        self.assertIsNone(tmux_text("\U0001F4C1 a#{pane_id}"))
+        self.assertEqual(shown("a\tb\x1bc\x85\u2028"), "a\\tb\\u{1b}c\\u{85}\u2028")
+        name = "#(cd;touch${IFS}canary-0)\x1b;"
+        self.assertIsNone(title_problem("\U0001F4C1 ##(cd;touch${IFS}canary-0)\\u{1b};", f"/r/plain/{name}"))
+        self.assertIsNotNone(title_problem("\U0001F4C1 #(cd;touch${IFS}canary-0)\\u{1b};", f"/r/plain/{name}"))
+        self.assertIsNotNone(title_problem("\U0001F4C1 ##(cd;touch${IFS}canary-0)\\u{1b}", f"/r/plain/{name}"))
+        repo = (2, "repo2-#S", "r2-$(x)")
+        self.assertIsNone(title_problem("#[fg=colour117]x#[default] repo2-##S r2-$(x)main", "/r/repos/repo2-#S", repo))
+        decomposed = (3, "repo3-e\u0301", "r3-e\u0301")  # libgit2 shows the branch precomposed
+        self.assertIsNone(title_problem("#[fg=colour117]x#[default] repo3-e\u0301 r3-\u00e9main", "/r/repos/repo3-e\u0301",
+                                        decomposed))
+
+    def test_typing(self):
+        self.assertEqual(zle_keys(": 'a\x01b\nc\x7f\u00e9'"), b": 'a\x16\x01b\x16\nc\x16\x7f\xc3\xa9'")
+        self.assertEqual(sq("it's"), "'it'\\''s'")
+        rng = random.Random(1)
+        for _ in range(200):
+            text = fuzz_text(rng)
+            self.assertFalse(set(text) & {"\x00", "\x03", "\x11", "\x13"}, text)
 
 
 def parse_size(text):
@@ -1479,6 +1669,8 @@ def main():
                      help="keep a failed run up for inspection (default when stdin is a terminal)")
     run.add_argument("--no-hold", dest="hold", action="store_false")
     run.add_argument("--keep", action="store_true", help="keep the run directory")
+    run.add_argument("--fuzz", action="store_true",
+                     help="fuzzed directory, repo, branch and file names, and fuzzed command text")
     run.add_argument("--artifacts", default=str(REPO_ROOT / "target/stress"), help="where failure bundles go")
     sub.add_parser("watch", help="read-only view of the newest live run")
     cleanup = sub.add_parser("cleanup", help="tear down runs whose driver died")

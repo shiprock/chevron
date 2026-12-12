@@ -1,8 +1,9 @@
 # Stress and soak harness: design
 
-Status: Phase 0 done and Phase 1 implemented in `scripts/stress.py`
-(2026-12-11). Sections 1 to 8 describe Phase 1 as built, with what the
-spike and the first runs changed. Phases 2 to 5 remain proposals.
+Status: Phase 0 done, and Phase 1 and fuzz mode implemented in
+`scripts/stress.py` (2026-12-11). Sections 1 to 8 describe them as built,
+with what the spike and the first runs changed. Phases 2 to 5 remain
+proposals.
 
 ## Summary
 
@@ -185,7 +186,7 @@ forking, no seeded random generator, and fragile cleanup.
   entry in `.gitignore` already covers.
 
 ```
-python3 scripts/stress.py run     [--duration 120] [--shells 6] [--repos 6] [--seed N]
+python3 scripts/stress.py run     [--duration 120] [--shells 6] [--repos 6] [--seed N] [--fuzz]
                                   [--chevron target/release/chevron] [--size 200x50]
                                   [--hold | --no-hold] [--keep] [--artifacts DIR]
 python3 scripts/stress.py watch     # read-only viewer for the newest live run
@@ -249,11 +250,13 @@ does not open the viewer pane itself.
      writes, so the settings in rule 7 apply before the first pane starts.
    - Windows and panes are targeted by id (`@N`, `%N`), never by name.
      Chevron renames the window on every prompt.
-   - Typing uses `set-buffer` and `paste-buffer -r`, not `send-keys`.
-     tmux 3.8 refuses `send-keys` while the only attached client is
-     read-only, as the watch viewer is, and a paste writes the bytes
-     unchanged. Each typed text ends in CR, because tmux reads an argument
-     that ends in `;` as a command separator and drops the `;`.
+   - Typing writes each line, with its closing CR, to a file, then runs
+     `load-buffer` and `paste-buffer -d -r -S`, not `send-keys`. tmux 3.8
+     refuses `send-keys` while the only attached client is read-only, as
+     the watch viewer is. A file avoids two limits of passing the text as
+     an argument: a tmux command line holds about 16 KiB, and an argument
+     that ends in `;` is read as a command separator, losing the `;`.
+     `-S` passes control characters through unchanged.
 2. **One chevron wrapper.** Before every exec, it asserts that
    `CHEVRON_SOCKET_DIR`, `CHEVRON_STATE_DIR` and `HOME` lie inside the run
    root. A `chevron daemon stop` with the wrong environment would stop the
@@ -370,6 +373,69 @@ Some Git commands fail under this workload, and that is expected:
 - `git stash pop` after a commit to the same file leaves a conflict and
   keeps the stash entry. The oracle maps conflicts (section 5), and
   `git reset --hard` in the vocabulary clears them.
+
+### Fuzz mode
+
+`run --fuzz` keeps the shells, the load and every check. It replaces the
+fixed names, and one typed line in five, with generated hostile input
+built from fragments:
+
+- tmux format syntax: `#{pane_id}`, `#S`, `#[fg=red]`, `##`, a lone `#`;
+- zsh prompt and expansion syntax: `%F{red}`, `%~`, `%(?.a.b)`,
+  `$HOME`, `!!`;
+- the wire protocol's escapes and separators: `%41`, `%0A`, `%zz`, `%`,
+  a space, `=`, `a=b`;
+- shell syntax: quotes, a backslash, `;`, `|`, `*`, `[a]`, `~`, `<`,
+  parentheses and braces;
+- Unicode: precomposed and decomposed `é`, an emoji, a right-to-left
+  override, a zero-width space, a BOM, U+2028, CJK and U+0085;
+- control characters, including an SGR sequence, ESC, DEL, tab, CR and
+  LF.
+
+| Input | Where it goes |
+|---|---|
+| Repository directories `repo<k>-<fuzz>`, branches `r<k>-<fuzz>main` and `r<k>-<fuzz>b1` to `b3` | The title, the prompt, `PROMPT_STATUS` replies and the history `cwd` |
+| Six plain directories, in place of `p0` to `p2` | The title, the prompt and the history `cwd` |
+| Six file names, in place of `f0` to `f5` | Git status counts, so libgit2 against `git status` |
+| Command text: one line in five is `: '<fuzz>'` | The history `cmd`, the spool and the daemon's 8 KiB request line |
+
+Most command text is 1 to 8 fragments. About 15% of these lines are 200
+to 3000 bytes, 4% are 7.6 to 8.8 KB and 1% are 12 to 16 KB. The daemon
+closes a connection whose request line passes 8 KiB, and the client then
+spools the event (`src/daemon/proto.rs:6-11`). Long lines therefore also
+exercise spool replay. The client sends an event to the socket first
+(`publish_event_or_spool` in `src/daemon/client.rs`), so the short end of
+a long command reaches the daemon before its start leaves the spool.
+
+About 30% of directory, repository and branch names hold a canary
+command: `#(cd;touch${IFS}canary-<id>)` for tmux, or `$(...)` and
+backticks for zsh. `${IFS}` stands in for a space, which git forbids in a
+branch name. The command creates `canary-<id>` in the run's HOME.
+
+Names are distinct as macOS compares them, ignoring case and Unicode
+normalization, and every branch passes `git check-ref-format --branch`.
+Typed names and text are single-quoted, and a control character is typed
+behind zle's quoted-insert (^V). Typing is byte-exact (section 3, rule
+1); without `-S`, tmux 3.8 pastes most control characters as a caret and
+a letter. Three inputs cannot be typed and are left out:
+
+- NUL, which a command-line argument cannot carry;
+- ^C, ^Q and ^S, which the terminal turns into SIGINT or flow control
+  even after quoted-insert;
+- invalid UTF-8, which reached the shell as `??`, or left zle waiting
+  for the rest of a character.
+
+In fuzz mode the shells start in `plain`, the parent of the fuzzed
+directories. tmux expands the `-c` directory of `new-session` and
+`split-window` as a format, so a fuzzed path there would run a canary
+from the harness's own command.
+
+Names are compared after canonical composition (NFC). On macOS `git init`
+sets `core.precomposeUnicode`, and libgit2 then precomposes reference
+names, while `git status` prints a branch as HEAD stores it. A branch
+created decomposed therefore reads as NFC from Chevron and as NFD from
+git. The two display the same, and setting the option to false makes
+Chevron report the stored form.
 
 ### Later phases
 
@@ -560,8 +626,8 @@ Five known traps:
 
 **No value from another repo.**
 
-- Invariant, always: a reply for repo K has `repo_name=repoK` and no
-  branch from another repo's namespace.
+- Invariant, always: a reply for repo K has `repo_name` equal to K's
+  directory name and no branch from another repo's namespace.
 - For a shell at a ready prompt, the pane's `@dir_title` names its own
   directory. In repo K that means `repoK` and a branch in K's namespace,
   and no other repo. Elsewhere it means the directory name and no repo.
@@ -573,6 +639,20 @@ Five known traps:
   and tmux then acts on the session's current window and its active pane.
   Every prompt wrote its title into the focused pane, and the other panes
   had none. The pre-fix binary fails this check within 10 s.
+
+**Names stay literal.**
+
+- Invariant: read as tmux shows it, a pane's `@dir_title` holds no
+  format sequence. Every `#` is doubled, except in Chevron's own `#[...]`
+  style directives. The name it shows matches the directory, repo or
+  branch name, with control characters escaped as `color::printable`
+  writes them.
+- Invariant, fuzz mode: no canary file appears. It is checked once a
+  second and at the end.
+- The title check is the one that does not depend on timing. Before the
+  chevron-rhn fix, a `#(...)` in a title ran only while the tmux client
+  that sent it stayed connected, so a canary could stay absent while the
+  title was wrong.
 
 **Teardown is clean.**
 
@@ -753,6 +833,24 @@ Limits on what the harness can show:
 - None of the historical bugs above is in the history pipeline, so the
   history checks rest on seeded faults and mutants only.
 
+**Fuzz mode**, on the binary with the chevron-748 and chevron-rhn fixes
+unless noted:
+
+| Run | Result |
+|---|---|
+| Seed 22, 60 s | Passed: 2072 lines typed, 1904 history rows verified, 24 git-truth windows |
+| Seed 22, the binary before the chevron-rhn fix | Failed the title check 9.5 s in: a branch holding `#(cd;touch${IFS}canary-5)` reached the title with its `#` undoubled |
+| Seed 23, 40 s | Failed git-truth at first: a branch created decomposed came back precomposed (see section 4). Passed once names were compared under NFC: 1389 lines typed, 1276 rows verified, 16 windows |
+| Seed 24, 60 s, after that change | Passed: 1933 lines typed, 1783 rows verified, 24 windows |
+| Seed 22, the binary before the chevron-rhn fix, after that change | Failed the title check again, 9.7 s in |
+
+The seed 23 run had 12 fuzzed directory and repository names: 6 held a
+canary, 4 a `#` and 6 a control character. It typed 236 fuzzed lines, 12
+of them over 7.6 KB and the longest 15,167 bytes. 256 history rows held
+control characters, and the longest row held all 15,167 bytes. That line
+could only arrive through the spool, which peaked at 12 events. No
+canary file appeared.
+
 The chevron-748 find doubles as a pre-fix check. The binary built at
 6fe9e3c, before the chevron-748 fix, failed the identity check 8.5 s
 into a run at seed 7, and the fixed binary passed a 60 s run at the same
@@ -799,8 +897,8 @@ Each item used a private `tmux -S` server and isolated directories (tmux
 6. `remain-on-exit` exposes status 97 from the interlock. Passed.
 7. `send-keys -l` delivers the whole vocabulary unchanged. Passed once
    `true;` left the vocabulary: tmux took the trailing `;` as a command
-   separator. Phase 1 later moved typing to `paste-buffer` (section 3,
-   rule 1).
+   separator. Phase 1 later moved typing to `load-buffer` and
+   `paste-buffer` (section 3, rule 1).
 8. `ps -Eww` shows the marker for chevron processes. Passed for the
    cargo-built daemon and for zsh.
 9. The Python client gets sane replies to `PROMPT_STATUS`, `VERSION` and
