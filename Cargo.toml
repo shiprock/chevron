@@ -1,6 +1,6 @@
 [package]
 name = "chevron"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 description = "Configurable powerline prompt segments and tmux window titles for zsh, bash, and fish"
@@ -45,6 +45,7 @@ notify = { version = "9", optional = true }
 rusqlite = { version = "0.43", optional = true, features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
+tempfile = "3"
 toml = "1.1"
 ulid = { version = "3", optional = true }
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls", "json", "gzip"] }
@@ -60,7 +61,6 @@ proptest = "1"
 # and verify that lifecycle events landed (chevron-1yn Phase 1).
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serial_test = "4"
-tempfile = "3"
 vt100 = "0.18"
 
 [[bench]]

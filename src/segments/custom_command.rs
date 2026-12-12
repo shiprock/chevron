@@ -1,7 +1,8 @@
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -82,7 +83,9 @@ impl Segment for CustomCommandSegment {
 /// rather than written relative to the prompt's working directory.
 fn cache_dir() -> Option<PathBuf> {
     let base = env_dir("XDG_CACHE_HOME").or_else(|| Some(env_dir("HOME")?.join(".cache")))?;
-    Some(base.join("chevron").join("command"))
+    let root = base.join("chevron");
+    crate::private_dir::ensure(&root).ok()?;
+    Some(root.join("command"))
 }
 
 fn cache_path_in(dir: &Path, command: &str, cwd: &Path) -> PathBuf {
@@ -103,6 +106,15 @@ fn age(meta: &std::fs::Metadata, now: SystemTime) -> Duration {
         .unwrap_or(Duration::MAX)
 }
 
+// Never open an existing entry for writing, including the prune marker.
+// Publish a complete private file in one rename, even with concurrent prompts.
+fn publish(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
 fn get_cached_output_in(
     dir: Option<&Path>,
     command: &str,
@@ -111,16 +123,27 @@ fn get_cached_output_in(
     cwd: &Path,
 ) -> Option<String> {
     let timeout = Duration::from_millis(timeout_ms);
-    let Some(dir) = dir else {
+    let Some(dir) = dir.filter(|dir| cache_secs > 0 && crate::private_dir::ensure(dir).is_ok())
+    else {
         return run_in_with_timeout(command, timeout, cwd);
     };
     let path = cache_path_in(dir, command, cwd);
     let ttl = Duration::from_secs(cache_secs);
 
     // Check cache freshness
-    if let Ok(meta) = std::fs::metadata(&path)
+    let mut contents = String::new();
+    if let Ok(file) = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        && let Ok(meta) = file.metadata()
+        && meta.is_file()
         && age(&meta, SystemTime::now()) < ttl
-        && let Ok(contents) = std::fs::read_to_string(&path)
+        && file
+            .take(MAX_OUTPUT_BYTES as u64 + 1)
+            .read_to_string(&mut contents)
+            .is_ok()
+        && contents.len() <= MAX_OUTPUT_BYTES
     {
         let trimmed = contents.trim().to_string();
         if !trimmed.is_empty() {
@@ -132,8 +155,7 @@ fn get_cached_output_in(
     let output = run_in_with_timeout(command, timeout, cwd)?;
 
     // Write to cache (best-effort)
-    if std::fs::create_dir_all(dir).is_ok() {
-        let _ = std::fs::write(&path, &output);
+    if publish(dir, &path, output.as_bytes()).is_ok() {
         prune(dir, ttl);
     }
 
@@ -151,19 +173,13 @@ const PRUNE_MARKER: &str = ".last-prune";
 fn prune(dir: &Path, ttl: Duration) {
     let marker = dir.join(PRUNE_MARKER);
     let now = SystemTime::now();
-    if std::fs::metadata(&marker).is_ok_and(|meta| age(&meta, now) < PRUNE_INTERVAL) {
+    if std::fs::symlink_metadata(&marker)
+        .is_ok_and(|meta| meta.is_file() && age(&meta, now) < PRUNE_INTERVAL)
+    {
         return;
     }
     // Claim the interval before scanning so concurrent prompts skip it.
-    let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&marker)
-    else {
-        return;
-    };
-    if file.set_modified(now).is_err() {
+    if publish(dir, &marker, b"").is_err() {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -316,6 +332,36 @@ mod tests {
         // Second call should hit cache
         let output2 = get_cached_output(Some(&dir), "echo cached-test", 60, 5000);
         assert_eq!(output2.unwrap(), "from-cache");
+    }
+
+    #[test]
+    fn cache_never_reads_or_writes_through_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("command");
+        std::fs::create_dir(&dir).unwrap();
+        let target = tmp.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let command = "echo fresh";
+        let path = cache_path_in(&dir, command, tmp.path());
+        for ttl in [0, 60] {
+            symlink(&target, &path).unwrap();
+            let result = get_cached_output_in(Some(&dir), command, ttl, 5000, tmp.path());
+            assert_eq!(result.as_deref(), Some("fresh"));
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn cache_refuses_symlinked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("command");
+        let target = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(target.path(), &dir).unwrap();
+        let result = get_cached_output(Some(&dir), "echo fresh", 60, 5000);
+        assert_eq!(result.as_deref(), Some("fresh"));
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
     }
 
     #[test]

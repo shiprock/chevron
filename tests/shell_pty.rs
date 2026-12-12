@@ -4314,13 +4314,13 @@ fn live_multiple_shells_remain_responsive_under_fsmonitor_polling() {
 #[ignore = "daemon-backed live-loop e2e; shake out in CI (chevron-ffu.6)"]
 #[cfg(feature = "daemon")]
 fn live_prompt_ignores_cross_repo_events_when_scoped() {
-    let fx = LiveFixture::spawn();
+    // The first completed Git scan broadcasts even without a watcher.
+    // Populate the cache before init attaches the subscriber, so a delayed
+    // startup redraw cannot surface the branch during the foreign burst.
+    let fx =
+        LiveFixture::spawn_with("unset CHEVRON_NO_DAEMON\nchevron prompt 20 0 0 0 >/dev/null\n");
 
-    // Stage a branch a redraw WOULD surface, but fire NO own-repo event. With
-    // the no-watcher daemon the checkout broadcasts nothing, and nothing else
-    // spawns an async render before the assertion below — so no render can
-    // read `scopedout`. (Deliberately no warmup phase: an own-repo warmup
-    // redraw's trailing async raced this checkout on fast Linux — ffu.6.)
+    // The checkout itself is silent with this fixture's no-watcher daemon.
     git_in(&fx.home, &["checkout", "-q", "-b", "scopedout"]);
 
     // Hammer foreign-repo cmd events for >1s. With the default

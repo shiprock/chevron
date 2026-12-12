@@ -1704,8 +1704,12 @@ fn foreground_prompt_legacy_status_shares_the_original_deadline() {
     use std::io::Write as _;
     use std::time::Duration;
 
-    for old_peer_delay in [Duration::ZERO, Duration::from_millis(300)] {
-        let stdout = scripted_foreground_prompt(600, move |reader| {
+    // Allow a full second of scheduling slack for the legacy request on
+    // loaded macOS runners. Each response fits its own budget, but together
+    // they exceed the original deadline. Resetting it would accept the reply.
+    const BUDGET_MS: u64 = 1500;
+    for old_peer_delay in [Duration::ZERO, Duration::from_millis(500)] {
+        let stdout = scripted_foreground_prompt(BUDGET_MS, move |reader| {
             assert!(matches!(
                 proto::decode_request(&read_socket_line(reader)),
                 Ok(Request::Hello(_))
@@ -1723,7 +1727,7 @@ fn foreground_prompt_legacy_status_shares_the_original_deadline() {
                 Ok(Request::Status(_))
             ));
             if !old_peer_delay.is_zero() {
-                std::thread::sleep(Duration::from_millis(450));
+                std::thread::sleep(Duration::from_millis(1250));
             }
             let _ = reader.get_mut().write_all(daemon_prompt_reply().as_bytes());
         });

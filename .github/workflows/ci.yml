@@ -217,7 +217,7 @@ jobs:
   # caught on PRs/master too; publishing is deferred to `publish` below.
   release:
     name: Release / ${{ matrix.target }}
-    needs: [test, nix-build, tla]
+    needs: [audit, test, live-e2e, nix-build, tla]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -239,7 +239,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Rename binary
         run: cp target/${{ matrix.target }}/release/chevron ${{ matrix.artifact }}
       - name: Upload artifact
@@ -261,6 +261,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Download all release binaries
         uses: actions/download-artifact@v8
         with:
@@ -269,6 +272,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          body_path: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) && format('docs/releases/{0}.md', github.ref_name) || '' }}
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true

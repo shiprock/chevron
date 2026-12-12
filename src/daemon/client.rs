@@ -369,6 +369,15 @@ pub fn try_version() -> Option<proto::DaemonVersion> {
     }
 }
 
+pub(crate) fn restart_advice(binary: &str) -> &'static str {
+    // The 0.7 daemon predates the shutdown request used by 0.8.
+    if binary.starts_with("0.7.") {
+        "Run `chevron daemon stop` with the 0.7 binary, then `chevron daemon start` with the new binary."
+    } else {
+        "Run `chevron daemon stop`, then `chevron daemon start` to use the installed binary."
+    }
+}
+
 /// `chevron daemon version`: print the running daemon's versions and
 /// compare against the CLI's own `CARGO_PKG_VERSION`. Returns 0 if
 /// everything matches or if no daemon is running (informational
@@ -398,7 +407,6 @@ pub fn print_version() -> i32 {
             "WARNING: daemon build ({}) differs from CLI ({}): the running daemon is a different binary.",
             v.build, cli_build
         );
-        eprintln!("Run `chevron daemon stop`; the next prompt starts the current binary.");
         mismatch = true;
     }
     if v.binary != cli_binary {
@@ -407,7 +415,6 @@ pub fn print_version() -> i32 {
             "WARNING: daemon binary ({}) differs from CLI ({}).",
             v.binary, cli_binary
         );
-        eprintln!("Run `chevron daemon stop && chevron daemon start` to upgrade.");
         mismatch = true;
     }
     if v.proto != cli_proto {
@@ -417,6 +424,9 @@ pub fn print_version() -> i32 {
             v.proto, cli_proto
         );
         mismatch = true;
+    }
+    if mismatch {
+        eprintln!("{}", restart_advice(&v.binary));
     }
     // Schema mismatch isn't necessarily a problem (forward-compat),
     // but it's worth flagging since most schema bumps come with

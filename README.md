@@ -4,6 +4,10 @@ Fast, powerline-styled terminal segments written in Rust (formerly published as 
 
 ## Install
 
+**Upgrading from 0.7?** Read the [0.8 upgrade steps](docs/releases/v0.8.0.md)
+before replacing the binary. They cover stopping the old daemon, migrating
+history and removing the retired Zsh instant-prompt block.
+
 ### With Cargo
 
 ```bash

@@ -273,6 +273,7 @@ fn daemon_check(path: &Path, expected: bool) -> Check {
         "run `chevron daemon stop`, then `chevron daemon start` to use the installed binary";
     match probe::version(path, Duration::from_millis(500)) {
         Ok((version, elapsed)) => {
+            let restart = crate::daemon::client::restart_advice(&version.binary);
             let value = format!(
                 "{}: binary {}, protocol {}, schema {}; {:.1} ms",
                 path.display(),
