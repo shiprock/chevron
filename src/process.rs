@@ -127,6 +127,75 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Collect nonempty, trimmed UTF-8 from a successful shell command.
+/// The deadline covers both the shell and all writers to its stdout.
+pub(crate) fn shell_output(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    // The shell leads a new process group. Until the shell is reaped, its
+    // pid reserves the group id, so dropping the guard on any incomplete
+    // path kills the shell and every descendant, including a background
+    // writer that would otherwise outlive a failed command.
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", command])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(dir) = cwd {
+        shell.current_dir(dir);
+    }
+    let mut child = ChildGuard::spawn_group(&mut shell).ok()?;
+    let mut stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    // SAFETY: fd is owned by the live ChildStdout; fcntl does not retain it.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: the same owned descriptor remains open throughout this call.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+    let mut output = Vec::new();
+    let mut eof = false;
+    loop {
+        // Check even while a producer continuously writes to the pipe.
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        let mut chunk = [0_u8; 8192];
+        match stdout.read(&mut chunk) {
+            Ok(0) => eof = true,
+            Ok(n) => {
+                if output.len() + n > max_bytes {
+                    return None;
+                }
+                output.extend_from_slice(&chunk[..n]);
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+        // Reap only once no descendant holds the pipe open, so an
+        // incomplete command still finds the shell's group to kill.
+        if eof && let Some(status) = child.try_wait().ok()? {
+            if !status.success() {
+                return None;
+            }
+            let text = String::from_utf8(output).ok()?.trim().to_owned();
+            return (!text.is_empty()).then_some(text);
+        }
+        std::thread::sleep(Duration::from_millis(5).min(timeout.saturating_sub(start.elapsed())));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

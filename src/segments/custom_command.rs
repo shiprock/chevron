@@ -1,11 +1,9 @@
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::io::{Read as _, Write as _};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use crate::color::{arrow, fg};
 use crate::config::env_dir;
@@ -21,9 +19,6 @@ const DEFAULT_CACHE_SECS: u64 = 30;
 // known-slow commands should explicitly raise `timeout_ms` in their config and
 // also bump `cache_secs` so the slow path is taken less often.
 const DEFAULT_TIMEOUT_MS: u64 = 100;
-// Polling cadence inside run_with_timeout. Lower = snappier return for fast
-// commands, at the cost of slightly more scheduler wakeups.
-const POLL_SLEEP_MS: u64 = 5;
 
 pub struct CustomCommandSegment;
 
@@ -205,66 +200,14 @@ fn prune(dir: &Path, ttl: Duration) {
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 fn run_in_with_timeout(command: &str, timeout: Duration, cwd: &Path) -> Option<String> {
-    let start = Instant::now();
-    // The shell leads a new process group. Until the shell is reaped, its
-    // pid reserves the group id, so dropping the guard on any incomplete
-    // path kills the shell and every descendant, including a background
-    // writer that would otherwise outlive a failed render.
-    let mut child = crate::process::ChildGuard::spawn_group(
-        Command::new("sh")
-            .args(["-c", command])
-            .current_dir(cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-    )
-    .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let fd = stdout.as_raw_fd();
-    // SAFETY: fd is owned by the live ChildStdout; fcntl does not retain it.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: the same owned descriptor remains open throughout this call.
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return None;
-    }
-    let mut output = Vec::new();
-    let mut eof = false;
-    loop {
-        // Check even while a producer continuously writes to the pipe.
-        if start.elapsed() >= timeout {
-            return None;
-        }
-        let mut chunk = [0_u8; 8192];
-        match stdout.read(&mut chunk) {
-            Ok(0) => eof = true,
-            Ok(n) => {
-                if output.len() + n > MAX_OUTPUT_BYTES {
-                    return None;
-                }
-                output.extend_from_slice(&chunk[..n]);
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-        // Reap only once no descendant holds the pipe open, so an
-        // incomplete render still finds the shell's group to kill.
-        if eof && let Some(status) = child.try_wait().ok()? {
-            if !status.success() {
-                return None;
-            }
-            let text = String::from_utf8(output).ok()?.trim().to_owned();
-            return (!text.is_empty()).then_some(text);
-        }
-        std::thread::sleep(
-            Duration::from_millis(POLL_SLEEP_MS).min(timeout.saturating_sub(start.elapsed())),
-        );
-    }
+    crate::process::shell_output(command, Some(cwd), timeout, MAX_OUTPUT_BYTES)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    use std::time::Instant;
     fn cache_path(command: &str) -> PathBuf {
         cache_path_in(
             Path::new("/cache"),

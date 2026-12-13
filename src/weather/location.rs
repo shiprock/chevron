@@ -11,13 +11,12 @@
 //! [`Location`] so the formatter can show `"Tacoma, US"` for Open-Meteo
 //! (which doesn't include geocoding in its response).
 
-use std::io::Read as _;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::Options;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_LOCATION_BYTES: usize = 4096;
 const LOCATION_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
@@ -65,37 +64,8 @@ fn parse_lat_lon(s: &str) -> Option<(f64, f64)> {
 }
 
 fn run_location_cmd(cmd: &str) -> Option<(f64, f64)> {
-    // In its own group so a timeout also kills what the command started.
-    let mut child = crate::process::ChildGuard::spawn_group(
-        Command::new("sh")
-            .args(["-c", cmd])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-    )
-    .ok()?;
-
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut stdout = child.stdout.take()?;
-                let mut buf = String::new();
-                stdout.read_to_string(&mut buf).ok()?;
-                return parse_lat_lon(&buf);
-            }
-            Ok(None) => {
-                if start.elapsed() > LOCATION_CMD_TIMEOUT {
-                    // Dropping the unreaped guard kills the whole group.
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return None,
-        }
-    }
+    let output = crate::process::shell_output(cmd, None, LOCATION_CMD_TIMEOUT, MAX_LOCATION_BYTES)?;
+    parse_lat_lon(&output)
 }
 
 fn ip_geolocate() -> Result<Location, String> {
@@ -162,6 +132,11 @@ mod tests {
     fn parses_lat_pipe_lon() {
         assert_eq!(parse_lat_lon("47.13|-122.16"), Some((47.13, -122.16)));
         assert_eq!(parse_lat_lon("  47.13 | -122.16  "), Some((47.13, -122.16)));
+    }
+
+    #[test]
+    fn location_command_deadline_includes_inherited_stdout() {
+        assert_eq!(run_location_cmd("sleep 3 & printf '1|2'"), None);
     }
 
     #[test]
