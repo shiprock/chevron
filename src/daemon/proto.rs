@@ -99,6 +99,9 @@ use crate::segments::git::{OpState, RepoStatus};
 /// The protocol version this build speaks. Bumped on incompatible changes.
 pub const PROTO_VERSION: u32 = 1;
 
+/// HELLO rejection sent before any other request can be processed.
+pub(crate) const UNSUPPORTED_VERSION: &str = "unsupported version";
+
 /// `CMD_START` payload. IDs are ULIDs minted client-side so preexec
 /// doesn't need to await a daemon round-trip.
 #[derive(Debug, Clone, PartialEq, Eq)]

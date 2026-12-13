@@ -126,7 +126,7 @@ pub fn handle_connection(
             }
         }
         Ok(Request::Hello(_)) => {
-            let _ = send_resp(&conn, &Response::Err("unsupported version".into()));
+            let _ = send_resp(&conn, &Response::Err(proto::UNSUPPORTED_VERSION.into()));
             return;
         }
         Ok(_) => {

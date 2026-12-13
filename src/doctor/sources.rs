@@ -94,15 +94,23 @@ fn source_path(line: &str, home: &str) -> Option<PathBuf> {
         .strip_prefix("source ")
         .or_else(|| line.strip_prefix(". "))?
         .trim();
-    let path = if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
-        rest.get(1..)?.split(quote).next()?
+    let (path, quote) = if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
+        let (path, tail) = rest[1..].split_once(quote)?;
+        if !tail.is_empty() && !tail.starts_with([' ', '\t', ';']) {
+            return None;
+        }
+        (path, Some(quote))
     } else {
-        rest.split_whitespace().next()?.trim_end_matches(';')
+        (rest.split_whitespace().next()?.trim_end_matches(';'), None)
     };
-    let expanded = if let Some(suffix) = path
-        .strip_prefix("$HOME/")
-        .or_else(|| path.strip_prefix("${HOME}/"))
-        .or_else(|| path.strip_prefix("~/"))
+    let expanded = if quote.is_none()
+        && let Some(suffix) = path.strip_prefix("~/")
+    {
+        Path::new(home).join(suffix)
+    } else if quote != Some('\'')
+        && let Some(suffix) = path
+            .strip_prefix("$HOME/")
+            .or_else(|| path.strip_prefix("${HOME}/"))
     {
         Path::new(home).join(suffix)
     } else {
@@ -142,6 +150,25 @@ mod tests {
         assert!(found.iter().any(|(_, text)| text.contains("chevron init")));
         assert_eq!(source_path("source \"$(touch BAD)\"", home), None);
         assert_eq!(source_path("source relative.sh", home), None);
+    }
+
+    #[test]
+    fn respects_quotes_on_home_prefixes() {
+        for line in [
+            "source '$HOME/a'",
+            ". '${HOME}/a'",
+            "source '~/a'",
+            r#"source "~/a""#,
+        ] {
+            assert_eq!(source_path(line, "/home/test"), None, "{line}");
+        }
+        for line in ["source ~/a", r#". "$HOME/a""#, "source '/home/test/a'"] {
+            assert_eq!(
+                source_path(line, "/home/test"),
+                Some("/home/test/a".into()),
+                "{line}"
+            );
+        }
     }
 
     #[test]

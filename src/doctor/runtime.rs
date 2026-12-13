@@ -20,7 +20,7 @@ pub(super) fn section() -> Vec<Check> {
     let scope = std::env::var("CHEVRON_LIVE_SCOPE").ok();
     let shell = std::env::var("SHELL").unwrap_or_default();
     let zsh = Path::new(&shell).file_name().is_some_and(|s| s == "zsh");
-    let enabled = live_env.as_deref().map_or(config.live, |v| v != "0");
+    let enabled = live_enabled(&config, live_env.as_deref());
     let disabled = std::env::var_os("CHEVRON_NO_DAEMON").is_some();
     let mut checks = vec![
         config_check,
@@ -106,8 +106,12 @@ fn load_shell_config(path: &Path) -> (ShellConfig, Check) {
     }
 }
 
+fn live_enabled(config: &ShellConfig, value: Option<&str>) -> bool {
+    value.map_or(config.live, |v| !v.is_empty() && v != "0")
+}
+
 fn live_check(config: &ShellConfig, value: Option<&str>, zsh: bool) -> Check {
-    let enabled = value.map_or(config.live, |v| v != "0");
+    let enabled = live_enabled(config, value);
     let state = if enabled { "enabled" } else { "disabled" };
     let source = if value.is_some() {
         "inherited CHEVRON_LIVE"
@@ -128,7 +132,7 @@ fn live_check(config: &ShellConfig, value: Option<&str>, zsh: bool) -> Check {
             "live_prompt",
             "live prompt",
             summary,
-            "use CHEVRON_LIVE=0 or 1; the shell treats any value other than 0 as enabled",
+            "use CHEVRON_LIVE=0 or 1; an empty value also disables live redraws",
         );
     }
     let hint = if enabled {
@@ -210,6 +214,9 @@ mod probe {
         match receive(&mut reader)? {
             Response::Hello(v) if v == proto::PROTO_VERSION => {}
             Response::Hello(_) => return Err(Failure::Protocol),
+            Response::Err(reason) if reason == proto::UNSUPPORTED_VERSION => {
+                return Err(Failure::Protocol);
+            }
             _ => return Err(Failure::InvalidReply),
         }
         send(&mut conn, &Request::Version)?;
@@ -434,6 +441,11 @@ mod tests {
             Severity::Critical
         );
         join.join().unwrap();
+        let (tmp, join) = peer(vec![Response::Err("unsupported version".into())]);
+        let check = daemon_check(&tmp.path().join("daemon.sock"), true);
+        assert_eq!(check.severity, Severity::Critical, "{}", check.value);
+        assert_eq!(check.value, "protocol mismatch");
+        join.join().unwrap();
         let (tmp, join) = peer(vec![Response::Ack]);
         assert!(
             daemon_check(&tmp.path().join("daemon.sock"), true)
@@ -504,7 +516,7 @@ mod tests {
         assert!(
             live_check(&ShellConfig::default(), Some(""), true)
                 .value
-                .starts_with("enabled")
+                .starts_with("disabled")
         );
         assert_eq!(scope_check(Some("bogus")).severity, Severity::Warn);
         assert!(scope_check(Some("all")).hint.is_some());
