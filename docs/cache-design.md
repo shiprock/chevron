@@ -1,9 +1,10 @@
 # Cache contracts and design review
 
-Status: proposed design, reviewed against `master` at commit 55a2f4f on 2026-09-14.
-The kill-switch slice shipped in #26 on 2026-09-21; every other slice remains open.
-This document does not claim the architecture is implemented or race-free.
-Implementation and release status live in Beads epic `beads_plx-rzh`.
+This proposal was reviewed against `master` at commit 55a2f4f on 2026-09-14.
+The kill switch shipped in #26. As of 8a5c755, file-backed probes share
+[bounded storage](../src/cache.rs). See the [probe cache rollout plan](cache-rollout.md)
+for the remaining correctness work and the proposed transition to daemon ownership.
+Beads epic `beads_plx-rzh` tracks implementation and release status.
 
 ## Purpose and scope
 
@@ -574,10 +575,10 @@ Implementation ships in independently gated Beads slices:
 | Daemon-owned probe caches and legacy retirement | Add `SNAPSHOT`, `LEASE` and `PUT`; move weather, location, health and command caches into daemon namespaces with their policies, caps and no-daemon behavior; make `weather` depend on `daemon`; stop reading the legacy disk caches and add doctor cleanup; command TTL and scope compatibility tests. |
 | Daemon ownership | First inject clock/timer/executor controls; then implement leases/incarnations, change-diff broadcasts with generations and jitter, cost backoff and reduced-detail mode, remove the listener and client inline fallbacks, make actor death a daemon exit, and prove controlled invalidation/eviction/deadline interleavings and resource limits. |
 
-Between the kill switch and legacy retirement, the command, weather and health disk
-caches keep their current behavior. The command cache's shared temporary directory is
-the remaining known exposure in that window, so retirement should not trail the socket
-slice by long.
+Before retirement, the command, weather and health caches remain file-backed.
+The [command cache](../src/segments/custom_command.rs) now uses private directories
+under the user's cache root. The [rollout plan](cache-rollout.md) describes which
+changes can ship while these files are still in use.
 
 The current PTY harness covers Zsh only, as recorded in [CLAUDE.md](../CLAUDE.md).
 The Bash subprocess unit tests in PR #23 are valuable but are not PTY evidence.
