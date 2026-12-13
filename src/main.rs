@@ -1,3 +1,4 @@
+#![deny(clippy::print_stdout)]
 use std::env;
 use std::path::Path;
 
@@ -7,8 +8,12 @@ use chevron::banner;
 use chevron::weather;
 use chevron::{color, configure, doctor, health, repo_status, segments, shell};
 
-#[allow(clippy::too_many_lines)]
 fn main() {
+    std::process::exit(dispatch());
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch() -> i32 {
     // Lossy, not `env::args()`: that panics on a non-UTF-8 argument, and
     // the shell hooks pass `$PWD` and the raw command line as argv.
     let args: Vec<String> = env::args_os()
@@ -25,19 +30,19 @@ fn main() {
             // render_aware discovers any git repo so the path collapses
             // to a repo-relative form when applicable (chevron-ir6).
             let segment = segments::path::render_aware(&home, &pwd, max_dir_size);
-            print!("{}", color::printable_styled(&segment));
+            chevron::cli_print!("{}", color::printable_styled(&segment));
         }
         Some("git") => {
             let segment = segments::git::render(Path::new("."));
-            print!("{}", color::printable_styled(&segment));
+            chevron::cli_print!("{}", color::printable_styled(&segment));
         }
         Some("nix-shell") => {
-            print!(
+            chevron::cli_print!(
                 "{}",
                 color::printable_styled(&segments::nix_shell::render())
             );
         }
-        Some("aws") => print!("{}", color::printable_styled(&segments::aws::render())),
+        Some("aws") => chevron::cli_print!("{}", color::printable_styled(&segments::aws::render())),
         Some("prompt") => {
             let max_dir_size = args.get(2).and_then(|s| s.parse().ok());
             let exit_status = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -57,7 +62,7 @@ fn main() {
             } else {
                 color::wrap_for_shell(&shell, &raw)
             };
-            print!("{printed}");
+            chevron::cli_print!("{printed}");
         }
         Some("tmux-title") => {
             let home = env::var("HOME").unwrap_or_default();
@@ -65,17 +70,17 @@ fn main() {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
             let title = segments::tmux_title::render(&home, &pwd);
-            println!("{}", color::printable(&title));
+            chevron::cli_print!("{}\n", color::printable(&title));
         }
         Some("init") => {
             // `--instant-prompt` short-circuits config loading — the snippet
             // is pure shell with no config dependence.
             if args.get(3).map(String::as_str) == Some("--instant-prompt") {
                 if args.get(2).map(String::as_str) == Some("zsh") {
-                    print!("{}", shell::init_zsh_instant_prompt());
+                    chevron::cli_print!("{}", shell::init_zsh_instant_prompt());
                 } else {
                     eprintln!("Usage: chevron init zsh --instant-prompt (zsh-only feature)");
-                    std::process::exit(1);
+                    return 1;
                 }
             } else {
                 retire_legacy_prompt_cache();
@@ -83,61 +88,61 @@ fn main() {
                 // baked in. Env vars set before sourcing still win.
                 let cfg = chevron::config::Config::load();
                 match args.get(2).map(String::as_str) {
-                    Some("zsh") => print!("{}", shell::init_zsh_with(&cfg.shell)),
-                    Some("bash") => print!("{}", shell::init_bash_with(&cfg.shell)),
-                    Some("fish") => print!("{}", shell::init_fish_with(&cfg.shell)),
+                    Some("zsh") => chevron::cli_print!("{}", shell::init_zsh_with(&cfg.shell)),
+                    Some("bash") => chevron::cli_print!("{}", shell::init_bash_with(&cfg.shell)),
+                    Some("fish") => chevron::cli_print!("{}", shell::init_fish_with(&cfg.shell)),
                     _ => {
                         eprintln!("Usage: chevron init <zsh|bash|fish>");
-                        std::process::exit(1);
+                        return 1;
                     }
                 }
             }
         }
-        Some("status") => repo_status::run(),
-        Some("health") => std::process::exit(health::run(&args[2..])),
-        Some("doctor") => std::process::exit(doctor::run(&args[2..])),
-        Some("configure") => std::process::exit(configure::run(&args[2..])),
+        Some("status") => return repo_status::run(),
+        Some("health") => return health::run(&args[2..]),
+        Some("doctor") => return doctor::run(&args[2..]),
+        Some("configure") => return configure::run(&args[2..]),
         #[cfg(feature = "daemon")]
         Some(chevron::daemon::git_scan::COMMAND) => {
             if chevron::daemon::git_scan::run(env::args_os().skip(2)).is_err() {
-                std::process::exit(1);
+                return 1;
             }
         }
         #[cfg(feature = "daemon")]
-        Some("capture") => std::process::exit(chevron::capture::run(&args[2..])),
+        Some("capture") => return chevron::capture::run(&args[2..]),
         #[cfg(feature = "daemon")]
-        Some("event") => std::process::exit(chevron::event::run(&args[2..])),
+        Some("event") => return chevron::event::run(&args[2..]),
         #[cfg(feature = "daemon")]
-        Some("history") => std::process::exit(chevron::history::run(&args[2..])),
+        Some("history") => return chevron::history::run(&args[2..]),
         #[cfg(feature = "daemon")]
-        Some("subscribe") => std::process::exit(chevron::subscribe::run(&args[2..])),
+        Some("subscribe") => return chevron::subscribe::run(&args[2..]),
         #[cfg(feature = "daemon")]
         Some("daemon") => match args.get(2).map(String::as_str) {
             Some("serve") => {
                 if let Err(e) = chevron::daemon::lifecycle::serve() {
                     eprintln!("chevrond: {e}");
-                    std::process::exit(1);
+                    return 1;
                 }
             }
             Some("start") => {
                 if let Err(e) = chevron::daemon::client::try_spawn_async() {
                     eprintln!("chevrond: refusing to start: {e}");
-                    std::process::exit(1);
+                    return 1;
                 }
             }
-            Some("stop") => std::process::exit(chevron::daemon::lifecycle::stop()),
-            Some("status") => std::process::exit(chevron::daemon::lifecycle::status()),
-            Some("version") => std::process::exit(chevron::daemon::client::print_version()),
+            Some("stop") => return chevron::daemon::lifecycle::stop(),
+            Some("status") => return chevron::daemon::lifecycle::status(),
+            Some("version") => return chevron::daemon::client::print_version(),
             _ => {
                 eprintln!("Usage: chevron daemon <serve|start|stop|status|version>");
-                std::process::exit(1);
+                return 1;
             }
         },
         #[cfg(feature = "host")]
-        Some("host") => std::process::exit(chevron::host::run(&args[2..])),
+        Some("host") => return chevron::host::run(&args[2..]),
         Some("version" | "--version" | "-V") => {
-            println!(
-                "chevron {} ({})",
+            chevron::cli_print!(
+                "chevron {} ({})\n",
                 env!("CARGO_PKG_VERSION"),
                 env!("CHEVRON_BUILD_ID")
             );
@@ -146,14 +151,17 @@ fn main() {
         Some("banner") => {
             // `banner text`: the card drawn as text; otherwise the image,
             // as `banner [scale] [palette] [type] [title]`.
-            if args.get(2).map(String::as_str) == Some("text") {
-                banner::print_text();
+            let result = if args.get(2).map(String::as_str) == Some("text") {
+                banner::print_text()
             } else {
                 let scale = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2u32);
                 let palette = args.get(3).map_or("cyber", String::as_str);
                 let banner_type = args.get(4).map(String::as_str);
                 let title = args.get(5).map(String::as_str);
-                banner::generate(scale, palette, banner_type, title);
+                banner::generate(scale, palette, banner_type, title)
+            };
+            if let Err(error) = result {
+                return chevron::output::error_code(&error);
             }
         }
         #[cfg(feature = "weather")]
@@ -190,9 +198,10 @@ fn main() {
                 "weather",
             ];
             eprintln!("Usage: chevron <{}>", features.join("|"));
-            std::process::exit(1);
+            return 1;
         }
     }
+    0
 }
 
 /// Remove the retired v1 rendered-prompt cache on every shell start so a

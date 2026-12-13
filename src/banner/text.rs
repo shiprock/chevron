@@ -56,19 +56,21 @@ const EIGHTHS: [&str; 7] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 const TITLE: &str = "TERMINAL UNDERGROUND DIVISION";
 
 /// Draw the card for this machine on stdout, sized to the terminal.
-pub fn print() {
+///
+/// # Errors
+/// Returns any stdout write or flush failure.
+pub fn print() -> io::Result<()> {
     let lines = render(
         &SystemInfo::gather(),
         tagline_of_the_day(),
         terminal_columns(),
     );
-    let mut out = io::stdout().lock();
-    for line in lines {
-        // A closed stdout (the shell went away) is no reason to fail.
-        if writeln!(out, "{line}").is_err() {
-            return;
+    crate::output::stream(|out| {
+        for line in lines {
+            writeln!(out, "{line}")?;
         }
-    }
+        Ok(())
+    })
 }
 
 /// The terminal's width: stdout's, else stderr's, else `$COLUMNS`, else 80.

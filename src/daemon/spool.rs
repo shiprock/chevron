@@ -152,7 +152,16 @@ fn write_record(dir: &Path, path: &Path, content: &str) -> io::Result<()> {
     // All writers use the same staging file under the lock. Even repeated
     // crashes can leave only one staging file, invisible to replay.
     let tmp = dir.join(".write.tmp");
-    let result = fs::write(&tmp, content).and_then(|()| fs::rename(&tmp, path));
+    // Discard any abandoned entry without opening it (it could be a FIFO
+    // or symlink). Exclusive creation also protects against replacement.
+    if let Err(error) = fs::remove_file(&tmp)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let mut file = File::create_new(&tmp)?;
+    let result =
+        io::Write::write_all(&mut file, content.as_bytes()).and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }

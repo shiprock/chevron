@@ -27,7 +27,7 @@ use crate::daemon::{client, proto};
 pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("new-session") => {
-            println!("{}", new_ulid());
+            crate::cli_print!("{}\n", new_ulid());
             0
         }
         Some("cmd-start") => {
@@ -51,7 +51,7 @@ pub fn run(args: &[String]) -> i32 {
                 return 0;
             };
             let id = new_ulid();
-            println!("{id}");
+            crate::cli_print!("{id}\n");
             let req = proto::Request::CmdStart(proto::CmdStartEvent {
                 id,
                 session_id,

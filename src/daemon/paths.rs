@@ -12,6 +12,7 @@
 //! `$XDG_RUNTIME_DIR` at the last logout — and history kept there was
 //! silently reset every time.
 
+use crate::config::{absolute, env_dir};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -69,6 +70,10 @@ fn state_dir_in(env: Env) -> PathBuf {
             return d;
         }
     }
+    default_state_dir(env)
+}
+
+fn default_state_dir(env: Env) -> PathBuf {
     if let Some(mut p) = absolute(env("XDG_STATE_HOME")) {
         p.push("chevron");
         return p;
@@ -78,15 +83,6 @@ fn state_dir_in(env: Env) -> PathBuf {
         return p;
     }
     socket_dir_in(env)
-}
-
-/// A directory named by an environment variable, when it is an absolute
-/// path. The XDG spec says to ignore anything else — and an empty value
-/// joined with a file name is a path relative to whatever directory the
-/// shell happens to be in: each prompt then probed, locked and spooled
-/// into its own working directory.
-fn absolute(value: Option<OsString>) -> Option<PathBuf> {
-    value.map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
 /// The command-history database.
@@ -129,30 +125,12 @@ pub fn pid_path() -> PathBuf {
     socket_dir().join(PID_FILE)
 }
 
-/// Log file location. Resolution order:
-///   1. `CHEVRON_LOG_DIR/chevrond.log`
-///   2. `$XDG_STATE_HOME/chevron/chevrond.log`
-///   3. `$HOME/.local/state/chevron/chevrond.log`
-///   4. `./chevrond.log` (last-resort fallback)
+/// Keep log precedence independent of socket and history overrides.
 #[must_use]
 pub fn log_path() -> PathBuf {
-    let mut dir = if let Some(d) = std::env::var_os("CHEVRON_LOG_DIR") {
-        PathBuf::from(d)
-    } else if let Some(d) = std::env::var_os("XDG_STATE_HOME") {
-        let mut p = PathBuf::from(d);
-        p.push("chevron");
-        p
-    } else if let Some(h) = std::env::var_os("HOME") {
-        let mut p = PathBuf::from(h);
-        p.push(".local");
-        p.push("state");
-        p.push("chevron");
-        p
-    } else {
-        PathBuf::from(".")
-    };
-    dir.push(LOG_FILE);
-    dir
+    env_dir("CHEVRON_LOG_DIR")
+        .unwrap_or_else(|| default_state_dir(&|var| std::env::var_os(var)))
+        .join(LOG_FILE)
 }
 
 fn current_uid() -> u32 {

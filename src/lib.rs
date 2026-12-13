@@ -1,3 +1,4 @@
+#![deny(clippy::print_stdout)]
 // Test modules contain many `unsafe { std::env::set_var / remove_var }` blocks
 // (mandatory unsafe in Rust 2024 edition). Per-block SAFETY comments would be
 // noise; the mutations are made race-free by `#[serial]` annotations on the
@@ -20,6 +21,7 @@
 
 #[cfg(feature = "banner")]
 pub mod banner;
+mod cache;
 #[cfg(feature = "daemon")]
 pub mod capture;
 pub mod color;
@@ -36,6 +38,7 @@ pub mod history;
 #[cfg(feature = "host")]
 pub mod host;
 pub mod legacy_cache;
+pub mod output;
 pub mod private_dir;
 pub(crate) mod process;
 #[cfg(any(feature = "daemon", feature = "host"))]

@@ -1320,9 +1320,7 @@ fn base64_encode(data: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 /// Write PNG data as Kitty graphics protocol escape sequences.
-/// Write failures (broken pipe to terminal, etc.) are swallowed since the
-/// banner is non-essential — better a partial banner than a panicked shell.
-fn write_kitty_graphics(png_data: &[u8], out: &mut impl Write) {
+fn write_kitty_graphics(png_data: &[u8], out: &mut impl Write) -> io::Result<()> {
     const CHUNK_SIZE: usize = 4096;
 
     let encoded = base64_encode(png_data);
@@ -1332,21 +1330,19 @@ fn write_kitty_graphics(png_data: &[u8], out: &mut impl Write) {
 
     for (i, chunk) in chunks.iter().enumerate() {
         let m = u8::from(i < last);
-        let header_ok = if i == 0 {
-            write!(out, "\x1b_Gf=100,a=T,q=2,m={m};").is_ok()
+        if i == 0 {
+            write!(out, "\x1b_Gf=100,a=T,q=2,m={m};")?;
         } else {
-            write!(out, "\x1b_Gm={m};").is_ok()
-        };
-        if !header_ok || out.write_all(chunk).is_err() || out.write_all(b"\x1b\\").is_err() {
-            return;
+            write!(out, "\x1b_Gm={m};")?;
         }
+        out.write_all(chunk)?;
+        out.write_all(b"\x1b\\")?;
     }
-    // Newline after image so the shell prompt starts on a fresh line
-    let _ = out.write_all(b"\n");
+    out.write_all(b"\n")
 }
 
 /// Pipe PNG through chafa for tmux or terminals without Kitty support.
-fn write_via_chafa(png_data: &[u8]) {
+fn write_via_chafa(png_data: &[u8]) -> io::Result<()> {
     let result = crate::process::render(
         std::process::Command::new("chafa").args(["--size=80x25", "-"]),
         png_data,
@@ -1354,8 +1350,9 @@ fn write_via_chafa(png_data: &[u8]) {
     );
     if result.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         // chafa is unavailable. Keep the original raw PNG fallback.
-        let _ = io::stdout().lock().write_all(png_data);
+        return crate::output::stream(|out| out.write_all(png_data));
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,7 +1365,15 @@ fn write_via_chafa(png_data: &[u8]) {
 /// - Direct terminal: Kitty graphics protocol (pixel-perfect)
 /// - Inside tmux: pipes through chafa (tmux can't manage Kitty graphics layer)
 /// - `png` / `classic-png`: raw PNG bytes (for saving to files)
-pub fn generate(scale: u32, palette_name: &str, banner_type: Option<&str>, title: Option<&str>) {
+///
+/// # Errors
+/// Returns stdout failures when Chevron writes the image directly.
+pub fn generate(
+    scale: u32,
+    palette_name: &str,
+    banner_type: Option<&str>,
+    title: Option<&str>,
+) -> io::Result<()> {
     let pal = palette_by_name(palette_name);
     let width = COLS * GLYPH_W * scale;
 
@@ -1407,23 +1412,18 @@ pub fn generate(scale: u32, palette_name: &str, banner_type: Option<&str>, title
         )
         .is_err()
     {
-        return;
+        return Ok(());
     }
 
     if raw_png {
-        let mut out = io::BufWriter::new(io::stdout().lock());
-        if out.write_all(&png_buf).is_err() {
-            return;
-        }
-        let _ = out.flush();
+        crate::output::stream(|out| out.write_all(&png_buf))
+    } else if std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
+        write_via_chafa(&png_buf)
     } else {
-        let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
-        if in_tmux {
-            write_via_chafa(&png_buf);
-        } else {
-            let mut out = io::BufWriter::new(io::stdout().lock());
-            write_kitty_graphics(&png_buf, &mut out);
-            let _ = out.flush();
-        }
+        crate::output::stream(|out| {
+            let mut buffer = io::BufWriter::new(out);
+            write_kitty_graphics(&png_buf, &mut buffer)?;
+            buffer.flush()
+        })
     }
 }

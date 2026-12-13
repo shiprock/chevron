@@ -4,11 +4,11 @@
 //!
 //! Each message is one line terminated by `\n`. The parser accepts an optional
 //! trailing `\r` for resilience. The daemon reads at most 8 KiB per line
-//! (`MAX_LINE_BYTES` in the listener); a longer request is treated as a
-//! protocol violation and the connection is closed without a response. Only
+//! and clients accept replies up to 64 KiB. A missing terminator or oversized
+//! frame closes the connection. Only
 //! `CMD_START` can realistically hit the cap (a very long pasted `cmd`) —
 //! such an event still reaches the daemon via the client-side spool
-//! (`daemon::spool`), which replays from files and has no line cap.
+//! (`daemon::spool`), which has a separate record limit.
 //!
 //! ```text
 //! Requests (client → server):
@@ -92,9 +92,36 @@
 //! tolerates any order and ignores unknown keys (forward-compat — phase 2 may
 //! add `last_modified` or similar without breaking older clients).
 
-use std::path::PathBuf;
+use std::io::{self, BufRead, Read};
 
 use crate::segments::git::{OpState, RepoStatus};
+use std::path::PathBuf;
+
+pub(crate) const REQUEST_LIMIT: u64 = 8 * 1024;
+// Replies may include escaped paths, branch names and status metadata.
+pub(crate) const RESPONSE_LIMIT: u64 = 64 * 1024;
+
+/// Read exactly one complete frame, including its terminator. On error
+/// discard the connection, since the next byte may still be in this frame.
+pub(crate) fn read_frame(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    limit: u64,
+) -> io::Result<()> {
+    line.clear();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "take caps the frame before any allocation"
+    )]
+    reader.take(limit).read_line(line)?;
+    if !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete or oversized frame",
+        ));
+    }
+    Ok(())
+}
 
 /// The protocol version this build speaks. Bumped on incompatible changes.
 pub const PROTO_VERSION: u32 = 1;
@@ -849,6 +876,21 @@ fn hex_nibble(b: u8) -> Result<u8, ProtoError> {
 mod tests {
     use super::*;
     use crate::segments::git::{OpState, RepoStatus};
+
+    #[test]
+    fn frame_limit_includes_newline_and_preserves_buffered_replies() {
+        let mut line = String::new();
+        let mut input = &b"ACK\nPING 1\n"[..];
+        read_frame(&mut input, &mut line, 4).unwrap();
+        assert_eq!(line, "ACK\n");
+        read_frame(&mut input, &mut line, 7).unwrap();
+        assert_eq!(line, "PING 1\n");
+        assert!(read_frame(&mut input, &mut line, 4).is_err());
+        assert!(read_frame(&mut &b"ACK"[..], &mut line, 4).is_err());
+        let mut oversized = &b"ABCDE\n"[..];
+        assert!(read_frame(&mut oversized, &mut line, 4).is_err());
+        assert_eq!(oversized, b"E\n");
+    }
 
     fn fixture_status() -> RepoStatus {
         RepoStatus {

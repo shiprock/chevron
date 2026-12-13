@@ -46,15 +46,15 @@ pub fn run(args: &[String]) -> i32 {
         }
         let owned: Vec<Check> = single.into_iter().cloned().collect();
         match opts.output {
-            Output::Json => print!("{}", render_json_flat(&owned)),
-            Output::Text => print!("{}", render_text_flat(&owned, opts.color)),
+            Output::Json => crate::cli_print!("{}", render_json_flat(&owned)),
+            Output::Text => crate::cli_print!("{}", render_text_flat(&owned, opts.color)),
         }
         return exit_code_flat(&owned);
     }
 
     match opts.output {
-        Output::Json => print!("{}", render_json(&sections)),
-        Output::Text => print!("{}", render_text(&sections, opts.color)),
+        Output::Json => crate::cli_print!("{}", render_json(&sections)),
+        Output::Text => crate::cli_print!("{}", render_text(&sections, opts.color)),
     }
     exit_code(&sections)
 }

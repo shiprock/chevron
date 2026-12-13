@@ -5,6 +5,8 @@
 # path. A site that must step outside this takes a scoped
 # `#[expect(clippy::disallowed_methods, reason = "...")]` that says why.
 disallowed-methods = [
+    { path = "std::fs::write", reason = "use file_io::publish or exclusive staging so existing FIFOs cannot block writes" },
+    { path = "std::io::BufRead::read_line", reason = "use daemon::proto::read_frame for bounded wire messages" },
     { path = "std::fs::copy", reason = "use crate::file_io to validate and bound the source" },
     { path = "std::fs::read_to_string", reason = "use crate::file_io for bounded regular-file reads" },
     { path = "std::fs::read", reason = "use crate::file_io for bounded regular-file reads" },

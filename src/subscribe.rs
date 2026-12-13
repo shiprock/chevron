@@ -35,8 +35,7 @@
 //! - filter PING noise out at the helper layer so the shell sees
 //!   event hints and reconnect notifications
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::Write;
 use std::os::unix::process::parent_id;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -194,63 +193,17 @@ fn connect_and_relay(
     let Ok(conn) = crate::daemon::client::connect() else {
         return Outcome::ConnectFailed;
     };
-    let _ = conn.set_read_timeout(Some(CONNECT_TIMEOUT));
-    let _ = conn.set_write_timeout(Some(CONNECT_TIMEOUT));
-
-    let mut reader = BufReader::new(&conn);
+    let Some(mut reader) = crate::daemon::client::subscribe(&conn, spec, CONNECT_TIMEOUT) else {
+        return Outcome::ConnectFailed;
+    };
     let mut line = String::new();
-
-    // HELLO handshake.
-    if write_line(
-        &conn,
-        &proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION)),
-    )
-    .is_err()
-    {
-        return Outcome::ConnectFailed;
-    }
-    if reader.read_line(&mut line).is_err() {
-        return Outcome::ConnectFailed;
-    }
-    match proto::decode_response(&line) {
-        Ok(proto::Response::Hello(v)) if v == proto::PROTO_VERSION => {}
-        _ => return Outcome::ConnectFailed,
-    }
-
-    // SUBSCRIBE.
-    line.clear();
-    if write_line(
-        &conn,
-        &proto::encode_request(&proto::Request::Subscribe(spec)),
-    )
-    .is_err()
-    {
-        return Outcome::ConnectFailed;
-    }
-    if reader.read_line(&mut line).is_err() {
-        return Outcome::ConnectFailed;
-    }
-    match proto::decode_response(&line) {
-        Ok(proto::Response::Ack) => {}
-        _ => return Outcome::ConnectFailed,
-    }
-
-    // Now in subscriber-relay mode. The daemon's PING heartbeats can
-    // arrive minutes apart, so we drop the per-read timeout — we want
-    // to block on the socket indefinitely until something arrives.
-    let _ = conn.set_read_timeout(None);
-
     let mut stdout = std::io::stdout().lock();
     if reconnected && (writeln!(stdout, "RECONNECTED").and_then(|()| stdout.flush())).is_err() {
         return Outcome::ShellGone;
     }
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            // EOF or socket error: daemon closed, shutting down, or any
-            // I/O failure. A real session ended — ask to reconnect.
-            Ok(0) | Err(_) => return Outcome::Disconnected,
-            Ok(_) => {}
+        if proto::read_frame(&mut reader, &mut line, proto::RESPONSE_LIMIT).is_err() {
+            return Outcome::Disconnected;
         }
         // A shell that died without closing us down (killed, crashed)
         // leaves a helper nothing ever writes to — and so one that
@@ -330,13 +283,6 @@ fn parse_args(args: &[String]) -> Result<proto::SubscribeSpec, String> {
         }
     }
     Ok(spec)
-}
-
-fn write_line(mut conn: &UnixStream, line: &str) -> std::io::Result<()> {
-    let mut buf = String::with_capacity(line.len() + 1);
-    buf.push_str(line);
-    buf.push('\n');
-    conn.write_all(buf.as_bytes())
 }
 
 #[cfg(test)]

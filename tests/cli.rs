@@ -3941,3 +3941,103 @@ fn doctor_flags_an_unsafe_runtime_dir() {
         other => panic!("doctor connected to the planted listener: {other:?}"),
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finite_commands_report_write_and_flush_errors_without_panicking() {
+    let root = TempDir::new().unwrap();
+    for args in [
+        &["path"][..],
+        &["version"],
+        &["init", "bash"],
+        &["init", "zsh"],
+        &["init", "fish"],
+        #[cfg(feature = "banner")]
+        &["banner", "1", "cyber", "png"],
+    ] {
+        let out = cmd()
+            .args(args)
+            .current_dir(root.path())
+            .env("XDG_RUNTIME_DIR", root.path())
+            .stdout(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("stdout"));
+    }
+}
+
+#[test]
+fn early_stdout_reader_exit_is_normal() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    cmd()
+        .arg("version")
+        .stdout(writer)
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn spooling_replaces_stale_staging_pipe_and_symlink() {
+    let dir = TempDir::new().unwrap();
+    let spool = dir.path().join("spool");
+    std::fs::create_dir(&spool).unwrap();
+    let staging = spool.join(".write.tmp");
+    let target = dir.path().join("target");
+    std::fs::write(&target, "keep").unwrap();
+    for id in ["pipe", "link"] {
+        if id == "pipe" {
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&staging)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            std::os::unix::fs::symlink(&target, &staging).unwrap();
+        }
+        assert_cmd::Command::from_std(cmd())
+            .args(["event", "cmd-end", id, "0", "42"])
+            .env("CHEVRON_SOCKET_DIR", dir.path())
+            .env_remove("CHEVRON_NO_DAEMON")
+            .timeout(std::time::Duration::from_secs(5))
+            .assert()
+            .success();
+        assert!(!staging.try_exists().unwrap());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+    assert_eq!(std::fs::read_dir(spool).unwrap().count(), 2);
+}
+
+#[cfg(feature = "weather")]
+#[test]
+fn weather_never_caches_in_the_working_directory() {
+    let root = TempDir::new().unwrap();
+    for value in ["", "relative"] {
+        cmd()
+            .current_dir(root.path())
+            .args([
+                "weather",
+                "--provider",
+                "unused",
+                "--location-cmd",
+                "echo '47.25|-122.44'",
+            ])
+            .env("XDG_CACHE_HOME", value)
+            .env("HOME", value)
+            .env("XDG_CONFIG_HOME", root.path())
+            .env_remove("CHEVRON_WEATHER_LAT")
+            .env_remove("CHEVRON_WEATHER_LON")
+            .assert()
+            .success();
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+}

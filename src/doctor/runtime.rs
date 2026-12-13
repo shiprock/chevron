@@ -168,7 +168,7 @@ fn scope_check(scope: Option<&str>) -> Check {
 #[cfg(feature = "daemon")]
 mod probe {
     use crate::daemon::proto::{self, DaemonVersion, Request, Response};
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
@@ -232,13 +232,10 @@ mod probe {
 
     fn receive(reader: &mut BufReader<UnixStream>) -> Result<Response, Failure> {
         let mut text = String::new();
-        reader
-            .take(4097)
-            .read_line(&mut text)
-            .map_err(|e| Failure::Io(e.kind()))?;
-        if text.len() > 4096 || !text.ends_with('\n') {
-            return Err(Failure::InvalidReply);
-        }
+        proto::read_frame(reader, &mut text, 4096).map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => Failure::InvalidReply,
+            kind => Failure::Io(kind),
+        })?;
         proto::decode_response(&text).map_err(|_| Failure::InvalidReply)
     }
 }

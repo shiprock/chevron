@@ -8,7 +8,9 @@
 //! asks the state actor for a snapshot and leaves the scan to a background
 //! worker, coalescing concurrent requests for the same worktree.
 
-use std::io::{BufRead, BufReader, Write};
+#[cfg(test)]
+use std::io::BufRead;
+use std::io::{BufReader, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -36,11 +38,6 @@ const CONN_TIMEOUT: Duration = Duration::from_secs(5);
 /// generating significant wire traffic — one line per minute per
 /// active subscriber.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_mins(1);
-
-/// Read-line buffer cap. Larger inputs are treated as malformed (and the
-/// connection is closed). Real STATUS lines are path-bounded; 8 KiB is
-/// well past any sane filesystem path length.
-const MAX_LINE_BYTES: usize = 8 * 1024;
 
 /// What the accept loop shares with the lifecycle layer: the wake
 /// descriptor ends the loop, activity stamps feed the idle watchdog, and
@@ -116,7 +113,7 @@ pub fn handle_connection(
     let mut line = String::new();
 
     // HELLO handshake.
-    if read_line(&mut reader, &mut line).is_err() {
+    if proto::read_frame(&mut reader, &mut line, proto::REQUEST_LIMIT).is_err() {
         return;
     }
     match proto::decode_request(&line) {
@@ -141,11 +138,8 @@ pub fn handle_connection(
 
     // Request loop.
     loop {
-        line.clear();
-        // Both EOF (Ok(0)) and a read error mean the client is gone; stop.
-        match read_line(&mut reader, &mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        if proto::read_frame(&mut reader, &mut line, proto::REQUEST_LIMIT).is_err() {
+            return;
         }
         let Ok(req) = proto::decode_request(&line) else {
             if send_resp(&conn, &Response::Err("malformed request".into())).is_err() {
@@ -311,29 +305,6 @@ fn peer_closed(conn: &UnixStream) -> bool {
         )
     };
     n == 0
-}
-
-fn read_line(reader: &mut BufReader<&UnixStream>, buf: &mut String) -> std::io::Result<usize> {
-    use std::io::Read;
-    // Cap line length so a malicious or buggy peer can't OOM us by streaming
-    // bytes without a newline. `by_ref().take(N)` adapts the reader so
-    // `read_until` reads at most N bytes — if it hits N without seeing '\n',
-    // we treat that as a protocol violation.
-    buf.clear();
-    let mut tmp: Vec<u8> = Vec::new();
-    #[allow(clippy::cast_possible_truncation)]
-    let n = reader
-        .by_ref()
-        .take(MAX_LINE_BYTES as u64)
-        .read_until(b'\n', &mut tmp)?;
-    if n == MAX_LINE_BYTES && !tmp.ends_with(b"\n") {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "line too long",
-        ));
-    }
-    buf.push_str(&String::from_utf8_lossy(&tmp));
-    Ok(n)
 }
 
 fn send_resp(conn: &UnixStream, resp: &Response) -> std::io::Result<()> {

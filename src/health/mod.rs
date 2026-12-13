@@ -47,9 +47,9 @@ pub fn run(args: &[String]) -> i32 {
         };
         let single = std::slice::from_ref(&check);
         match opts.output {
-            Output::Json => print!("{}", render::render_json(single, true)),
-            Output::Value => print!("{}", render::render_value(&check)),
-            Output::Text => println!("{}", render::render_line(&check, opts.color)),
+            Output::Json => crate::cli_print!("{}", render::render_json(single, true)),
+            Output::Value => crate::cli_print!("{}", render::render_value(&check)),
+            Output::Text => crate::cli_print!("{}\n", render::render_line(&check, opts.color)),
         }
         return exit_code(single);
     }
@@ -58,8 +58,10 @@ pub fn run(args: &[String]) -> i32 {
     let info = SystemInfo::gather();
     let collected = collect(&info, opts.fast, &cfg);
     match opts.output {
-        Output::Json => print!("{}", render::render_json(&collected, false)),
-        Output::Text | Output::Value => print!("{}", render::render(&collected, opts.color)),
+        Output::Json => crate::cli_print!("{}", render::render_json(&collected, false)),
+        Output::Text | Output::Value => {
+            crate::cli_print!("{}", render::render(&collected, opts.color));
+        }
     }
     exit_code(&collected)
 }

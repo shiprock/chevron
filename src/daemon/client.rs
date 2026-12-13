@@ -49,7 +49,7 @@ fn query_timeout() -> Duration {
     timeout_override_ms().map_or(QUERY_TIMEOUT, Duration::from_millis)
 }
 
-/// Per-syscall timeout for `chevron daemon version`. A diagnostic someone
+/// Exchange budget for `chevron daemon version`. A diagnostic someone
 /// runs by hand is not on the keystroke path: with the prompt's 10 ms
 /// budget, a daemon that was merely slow to be scheduled on a busy
 /// machine was reported as "not running".
@@ -224,18 +224,7 @@ fn request_response(
     response_timeout: Duration,
     deadline: Option<Instant>,
 ) -> Option<proto::Response> {
-    let mut reader = BufReader::new(RequestSocket {
-        conn,
-        deadline,
-        read_timeout: timeout,
-        write_timeout: timeout,
-    });
-    let hello = proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION));
-    match exchange(&mut reader, &hello)? {
-        proto::Response::Hello(v) if v == proto::PROTO_VERSION => (),
-        _ => return None,
-    }
-
+    let mut reader = handshake(conn, timeout, deadline)?;
     // Use new wire opcodes so earlier daemons cannot acknowledge a history
     // event before commit. Spool files keep the original interoperable format.
     let mut encoded = proto::encode_request(request);
@@ -246,7 +235,7 @@ fn request_response(
     } {
         encoded.insert_str(opcode.len(), "_DURABLE");
     }
-    reader.get_mut().read_timeout = response_timeout;
+    reader.get_mut().read_timeout = Some(response_timeout);
     let response = exchange(&mut reader, &encoded)?;
     if let (proto::Request::PromptStatus(cwd), proto::Response::Err(reason)) = (request, &response)
         && reason == "malformed request"
@@ -262,15 +251,51 @@ fn request_response(
     Some(response)
 }
 
+fn handshake(
+    conn: &UnixStream,
+    timeout: Duration,
+    deadline: Option<Instant>,
+) -> Option<BufReader<RequestSocket<'_>>> {
+    let mut reader = BufReader::new(RequestSocket {
+        conn,
+        deadline,
+        read_timeout: Some(timeout),
+        write_timeout: timeout,
+    });
+    let hello = proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION));
+    match exchange(&mut reader, &hello)? {
+        proto::Response::Hello(v) if v == proto::PROTO_VERSION => (),
+        _ => return None,
+    }
+
+    Some(reader)
+}
+
+/// Preserve any events buffered alongside the ACK. Only the handshake
+/// has a deadline; the live stream can be idle between heartbeats.
+pub(crate) fn subscribe(
+    conn: &UnixStream,
+    spec: proto::SubscribeSpec,
+    timeout: Duration,
+) -> Option<impl BufRead + '_> {
+    let mut reader = handshake(conn, timeout, Some(Instant::now().checked_add(timeout)?))?;
+    let request = proto::encode_request(&proto::Request::Subscribe(spec));
+    if !matches!(exchange(&mut reader, &request)?, proto::Response::Ack) {
+        return None;
+    }
+    conn.set_read_timeout(None).ok()?;
+    reader.get_mut().read_timeout = None;
+    Some(reader)
+}
+
 fn exchange(reader: &mut BufReader<RequestSocket<'_>>, request: &str) -> Option<proto::Response> {
     let mut line = String::new();
     write_line(reader.get_mut(), request).ok()?;
-    reader.read_line(&mut line).ok()?;
-    if !line.ends_with('\n')
-        || reader
-            .get_ref()
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+    proto::read_frame(reader, &mut line, proto::RESPONSE_LIMIT).ok()?;
+    if reader
+        .get_ref()
+        .deadline
+        .is_some_and(|deadline| Instant::now() >= deadline)
     {
         return None;
     }
@@ -282,15 +307,16 @@ fn exchange(reader: &mut BufReader<RequestSocket<'_>>, request: &str) -> Option<
 struct RequestSocket<'a> {
     conn: &'a UnixStream,
     deadline: Option<Instant>,
-    read_timeout: Duration,
+    read_timeout: Option<Duration>,
     write_timeout: Duration,
 }
 
 impl Read for RequestSocket<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining =
-            time_left(self.read_timeout, self.deadline).ok_or(io::ErrorKind::TimedOut)?;
-        super::bound_next_read(self.conn, remaining)?;
+        if let Some(timeout) = self.read_timeout {
+            let remaining = time_left(timeout, self.deadline).ok_or(io::ErrorKind::TimedOut)?;
+            super::bound_next_read(self.conn, remaining)?;
+        }
         self.conn.read(buf)
     }
 }
@@ -343,27 +369,14 @@ fn write_line(mut writer: impl Write, line: &str) -> io::Result<()> {
 #[must_use]
 pub fn try_version() -> Option<proto::DaemonVersion> {
     let conn = connect().ok()?;
-    conn.set_read_timeout(Some(diagnostic_timeout())).ok()?;
-    conn.set_write_timeout(Some(diagnostic_timeout())).ok()?;
-
-    let mut reader = BufReader::new(&conn);
-    let mut line = String::new();
-
-    write_line(
+    let timeout = diagnostic_timeout();
+    match request_response(
         &conn,
-        &proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION)),
-    )
-    .ok()?;
-    reader.read_line(&mut line).ok()?;
-    match proto::decode_response(&line).ok()? {
-        proto::Response::Hello(v) if v == proto::PROTO_VERSION => {}
-        _ => return None,
-    }
-
-    line.clear();
-    write_line(&conn, &proto::encode_request(&proto::Request::Version)).ok()?;
-    reader.read_line(&mut line).ok()?;
-    match proto::decode_response(&line).ok()? {
+        &proto::Request::Version,
+        timeout,
+        timeout,
+        Some(Instant::now().checked_add(timeout)?),
+    )? {
         proto::Response::Version(v) => Some(v),
         _ => None,
     }
@@ -389,15 +402,18 @@ pub fn print_version() -> i32 {
     let cli_build = env!("CHEVRON_BUILD_ID");
     let cli_proto = proto::PROTO_VERSION;
 
-    println!("chevron cli:    {cli_binary} ({cli_build}, proto={cli_proto})");
+    crate::cli_print!("chevron cli:    {cli_binary} ({cli_build}, proto={cli_proto})\n");
 
     let Some(v) = try_version() else {
-        println!("chevron daemon: not running");
+        crate::cli_print!("chevron daemon: not running\n");
         return 0;
     };
-    println!(
-        "chevron daemon: {} ({}, proto={}, schema={})",
-        v.binary, v.build, v.proto, v.schema
+    crate::cli_print!(
+        "chevron daemon: {} ({}, proto={}, schema={})\n",
+        v.binary,
+        v.build,
+        v.proto,
+        v.schema
     );
 
     let mut mismatch = false;
@@ -586,6 +602,18 @@ mod tests {
     /// (10 ms) is deliberately tight; tests must not depend on it.
     const TEST_TIMEOUT: Duration = Duration::from_millis(500);
 
+    #[test]
+    fn subscribe_preserves_first_buffered_event() {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        writeln!(daemon, "HELLO {}\nACK\nPING 123", proto::PROTO_VERSION).unwrap();
+        let mut reader = subscribe(&client, proto::SubscribeSpec::default(), TEST_TIMEOUT).unwrap();
+        daemon.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut line = String::new();
+        proto::read_frame(&mut reader, &mut line, proto::RESPONSE_LIMIT).unwrap();
+        assert_eq!(line, "PING 123\n");
+        assert_eq!(client.read_timeout().unwrap(), None);
+    }
+
     /// After `SHUTDOWN` the daemon answers and closes at once. macOS
     /// refuses to set a timeout on a socket whose peer has closed, and
     /// that error lost the answer.
@@ -597,7 +625,7 @@ mod tests {
         let mut reader = BufReader::new(RequestSocket {
             conn: &client,
             deadline: Some(Instant::now() + TEST_TIMEOUT),
-            read_timeout: TEST_TIMEOUT,
+            read_timeout: Some(TEST_TIMEOUT),
             write_timeout: TEST_TIMEOUT,
         });
         let mut line = String::new();

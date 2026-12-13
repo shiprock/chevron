@@ -228,9 +228,11 @@ pub(crate) fn config_path() -> Option<PathBuf> {
 /// path, the only kind the XDG spec lets count. Empty and relative
 /// values resolve against the working directory and are ignored.
 pub(crate) fn env_dir(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+    absolute(std::env::var_os(var))
+}
+
+pub(crate) fn absolute(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
 #[cfg(test)]

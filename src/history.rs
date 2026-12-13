@@ -131,7 +131,7 @@ pub fn run(args: &[String]) -> i32 {
     let filters = match parse_args(args) {
         Ok(f) => f,
         Err(ParseOutcome::Help) => {
-            print!("{}", help_text());
+            crate::cli_print!("{}", help_text());
             return 0;
         }
         Err(ParseOutcome::Err(msg)) => {
@@ -185,7 +185,6 @@ pub fn run(args: &[String]) -> i32 {
     let now_ms = now_unix_ms();
     let use_color = stdout_is_color_tty();
     let terminal = std::io::stdout().is_terminal();
-    let mut stdout = std::io::stdout().lock();
 
     let outputs_dir = paths::outputs_dir();
     let rows = match select_rows(&conn, &filters, &outputs_dir) {
@@ -209,24 +208,14 @@ pub fn run(args: &[String]) -> i32 {
         _ => rows.iter().collect(),
     };
 
-    for (idx, row) in ordered.iter().enumerate() {
-        let line = format_row(row, idx, &filters.format, use_color, terminal, now_ms);
-        if let Err(error) = writeln!(stdout, "{line}") {
-            return output_error(&error);
+    crate::output::stream(|stdout| {
+        for (idx, row) in ordered.iter().enumerate() {
+            let line = format_row(row, idx, &filters.format, use_color, terminal, now_ms);
+            writeln!(stdout, "{line}")?;
         }
-    }
-    stdout
-        .flush()
-        .map_or_else(|error| output_error(&error), |()| 0)
-}
-
-fn output_error(error: &std::io::Error) -> i32 {
-    // An early reader exit (e.g. `| head`) is normal.
-    if error.kind() == std::io::ErrorKind::BrokenPipe {
-        return 0;
-    }
-    eprintln!("chevron history: writing stdout: {error}");
-    2
+        Ok(())
+    })
+    .map_or_else(|error| crate::output::error_code(&error), |()| 0)
 }
 
 // ── arg parsing ─────────────────────────────────────────────────────────────
@@ -745,11 +734,9 @@ fn show_output(id: &str) -> i32 {
             return 2;
         }
     };
-    let mut stdout = std::io::stdout().lock();
     // Stream large captures rather than allocating their entire contents.
-    std::io::copy(&mut file, &mut stdout)
-        .and_then(|_| stdout.flush())
-        .map_or_else(|error| output_error(&error), |()| 0)
+    crate::output::stream(|stdout| std::io::copy(&mut file, stdout).map(|_| ()))
+        .map_or_else(|error| crate::output::error_code(&error), |()| 0)
 }
 
 /// Strip ANSI control sequences (CSI: `ESC [ … letter`) and OSC

@@ -40,14 +40,12 @@ pub enum Cleanup {
 }
 
 /// `$XDG_RUNTIME_DIR/chevron-<uid>`, or `/tmp/chevron-<uid>` when the
-/// variable is unset or empty. This mirrors the retired shell code exactly.
+/// variable is unset, empty or relative.
 /// The old `CHEVRON_CACHE_FILE` override is deliberately ignored so the
 /// cleanup can never be pointed at an arbitrary file.
 #[must_use]
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    let base = crate::config::env_dir("XDG_RUNTIME_DIR").unwrap_or_else(|| PathBuf::from("/tmp"));
     base.join(format!("chevron-{}", effective_uid()))
 }
 

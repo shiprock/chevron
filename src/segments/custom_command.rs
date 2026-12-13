@@ -3,8 +3,9 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::cache::{TextCache, fresh};
 use crate::color::{arrow, fg};
-use crate::config::env_dir;
+
 use crate::segments::prompt::PromptContext;
 use crate::segments::registry::{Segment, SegmentOutput};
 
@@ -75,8 +76,7 @@ impl Segment for CustomCommandSegment {
 /// `None` when neither names an absolute directory; output is then uncached
 /// rather than written relative to the prompt's working directory.
 fn cache_dir() -> Option<PathBuf> {
-    let base = env_dir("XDG_CACHE_HOME").or_else(|| Some(env_dir("HOME")?.join(".cache")))?;
-    let root = base.join("chevron");
+    let root = crate::cache::root()?;
     crate::private_dir::ensure(&root).ok()?;
     Some(root.join("command"))
 }
@@ -89,14 +89,6 @@ fn cache_path_in(dir: &Path, command: &str, cwd: &Path) -> PathBuf {
         .hash(&mut hasher);
     let hash = hasher.finish();
     dir.join(format!("{hash:016x}.cache"))
-}
-
-/// Age of a cache file. A missing or future mtime counts as infinitely old.
-fn age(meta: &std::fs::Metadata, now: SystemTime) -> Duration {
-    meta.modified()
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .unwrap_or(Duration::MAX)
 }
 
 fn get_cached_output_in(
@@ -115,11 +107,7 @@ fn get_cached_output_in(
     let ttl = Duration::from_secs(cache_secs);
 
     // Check cache freshness
-    if let Ok(file) = crate::file_io::open_owned(&path)
-        && let Ok(meta) = file.metadata()
-        && age(&meta, SystemTime::now()) < ttl
-        && let Ok(contents) = crate::file_io::text(file, MAX_OUTPUT_BYTES as u64)
-    {
+    if let Some(contents) = CACHE.read(&path, Some(ttl)) {
         let trimmed = contents.trim().to_string();
         if !trimmed.is_empty() {
             return Some(trimmed);
@@ -130,7 +118,7 @@ fn get_cached_output_in(
     let output = run_in_with_timeout(command, timeout, cwd)?;
 
     // Write to cache (best-effort)
-    if crate::file_io::publish(&path, output.as_bytes()).is_ok() {
+    if CACHE.write(&path, &output).is_ok() {
         prune(dir, ttl);
     }
 
@@ -149,7 +137,7 @@ fn prune(dir: &Path, ttl: Duration) {
     let marker = dir.join(PRUNE_MARKER);
     let now = SystemTime::now();
     if std::fs::symlink_metadata(&marker)
-        .is_ok_and(|meta| meta.is_file() && age(&meta, now) < PRUNE_INTERVAL)
+        .is_ok_and(|meta| meta.is_file() && fresh(&meta, now, PRUNE_INTERVAL))
     {
         return;
     }
@@ -169,7 +157,7 @@ fn prune(dir: &Path, ttl: Duration) {
         // in this directory are removed.
         if let Ok(meta) = entry.metadata()
             && meta.is_file()
-            && age(&meta, now) >= ttl
+            && !fresh(&meta, now, ttl)
         {
             let _ = std::fs::remove_file(&path);
         }
@@ -177,6 +165,9 @@ fn prune(dir: &Path, ttl: Duration) {
 }
 
 // Bound memory independently of the time budget; oversized output is omitted.
+const CACHE: TextCache = TextCache {
+    limit: MAX_OUTPUT_BYTES as u64,
+};
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 fn run_in_with_timeout(command: &str, timeout: Duration, cwd: &Path) -> Option<String> {

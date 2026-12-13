@@ -14,14 +14,14 @@ pub type InquireResult<T> = Result<T, InquireError>;
 /// completion, `Ok(None)` if the user declined to continue at the welcome
 /// screen, or an `InquireError` if a question was cancelled.
 pub fn run_wizard() -> InquireResult<Option<AnswerSet>> {
-    show_welcome();
+    show_welcome()?;
     if !Confirm::new("Continue?").with_default(true).prompt()? {
         return Ok(None);
     }
 
     let mut answers = ask_preset()?;
     answers.icons = ask_icons(answers.icons)?;
-    show_preview("Current preview:", &answers);
+    show_preview("Current preview:", &answers)?;
 
     if Confirm::new("Customise feature toggles? (defaults are sensible)")
         .with_default(false)
@@ -35,31 +35,28 @@ pub fn run_wizard() -> InquireResult<Option<AnswerSet>> {
     Ok(Some(answers))
 }
 
-fn show_welcome() {
-    println!();
-    println!("chevron configure");
-    println!();
-    println!("This will write ~/.config/chevron/config.toml.");
-    println!("An existing config will be backed up to config.toml.bak.");
-    println!();
-    println!("Font check — you should see a triangle, a logo, and a solid block:");
-    println!("  \u{e0b0}  \u{f09b}  \u{2588}");
-    println!("If any of those look wrong, abort (Ctrl-C) and install a Nerd Font.");
-    println!();
+fn show_welcome() -> std::io::Result<()> {
+    crate::output::write(format_args!(
+        "\nchevron configure\n\n\
+         This will write ~/.config/chevron/config.toml.\n\
+         An existing config will be backed up to config.toml.bak.\n\n\
+         Font check — you should see a triangle, a logo, and a solid block:\n  \u{e0b0}  \u{f09b}  \u{2588}\n\
+         If any of those look wrong, abort (Ctrl-C) and install a Nerd Font.\n\n"
+    ))
 }
 
 fn ask_preset() -> InquireResult<AnswerSet> {
-    println!();
-    println!("Preview of each preset (rendered against your current directory):");
-    println!();
+    crate::output::write(format_args!(
+        "\nPreview of each preset (rendered against your current directory):\n\n"
+    ))?;
     for p in Preset::all() {
         let preview = preview::render_preview(&presets::from_preset(p));
         // The preview already contains its own ANSI escapes, including a
         // trailing reset, so we don't need to wrap it.
-        println!("  {:8}  {preview}", p.name());
-        println!("            \x1b[2m{}\x1b[0m", p.tagline());
+        crate::output::write(format_args!("  {:8}  {preview}\n", p.name()))?;
+        crate::output::write(format_args!("            \x1b[2m{}\x1b[0m\n", p.tagline()))?;
     }
-    println!();
+    crate::output::write(format_args!("\n"))?;
 
     // Map "lean — full powerline …" labels back to the Preset enum.
     let options: Vec<String> = Preset::all()
@@ -157,9 +154,9 @@ fn ask_languages(current: &[Language]) -> InquireResult<Vec<Language>> {
         .collect())
 }
 
-fn show_preview(heading: &str, answers: &AnswerSet) {
-    println!();
-    println!("{heading}");
-    println!("  {}", preview::render_preview(answers));
-    println!();
+fn show_preview(heading: &str, answers: &AnswerSet) -> std::io::Result<()> {
+    crate::output::write(format_args!(
+        "\n{heading}\n  {}\n\n",
+        preview::render_preview(answers)
+    ))
 }

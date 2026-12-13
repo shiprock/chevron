@@ -66,7 +66,7 @@ pub(crate) fn read_text(path: impl AsRef<Path>, limit: u64) -> io::Result<String
     text(open(path.as_ref(), false)?, limit)
 }
 
-#[cfg(any(feature = "daemon", feature = "weather", test))]
+#[cfg(any(feature = "daemon", test))]
 pub(crate) fn read_owned(path: &Path, limit: u64) -> io::Result<String> {
     text(open_owned(path)?, limit)
 }

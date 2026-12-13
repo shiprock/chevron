@@ -543,24 +543,24 @@ pub fn status() -> i32 {
     match crate::private_dir::open(&paths::socket_dir()) {
         Ok(_) => {}
         Err(crate::private_dir::Refusal::Absent) => {
-            println!("chevrond: not running");
+            crate::cli_print!("chevrond: not running\n");
             return 1;
         }
         Err(refusal) => {
-            println!("chevrond: not running (unsafe runtime directory: {refusal})");
+            crate::cli_print!("chevrond: not running (unsafe runtime directory: {refusal})\n");
             return 1;
         }
     }
     let pid_path = paths::pid_path();
     let Ok(pid) = read_pidfile(&pid_path) else {
-        println!("chevrond: not running");
+        crate::cli_print!("chevrond: not running\n");
         return 1;
     };
     if pid_alive(pid) {
-        println!("chevrond: running (pid {pid})");
+        crate::cli_print!("chevrond: running (pid {pid})\n");
         0
     } else {
-        println!("chevrond: not running (stale pidfile, pid {pid})");
+        crate::cli_print!("chevrond: not running (stale pidfile, pid {pid})\n");
         1
     }
 }

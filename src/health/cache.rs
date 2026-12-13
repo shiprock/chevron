@@ -1,8 +1,10 @@
-use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
+use crate::cache::TextCache;
 use crate::config::env_dir;
+
+const CACHE: TextCache = TextCache { limit: 1024 * 1024 };
 
 /// Cache directory for health check results.
 /// Honors `CHEVRON_HEALTH_CACHE` (for tests), then `XDG_CACHE_HOME`, then
@@ -10,35 +12,17 @@ use crate::config::env_dir;
 /// path relative to the working directory, whose `chevron/health` files
 /// would then be read back as check results.
 fn cache_dir() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CHEVRON_HEALTH_CACHE") {
-        return Some(PathBuf::from(p));
-    }
-    let base = env_dir("XDG_CACHE_HOME").or_else(|| Some(env_dir("HOME")?.join(".cache")))?;
-    Some(base.join("chevron").join("health"))
+    env_dir("CHEVRON_HEALTH_CACHE").or_else(|| Some(crate::cache::root()?.join("health")))
 }
 
-/// Read the cached value for `key` if it exists and is younger than `ttl`.
 pub fn read(key: &str, ttl: Duration) -> Option<String> {
-    let path = cache_dir()?.join(key);
-    let file = crate::file_io::open_owned(&path).ok()?;
-    let meta = file.metadata().ok()?;
-    let mtime = meta.modified().ok()?;
-    let age = SystemTime::now().duration_since(mtime).ok()?;
-    if age > ttl {
-        return None;
-    }
-    crate::file_io::text(file, 1024 * 1024).ok()
+    CACHE.read(&cache_dir()?.join(key), Some(ttl))
 }
 
-/// Write `value` to the cache under `key`. Best-effort; failures are silent.
 pub fn write(key: &str, value: &str) {
-    let Some(dir) = cache_dir() else {
-        return;
-    };
-    if fs::create_dir_all(&dir).is_err() {
-        return;
+    if let Some(dir) = cache_dir() {
+        let _ = CACHE.write(&dir.join(key), value);
     }
-    let _ = crate::file_io::publish(&dir.join(key), value.as_bytes());
 }
 
 #[cfg(test)]
@@ -54,6 +38,26 @@ mod tests {
         unsafe { std::env::set_var("CHEVRON_HEALTH_CACHE", tmp.path()) };
         f();
         unsafe { std::env::remove_var("CHEVRON_HEALTH_CACHE") };
+    }
+
+    #[test]
+    #[serial]
+    fn ignores_empty_or_relative_overrides() {
+        let old = std::env::var_os("CHEVRON_HEALTH_CACHE");
+        for invalid in ["", "relative"] {
+            unsafe { std::env::set_var("CHEVRON_HEALTH_CACHE", invalid) };
+            assert_eq!(
+                super::cache_dir(),
+                crate::cache::root().map(|p| p.join("health"))
+            );
+        }
+        unsafe {
+            if let Some(old) = old {
+                std::env::set_var("CHEVRON_HEALTH_CACHE", old);
+            } else {
+                std::env::remove_var("CHEVRON_HEALTH_CACHE");
+            }
+        }
     }
 
     #[test]
@@ -80,9 +84,7 @@ mod tests {
     fn read_returns_none_when_zero_ttl() {
         with_cache(|| {
             write("foo", "bar");
-            // Sleep 10ms then read with 1ms TTL: should be stale.
-            std::thread::sleep(Duration::from_millis(10));
-            let got = read("foo", Duration::from_millis(1));
+            let got = read("foo", Duration::ZERO);
             assert!(got.is_none());
         });
     }

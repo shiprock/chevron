@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use git2::Repository;
 
-pub fn run() {
+#[must_use]
+pub fn run() -> i32 {
     let Ok(repo) = Repository::discover(".") else {
         eprintln!("not a git repository");
-        std::process::exit(1);
+        return 1;
     };
 
     let mut out = String::with_capacity(2048);
@@ -22,7 +23,8 @@ pub fn run() {
         render_ci_status(&mut out);
     }
 
-    print!("{out}");
+    crate::cli_print!("{out}");
+    0
 }
 
 fn render_header(repo: &Repository, out: &mut String) {

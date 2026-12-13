@@ -91,6 +91,10 @@ fn bench_git(c: &mut Criterion) {
     let dirty = TempDir::new().unwrap();
     init_repo(dirty.path());
     for i in 0..20 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fresh files under a private benchmark fixture"
+        )]
         fs::write(dirty.path().join(format!("f{i}.txt")), "x").unwrap();
     }
     let dirty_path = dirty.path().to_path_buf();

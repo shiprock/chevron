@@ -74,6 +74,15 @@ nix build --no-link
   configuration, and use `open_owned` or `read_owned` for local cache and state
   entries. Check the opened descriptor and limit reads even when metadata
   reports a small file.
+- Use `cli_print!` for finite CLI responses and `output::stream` for streamed
+  data. Flush explicitly, accept early pipe closure and report other errors.
+  Weather retains its silent status-bar contract.
+- Use `daemon::proto::read_frame` for bounded newline-terminated messages.
+  Keep subscription handshakes bounded and allow idle live streams.
+- Resolve app directories through `config::env_dir` or `config::absolute`.
+  Use `cache::TextCache` for file-backed probe storage. Keep key selection,
+  expiry and fallback rules with the probe. Use atomic publication or create
+  staging files exclusively under a writer lock.
 - Run finite probes through `process::output` with explicit time and output
   limits. Keep arguments separate. Reserve `shell_output` for user-configured
   shell commands. Keep PTYs, daemon startup, and the Git scanner on their

@@ -34,7 +34,7 @@ pub fn run(args: &[String]) -> i32 {
     let answers = match collect_answers(&opts) {
         Ok(Some(a)) => a,
         Ok(None) => {
-            println!("aborted — nothing written.");
+            crate::cli_print!("aborted — nothing written.\n");
             return 0;
         }
         Err(code) => return code,
@@ -49,19 +49,19 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     };
     if opts.dry_run {
-        println!("# {}", path.display());
-        println!("{toml}");
-        println!("# Shell snippet for {shell}:");
-        println!("{snippet}");
+        crate::cli_print!(
+            "# {}\n{toml}\n# Shell snippet for {shell}:\n{snippet}\n",
+            path.display()
+        );
         return 0;
     }
 
     match writer::write_with_backup(&path, &toml) {
         Ok(res) => {
             if let Some(bak) = res.backed_up {
-                println!("Backed up previous config to {}", bak.display());
+                crate::cli_print!("Backed up previous config to {}\n", bak.display());
             }
-            println!("Wrote {}", res.written.display());
+            crate::cli_print!("Wrote {}\n", res.written.display());
         }
         Err(e) => {
             eprintln!("chevron configure: failed to write config: {e}");
@@ -69,14 +69,12 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    println!();
-    println!("Add this to your shell rc to activate:");
-    println!();
+    crate::cli_print!("\nAdd this to your shell rc to activate:\n\n");
     for line in snippet.lines() {
-        println!("  {line}");
+        crate::cli_print!("  {line}\n");
     }
-    println!();
-    println!("Then start a new shell. Run `chevron doctor` to verify.");
+    crate::cli_print!("\n");
+    crate::cli_print!("Then start a new shell. Run `chevron doctor` to verify.\n");
     0
 }
 

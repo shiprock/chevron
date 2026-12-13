@@ -19,6 +19,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{Options, location::Location};
+use crate::cache::TextCache;
+
+const CACHE: TextCache = TextCache {
+    limit: 16 * 1024 * 1024,
+};
+
+pub(super) fn fresh(timestamp: u64, now: u64, ttl: u64) -> bool {
+    now.checked_sub(timestamp).is_some_and(|age| age < ttl)
+}
 
 /// Cache key: stringified so it's a valid JSON object key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -65,7 +74,7 @@ impl Hit {
     /// Is this entry older than `ttl_secs`?
     #[must_use]
     pub fn is_stale(&self, now: u64, ttl_secs: u64) -> bool {
-        now.saturating_sub(self.fetched_at) >= ttl_secs
+        !fresh(self.fetched_at, now, ttl_secs)
     }
 }
 
@@ -112,44 +121,16 @@ impl Entry {
     }
 }
 
-/// Canonical cache path. Returns `$XDG_CACHE_HOME/chevron/weather.json`, or
-/// `$HOME/.cache/chevron/weather.json`, or `./.chevron-weather.json` as a last resort.
-#[must_use]
-pub fn default_path() -> PathBuf {
-    if let Ok(x) = std::env::var("XDG_CACHE_HOME")
-        && !x.is_empty()
-    {
-        return PathBuf::from(x).join("chevron").join("weather.json");
-    }
-    if let Ok(h) = std::env::var("HOME")
-        && !h.is_empty()
-    {
-        return PathBuf::from(h)
-            .join(".cache")
-            .join("chevron")
-            .join("weather.json");
-    }
-    PathBuf::from(".chevron-weather.json")
+pub fn default_path() -> Option<PathBuf> {
+    Some(crate::cache::root()?.join("weather.json"))
 }
 
-/// Read the cache file. Returns `None` if the file doesn't exist or can't be
-/// parsed — the caller should treat that as a cache miss, not an error.
-#[must_use]
 pub fn read(path: &Path) -> Option<Entry> {
-    let contents = crate::file_io::read_owned(path, 16 * 1024 * 1024).ok()?;
-    serde_json::from_str(&contents).ok()
+    serde_json::from_str(&CACHE.read(path, None)?).ok()
 }
 
-/// Publish a complete cache file with one rename.
-/// Errors are non-fatal — caller ignores.
-pub fn write(path: &Path, entry: &Entry) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let json = serde_json::to_string(entry).map_err(|e| format!("serialize: {e}"))?;
-    crate::file_io::publish(path, json.as_bytes())
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(())
+pub fn write(path: &Path, entry: &Entry) -> std::io::Result<()> {
+    CACHE.write(path, &serde_json::to_string(entry)?)
 }
 
 #[cfg(test)]
@@ -239,6 +220,7 @@ mod tests {
     #[test]
     fn hit_stale_is_time_based() {
         let h = Hit::new(100, "x".into());
+        assert!(h.is_stale(99, 60));
         assert!(!h.is_stale(100, 60));
         assert!(!h.is_stale(159, 60));
         assert!(h.is_stale(160, 60));
@@ -303,7 +285,7 @@ mod tests {
         unsafe {
             std::env::set_var("XDG_CACHE_HOME", "/tmp/xdg-cache-test-chevron");
         }
-        let p = default_path();
+        let p = default_path().unwrap();
         assert!(
             p.to_string_lossy()
                 .contains("xdg-cache-test-chevron/chevron/weather.json")

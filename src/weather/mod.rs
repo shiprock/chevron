@@ -48,7 +48,7 @@ pub use args::Options;
 pub fn run(argv: &[String]) {
     // `--help` / `-h` bypasses everything and prints a manual help string.
     if argv.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{}", args::help_text());
+        let _ = crate::output::write(format_args!("{}", args::help_text()));
         return;
     }
 
@@ -75,9 +75,15 @@ pub fn run(argv: &[String]) {
 
 fn run_inner(opts: &Options) -> Result<(), String> {
     let cache_path = cache::default_path();
+    let load = || {
+        cache_path
+            .as_deref()
+            .and_then(cache::read)
+            .unwrap_or_default()
+    };
     let now = now_secs();
     let ttl = opts.cache_ttl_secs();
-    let cached = cache::read(&cache_path).unwrap_or_default();
+    let cached = load();
 
     // 1. Resolve location. Explicit coordinates are free; anything else
     //    may run a command or hit the network (IP geolocation), so the
@@ -89,9 +95,9 @@ fn run_inner(opts: &Options) -> Result<(), String> {
         let (loc, resolved) = auto_location(cached.locations.get(&source), now, ttl, || {
             location::resolve(opts)
         })?;
-        if resolved {
+        if resolved && let Some(path) = &cache_path {
             // Best-effort: remember it for the next invocations.
-            let mut entry = cache::read(&cache_path).unwrap_or_default();
+            let mut entry = load();
             entry.locations.insert(
                 source,
                 cache::CachedLocation {
@@ -102,7 +108,7 @@ fn run_inner(opts: &Options) -> Result<(), String> {
                     country: loc.country.clone(),
                 },
             );
-            let _ = cache::write(&cache_path, &entry);
+            let _ = cache::write(path, &entry);
         }
         loc
     };
@@ -114,7 +120,7 @@ fn run_inner(opts: &Options) -> Result<(), String> {
     if let Some(hit) = cached.lookup(&key)
         && !hit.is_stale(now, ttl)
     {
-        print!("{}", hit.rendered);
+        let _ = crate::output::write(format_args!("{}", hit.rendered));
         return Ok(());
     }
 
@@ -130,19 +136,21 @@ fn run_inner(opts: &Options) -> Result<(), String> {
             let rendered = format::render_line(&data, city.as_deref(), country.as_deref(), opts);
 
             // Best-effort cache write.
-            let mut entry = cache::read(&cache_path).unwrap_or_default();
-            entry.insert(key, cache::Hit::new(now, rendered.clone()));
-            let _ = cache::write(&cache_path, &entry);
+            if let Some(path) = &cache_path {
+                let mut entry = load();
+                entry.insert(key, cache::Hit::new(now, rendered.clone()));
+                let _ = cache::write(path, &entry);
+            }
 
-            print!("{rendered}");
+            let _ = crate::output::write(format_args!("{rendered}"));
             Ok(())
         }
         Err(e) => {
             // Network failed. Fall back to stale cached render if present.
             debug(&format!("provider fetch: {e}"));
-            let entry = cache::read(&cache_path).unwrap_or_default();
+            let entry = load();
             if let Some(hit) = entry.lookup(&key) {
-                print!("{}", hit.rendered);
+                let _ = crate::output::write(format_args!("{}", hit.rendered));
             }
             let _ = e; // explicit: failure is non-fatal and not propagated
             Ok(())
@@ -172,7 +180,7 @@ fn auto_location(
         (loc, false)
     };
     if let Some(c) = cached
-        && now.saturating_sub(c.resolved_at) < ttl
+        && cache::fresh(c.resolved_at, now, ttl)
     {
         return Ok(remembered(c));
     }
