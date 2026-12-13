@@ -1118,6 +1118,18 @@ fn resize_at_prompt_keeps_rewrite_working() {
     );
 }
 
+// The marker can only appear after preexec saved its geometry. Keep the
+// command running until the test has changed the kernel winsize.
+const RESIZE_BARRIER: &str = r"printf '\e]9;running\a'; while [[ ! -f ~/go ]]; do sleep 0.01; done";
+
+fn resize_while_running(t: &Term, rows: u16, cols: u16) {
+    t.wait_for_raw("command started after preexec", |raw| {
+        find_subslice(raw, b"\x1b]9;running\x07").is_some()
+    });
+    t.resize(rows, cols);
+    std::fs::write(t.home.path().join("go"), "").unwrap();
+}
+
 /// Resize while a command is RUNNING: every coordinate saved in preexec
 /// is now meaningless (reflowing terminals rewrap the transient to a
 /// different row entirely), and recomputing the wrap span under the new
@@ -1135,34 +1147,9 @@ fn resize_during_command_skips_rewrite() {
     // Wide enough to wrap at 120 cols (2 rows) — and at the post-resize
     // 60 cols the naive span recompute says 3 rows, one of which is the
     // sentinel.
-    let wide = format!("sleep 1 && : {}", "x".repeat(133));
+    let wide = format!("{}; : {}", RESIZE_BARRIER, "x".repeat(75));
     t.send_line(&wide);
-    // Anchor the resize to the wide command's preexec having MEASURED
-    // its geometry, not merely started. preexec emits OSC-133-C, then a
-    // few lines later queries the cursor row via DSR and saves
-    // "$COLUMNS:$LINES"; precmd skips the rewrite only when that SAVED
-    // geometry (captured at the old width) differs from precmd's. The
-    // old anchor (2nd OSC-133-C + a fixed 100 ms) fired at the very
-    // start of preexec; under load the up-to-300 ms DSR read outran the
-    // 100 ms, so SIGWINCH interrupted the read, $COLUMNS flipped
-    // mid-flight, and the geometry was stamped at the POST-resize width
-    // — the guard misfired and the rewrite ate the sentinel. Wait
-    // instead for the DSR query the wide command's preexec emits just
-    // before the save (the 6n following the 2nd OSC-133-C), then let it
-    // settle so the read finishes and the old width is recorded.
-    t.wait_for_raw("wide command's preexec geometry query", |raw| {
-        let osc = b"\x1b]133;C";
-        let Some(first) = find_subslice(raw, osc) else {
-            return false;
-        };
-        let after_first = &raw[first + osc.len()..];
-        let Some(second) = find_subslice(after_first, osc) else {
-            return false;
-        };
-        find_subslice(&after_first[second + osc.len()..], b"\x1b[6n").is_some()
-    });
-    t.wait_settled(Duration::from_millis(250));
-    t.resize(24, 60);
+    resize_while_running(&t, 24, 60);
     t.wait_for("reprompt after mid-command resize", prompt_ready);
     t.wait_settled(Duration::from_millis(200));
 
@@ -1198,24 +1185,8 @@ fn rows_only_resize_during_command_skips_rewrite() {
     let t = Term::spawn_zsh(Dsr::Immediate);
     // Sentinel above the transient, as in the cols-resize test.
     t.run("true");
-    t.send_line("sleep 1");
-    // Same anchor as the cols-resize test: wait for the sleep command's
-    // preexec to have MEASURED its geometry (the DSR query following the
-    // second OSC-133-C), then let the read finish so the old height is
-    // recorded before SIGWINCH flips $LINES.
-    t.wait_for_raw("sleep command's preexec geometry query", |raw| {
-        let osc = b"\x1b]133;C";
-        let Some(first) = find_subslice(raw, osc) else {
-            return false;
-        };
-        let after_first = &raw[first + osc.len()..];
-        let Some(second) = find_subslice(after_first, osc) else {
-            return false;
-        };
-        find_subslice(&after_first[second + osc.len()..], b"\x1b[6n").is_some()
-    });
-    t.wait_settled(Duration::from_millis(250));
-    t.resize(16, COLS);
+    t.send_line(RESIZE_BARRIER);
+    resize_while_running(&t, 16, COLS);
     t.wait_for("reprompt after mid-command resize", prompt_ready);
     t.wait_settled(Duration::from_millis(200));
 
@@ -1805,8 +1776,11 @@ fn ctrl_c_racing_the_dsr_exchange_is_harmless() {
     }
     let t = Term::spawn_zsh(Dsr::Immediate);
     t.send("true\r\x03");
+    // The original prompt can still be visible before Zsh reads the input.
+    t.wait_for_raw("editor after interrupted cycle", |raw| {
+        count_subslices(raw, b"\x1b[?2004h") >= 2
+    });
     t.wait_for("prompt after interrupted cycle", prompt_ready);
-    t.wait_settled(Duration::from_millis(300));
 
     assert!(
         t.with_screen(chevron_glyphs) <= 1,
@@ -1816,7 +1790,6 @@ fn ctrl_c_racing_the_dsr_exchange_is_harmless() {
     // The shell must still work, with no leftover control bytes in the
     // edit buffer.
     t.run("echo after");
-    t.wait_settled(Duration::from_millis(150));
     let all = t.with_screen(lines);
     assert!(
         all.iter().any(|l| l == "after"),
@@ -4550,12 +4523,8 @@ fn live_prompt_redraws_on_daemon_event() {
 // chevron's own cell→ANSI. Dark until CI runs --features host (chevron-7w3).
 #[cfg(feature = "host")]
 impl Term {
-    /// Spawn `chevron host --status -- zsh -i` in compose mode: chevron owns
-    /// the screen, reserves row 1 for its bar, and does the transient itself
-    /// (the shell's is disabled in the child). The test plays the outer
-    /// terminal; chevron answers the child's DSR from its own grid, so the
-    /// outer side never sees a query (`Dsr::Silent`).
-    fn spawn_host_compose(rows: u16, cols: u16) -> Self {
+    /// Spawn the host with its top bar, optionally compositing the child grid.
+    fn spawn_host_status(rows: u16, cols: u16, compose: bool) -> Self {
         let home = tempfile::TempDir::new().unwrap();
         let home_path = home.path().canonicalize().unwrap();
         let bin = std::path::Path::new(env!("CARGO_BIN_EXE_chevron"));
@@ -4594,8 +4563,11 @@ impl Term {
         cmd.env("CHEVRON_NO_DAEMON", "1");
         cmd.env("CHEVRON_LIVE", "0");
         cmd.env("XDG_RUNTIME_DIR", &home_path);
-        // The whole point: chevron does the transient itself here.
-        cmd.env("CHEVRON_HOST_COMPOSITE", "1");
+        if compose {
+            cmd.env("CHEVRON_HOST_COMPOSITE", "1");
+        } else {
+            cmd.env_remove("CHEVRON_HOST_COMPOSITE");
+        }
         for var in [
             "TMUX",
             "TMUX_PANE",
@@ -4610,6 +4582,9 @@ impl Term {
             cmd.env_remove(var);
         }
 
+        if !compose {
+            cmd.env("CHEVRON_TRANSIENT", "0");
+        }
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
 
@@ -4622,8 +4597,7 @@ impl Term {
         let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let mut reader = pair.master.try_clone_reader().unwrap();
 
-        // Kept for pump_output's signature; compose emits no outer DSR, so the
-        // responder never fires.
+        // Compose handles DSR internally. The overlay test disables transients.
         let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
         std::thread::spawn(move || while rx.recv().is_ok() {});
         let reader_parser = Arc::clone(&parser);
@@ -4640,8 +4614,7 @@ impl Term {
             master: pair.master,
             home,
         };
-        // Wait for chevron's bar (row 1) AND the composited live prompt.
-        term.wait_for("initial composited prompt", |s| {
+        term.wait_for("initial host prompt", |s| {
             let ls = lines(s);
             ls.first().is_some_and(|b| b.contains("chevron host"))
                 && ls.iter().any(|l| l.contains(LIVE_PROMPT_MARK))
@@ -4665,11 +4638,25 @@ impl Term {
 
 #[cfg(feature = "host")]
 #[test]
+fn host_status_clear_preserves_bar_and_content() {
+    if !zsh_available() {
+        return;
+    }
+    let t = Term::spawn_host_status(ROWS, COLS, false);
+    t.send_line(r"printf '\e[H\e[2JCLEARED\n'");
+    t.wait_for("clear homes below the status bar", |screen| {
+        let rows = lines(screen);
+        rows[0].contains("chevron host") && rows[1] == "CLEARED" && prompt_ready(screen)
+    });
+}
+
+#[cfg(feature = "host")]
+#[test]
 fn host_compose_collapses_and_recolors_by_exit_status() {
     if !zsh_available() {
         return;
     }
-    let t = Term::spawn_host_compose(ROWS, COLS);
+    let t = Term::spawn_host_status(ROWS, COLS, true);
 
     // chevron reserves row 1 for its own bar (the child scrolls below it).
     let bar = t.with_screen(|s| lines(s).first().cloned().unwrap_or_default());
@@ -4785,7 +4772,7 @@ fn host_compose_recolor_survives_scrolling() {
     if !zsh_available() {
         return;
     }
-    let t = Term::spawn_host_compose(ROWS, COLS);
+    let t = Term::spawn_host_status(ROWS, COLS, true);
     // Enough commands to overflow the 24-row screen so the earliest collapsed
     // lines scroll off the top. The glyphs still on screen were recolored on
     // OSC 133 D at rows that had since scrolled — the case the DSR transient's

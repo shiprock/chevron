@@ -160,17 +160,13 @@ jobs:
             cargo test --test shell_pty -- --ignored --test-threads=1
             echo "::endgroup::"
           done
-      # Compose-mode host transient e2e (Inc 4, chevron-dw5.3.5): a real zsh
-      # under `chevron host` in a PTY, asserting the composited grid. Behind
-      # --features host (the subcommand exists only there); reuses this job's
-      # installed zsh. Not #[ignore]'d, so selected by name rather than
-      # --ignored.
-      - name: Run host compose e2e (3x for flake detection)
+      # Exercise the status overlay and composited grid under real Zsh.
+      - name: Run host PTY e2e (3x for flake detection)
         run: |
           set -e
           for i in 1 2 3; do
-            echo "::group::host compose e2e run $i/3"
-            cargo test --features host --test shell_pty host_compose
+            echo "::group::host PTY e2e run $i/3"
+            cargo test --features host --test shell_pty host_
             echo "::endgroup::"
           done
       - name: Measure release prompt latency

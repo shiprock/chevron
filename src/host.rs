@@ -16,11 +16,9 @@
 //!   alternate screen (vim/htop/less) suspend the bar and get the whole
 //!   screen; it returns on exit.
 //!
-//! Known Stage-1 limits (a real fix is Stage 2's grid emulator, which
-//! parses sequences instead of injecting between them): a `clear` or an
-//! absolute home escape from the shell can paint over the reserved row
-//! until the next redraw, and a child escape sequence split across two
-//! `read()`s could be interleaved with a bar redraw. Both are cosmetic.
+//! Stage 1 redirects cursor-home below the bar and repaints after a
+//! screen erase. Arbitrary cursor motion can still reach the reserved
+//! row. Only the compositor isolates the entire child grid.
 //!
 //! The reusable PTY primitives — `openpty`, winsize, the raw-mode guard,
 //! the SIGWINCH self-pipe, `write_all` — live in [`crate::pty`], shared
@@ -44,6 +42,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config as AcConfig, Term, TermDamage, TermMode};
+use alacritty_terminal::vte;
 use alacritty_terminal::vte::ansi::{Color, Processor};
 
 /// Redraw cadence for the Stage-1 status bar.
@@ -240,6 +239,7 @@ fn host_io_loop(
     let mut buf = [0u8; 8192];
     let (mut cols, mut rows) = get_winsize(STDIN).map_or((80, 24), |w| (w.ws_col, w.ws_row));
     let mut alt = false;
+    let mut overlay = vte::Parser::new();
     let mut last_draw = Instant::now();
     // The bar carries cwd + git (OSC 7) and command state (OSC 133). It is
     // built even when !status — construction is cheap (a cwd read, no git)
@@ -374,7 +374,6 @@ fn host_io_loop(
             if n > 0 {
                 let chunk = &buf[..n as usize];
                 if status {
-                    let now_alt = scan_alt_screen(chunk, alt);
                     // OSC events carry byte offsets; feed the grid up to each
                     // marker so the cursor read there is its TRUE row (OSC 133
                     // A anchors the prompt row; OSC 7 → cwd/git, 133 → state).
@@ -408,6 +407,7 @@ fn host_io_loop(
                         // forwarded — except alt-screen apps, which get the raw
                         // terminal (punt-to-passthrough).
                         let was_alt = alt;
+                        let now_alt = scan_alt_screen(chunk, alt);
                         alt = now_alt;
                         if now_alt || was_alt {
                             let _ = write_all(STDOUT, chunk);
@@ -422,16 +422,27 @@ fn host_io_loop(
                             last_draw = Instant::now();
                         }
                     } else {
-                        // Stage 1/2: passthrough + bar overlay.
-                        let _ = write_all(STDOUT, chunk);
-                        if now_alt != alt {
-                            alt = now_alt;
-                            if alt {
-                                reset_scroll_region();
-                            } else {
-                                set_scroll_region(rows);
-                                bar.draw();
-                                last_draw = Instant::now();
+                        let mut rest = chunk;
+                        while !rest.is_empty() {
+                            let mut action = OverlayAction::None;
+                            let n = overlay.advance_until_terminated(&mut action, rest);
+                            let _ = write_all(STDOUT, &rest[..n]);
+                            rest = &rest[n..];
+                            match action {
+                                OverlayAction::Alternate(on) if on != alt => {
+                                    alt = on;
+                                    if alt {
+                                        reset_scroll_region();
+                                    } else {
+                                        set_scroll_region(rows);
+                                        changed = true;
+                                    }
+                                }
+                                OverlayAction::Home if !alt && rows > 1 => {
+                                    let _ = write_all(STDOUT, b"\x1b[B");
+                                }
+                                OverlayAction::Erase if !alt => changed = true,
+                                _ => {}
                             }
                         }
                         if changed && !alt {
@@ -467,6 +478,43 @@ fn host_io_loop(
 }
 
 // ── Stage 1 status bar ───────────────────────────────────────────────────────
+
+/// Stop forwarding at the end of a relevant CSI so the correction
+/// precedes any text in the same read. The parser persists across reads.
+#[derive(Debug, PartialEq, Eq)]
+enum OverlayAction {
+    None,
+    Alternate(bool),
+    Home,
+    Erase,
+}
+
+impl vte::Perform for OverlayAction {
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
+        if ignore {
+            return;
+        }
+        let first = params.iter().next().unwrap_or(&[0]);
+        *self = match (intermediates, action) {
+            (b"?", 'h' | 'l') if params.iter().any(|p| matches!(p, [47 | 1047 | 1049])) => {
+                Self::Alternate(action == 'h')
+            }
+            (b"", 'H' | 'f' | 'd') if matches!(first, [0 | 1]) => Self::Home,
+            (b"", 'J') if matches!(first, [1 | 2]) => Self::Erase,
+            _ => Self::None,
+        };
+    }
+
+    fn terminated(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 
 /// Build the cursor-neutral DECSTBM sequence reserving row 1 (region
 /// `2..=rows`). Empty when `rows < 2` (no room to reserve).
@@ -1611,6 +1659,26 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["A", "C", "D0", "B"]);
+    }
+
+    #[test]
+    fn overlay_recognizes_split_controls_before_following_text() {
+        let mut parser = vte::Parser::new();
+        let mut action = OverlayAction::None;
+        parser.advance(&mut action, b"\x1b[?104");
+        let mut rest = &b"9h\x1b[?1049l\x1b[2J\x1b[1;1Htext"[..];
+        for expected in [
+            OverlayAction::Alternate(true),
+            OverlayAction::Alternate(false),
+            OverlayAction::Erase,
+            OverlayAction::Home,
+        ] {
+            action = OverlayAction::None;
+            let n = parser.advance_until_terminated(&mut action, rest);
+            assert_eq!(action, expected);
+            rest = &rest[n..];
+        }
+        assert_eq!(rest, b"text");
     }
 
     #[test]
