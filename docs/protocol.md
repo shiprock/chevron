@@ -30,10 +30,8 @@ Each item names the code that shows it.
 1. **Exact-match versioning.** Both ends require `HELLO` to carry exactly their own
    number and treat anything else as failure. Every change, even an added request,
    makes every mixed pair incompatible.
-2. **Lossy encoding.** Paths are encoded through `to_string_lossy`, the daemon reads
-   lines through `from_utf8_lossy`, and bytes at or above 0x80 pass through raw. A
-   repository path that is not valid UTF-8 cannot round-trip and can be answered with
-   another path's status.
+2. **Lossy encoding.** Paths encoded through `to_string_lossy` can collapse
+   distinct byte sequences. The current frame reader requires valid UTF-8.
 3. **Mixed positional and keyed grammar.** `HELLO`, `STATUS`, `PING` and `ERR` carry
    positional arguments, so the handshake in particular cannot grow a field.
 4. **Silent loss on the event stream.** The subscriber mailbox sheds events past its
@@ -41,10 +39,10 @@ Each item names the code that shows it.
    period from a gap. The cache design forbids representing overflow as no change.
 5. **Unknown enumeration values are decode errors.** A new operation-state token from
    a newer daemon makes an older client reject the whole status line.
-6. **No sender-side field caps.** The line cap is 8 KiB and a `CMD_START` line
-   carries the full command text untruncated. A long pasted command exceeds the cap,
-   the daemon closes the connection, and the history event is lost; a spooled copy
-   would fail on every replay.
+6. **Different limits.** The v1 listener accepts 8 KiB requests and clients
+   accept up to 64 KiB replies. A long pasted command may exceed the live
+   request cap. The [history spool](../src/daemon/spool.rs) has a separate
+   record limit and can still deliver that event.
 7. **Schema is not forward-safe.** A database whose schema version is newer than the
    binary knows is treated as version 1 and the migration is attempted; it fails on a
    duplicate column and the daemon exits with its stderr discarded, so a downgrade
@@ -72,8 +70,8 @@ Each item names the code that shows it.
    retires for an older client, which it can still serve. This ordering cannot
    flip-flop.
 6. **Every enumeration decodes unknown tokens to an explicit unknown value.**
-7. **Every message and field has a cap, and the sender truncates and flags.** The
-   receiver never has to choose between failing and guessing.
+7. **Every message and field has a cap.** Only explicitly truncatable fields
+   may be shortened and flagged. A partial probe value is never a hit.
 8. **Required fields are frozen when published.** Fields are added as optional with
    defaults, deprecated for at least one major version, and removed only at a major
    bump.
@@ -150,8 +148,9 @@ version 1 encodings on that connection for one release. A version 2 client that
 receives `ERR` to its `HELLO` treats the daemon as version 1 and uses the lock-derived
 stop path from the socket trust slice once; afterwards only `SHUTDOWN` is used.
 
-Initial capability tokens: `status`, `snapshot`, `lease`, `subscribe.seq`,
-`shutdown`, `history`, `capture`. Each new optional feature adds a token.
+Initial capabilities include `status`, `snapshot`, `probe.v1`, `lease`,
+`refresh`, `invalidate`, `subscribe.seq`, `shutdown`, `history` and `capture`.
+Each new optional feature adds a token.
 
 ## Requests and replies
 
@@ -160,21 +159,110 @@ repository fields plus `gen=<incarnation:generation>` and `age_ms`. On a miss it
 computes, as today, only when the `snapshot` capability is absent; a version 2 client
 uses `SNAPSHOT` for the foreground.
 
-`SNAPSHOT cycle=<id> probes=<ns:key,...>` answers a header `SNAPSHOT cycle=<id>
-n=<k>`, then one `PROBE ns=<ns> key=<key> state=fresh|stale|miss|busy|unsafe
-gen=<g> age_ms=<n> schema=<n> ...fields` line per requested probe, then `END`. It
-never computes. Each probe namespace carries its own `schema` number so payloads
-evolve independently of the protocol version. At most 16 probes per request.
+### Probe cache exchange
 
-`LEASE ns=<ns> key=<key> deadline_ms=<n>` answers `LEASE granted=<bool>
-token=<t> gen=<g> reason=busy|unavailable`. A lease expires at its deadline and is
-released when its connection closes, whichever comes first.
+This section proposes v2 behavior for [the staged rollout](cache-rollout.md).
+It adds no v1 opcodes. Use the v2 line codec and handshake above. Negotiate
+`snapshot` for reads, `lease` for caller work, `refresh` for daemon work and
+`invalidate` for clear. Require `probe.v1` for the record format below.
+A peer without the required capability cannot activate that namespace.
+A capability mismatch after activation uses the unavailable-owner policy.
+It never authorizes a disk fallback.
 
-`PUT token=<t> ns=<ns> key=<key> computed_at_ms=<n> ...payload` answers `PUT
-accepted=<bool> reason=stale|expired|toobig`. Payload caps come from the cache
-design's per-namespace limits.
+The field `ref` holds a single ASCII value of the form
+`ns:epoch:schema:key:ttl_ms`. The namespace is a fixed token, the epoch is
+a 32-digit lowercase hex identifier, the schema is a positive decimal
+revision and the key is a 64-digit lowercase hex digest. The TTL is an
+unsigned decimal duration bounded by the namespace policy. It controls
+reuse for this request and does not partition the stored identity. The
+composite field has a 160-byte limit. Reject malformed references, unknown
+schemas and duplicate required fields. Ignore unknown optional fields.
+An uncached command skips this exchange. For weather and location a
+zero TTL forces refresh while retaining access to eligible offline data.
+Treat `ref` as a tuple of fields, each subject to the identifier limit.
+The full reference is echoed on reads. Tokens bind the admitted reference
+so a completion cannot change its TTL or target.
 
-`INVALIDATE ns=<ns> [key=<key>]` answers `INVALIDATE gen=<g>`. This is cache-clear.
+| Request | Reply and state transition |
+|---|---|
+| `SNAPSHOT cycle=<id> probes=<ref,...>` | Echo `SNAPSHOT cycle=<id> n=<count>`, one `PROBE` per reference in order, then `END`. Read only. No scheduling or external work. |
+| `LEASE ref=<ref> budget_ms=<n>` | Check epoch, freshness, retry time and capacity again. Grant at most one live lease for the identity. Return `LEASE state=granted token=<t> gen=<g> remaining_ms=<n>` or a denial state. |
+| `REFRESH ref=<ref> budget_ms=<n> ...inputs` | For a fixed daemon probe, validate its allowlisted typed inputs and recompute the identity before admission. Reply `REFRESH state=queued` or a denial state. Never accept a command, executable path or credential. |
+| `PUT token=<t> value=<bytes>` | Validate the typed payload and consume the grant once. Return `PUT state=accepted` or a rejection. An empty successful command value hides its segment. |
+| `FAIL token=<t> reason=timeout\|failed\|invalid\|too_large` | Consume a valid lease. Record bounded retry metadata for transient failures. Return `FAIL state=accepted` or a rejection. No stderr or raw errors. |
+| `INVALIDATE ns=<ns> epoch=<epoch> [key=<key>]` | Revoke affected leases and queued work, discard values and retry metadata, advance generation even on a miss, then return `INVALIDATE gen=<g>`. Reject a retired epoch. |
+
+Admission denials use the request opcode and `state` from the table below.
+A completion rejection uses `PUT` or `FAIL` with `state=superseded` or
+`state=expired`. Only a grant reply carries a token. Only `busy` and a
+blocked stale candidate carry a retry delay. All durations are relative milliseconds.
+
+For caller work, a successful command may send an empty `value=`. Only
+a typed result can be published. Never send command source, credentials,
+environment contents or unfiltered diagnostics. The actor can derive keys
+for fixed probes from trusted local context and typed inputs. Requests that
+require caller credentials use a lease instead.
+
+A snapshot body line is `PROBE ref=<ref> gen=<g> state=<state>`. Use
+`state=fresh` or `state=stale` only with a complete typed value. Add
+`age_ms` and `value` for fresh hits and eligible stale weather or location
+candidates. A stale candidate may carry `retry_ms` when refresh is blocked.
+Only the domain fallback policy can authorize its display. Missing records
+return `miss` unless refresh is blocked. Unknown states supply no usable
+value. The client must never infer success from the presence of bytes.
+Discard the entire snapshot on a mismatched cycle, count, reference,
+order or missing terminator. Close the connection on framing
+failure. Serialize exchanges on each control connection.
+
+| Outcome | Caller action |
+|---|---|
+| `fresh` on admission | Another worker won the race. Read a new snapshot within budget. |
+| `busy retry_ms=<n>` | Work is pending, capacity is full or retry backoff applies. Wait until eligible and respect the original deadline. |
+| `too_large` | Omit this value. Never retry the same payload as contention or publish a prefix. |
+| `unsafe` or `unavailable` | Do not use this result. Follow the namespace's degraded behavior. |
+| `superseded` or `expired` on completion | Discard the result. A rejected completion cannot update retry state. |
+
+Tokens bind a unique grant to the connection, daemon incarnation, epoch,
+identity, schema and generation. The daemon measures age from grant or worker
+dispatch on its suspend-aware clock. No client timestamp can renew a TTL.
+Clamp the requested budget to the server limit. The caller independently
+enforces its remaining end-to-end deadline. Disconnect, expiry, clear or
+eviction revokes the grant. The actor validates the binding and deadline
+on both success and failure. A `too_large` outcome suppresses repeat work
+for that identity until invalidation, a compatible limit change or the
+original TTL expires. Never extend a previous success.
+
+For example, if two shells read a miss, the first may receive a grant and
+the second `LEASE state=busy retry_ms=50`. If the owner clears the key before
+the first shell submits its value, the daemon replies `PUT state=superseded`.
+The next snapshot must be a miss unless a newer grant has published.
+A client that loses the completion reply reads a snapshot before requesting
+more work. It never assumes that the previous command failed to run.
+
+#### Size and compatibility gates
+
+Keep one line per record. Allow up to 4 KiB decoded per inline value and
+16 KiB per encoded line including newline. Worst-case percent encoding of
+4 KiB uses 12 KiB. Check the complete line including metadata. Admit at
+most 16 references and 64 KiB decoded per snapshot. Limit the full encoded
+reply to 288 KiB (18 lines) and apply a single deadline through `END`.
+Check counts before allocation. If the value exceeds either cap, the lease holder
+sends `FAIL reason=too_large` with its token instead of the value. A daemon
+worker records the same outcome locally. An overlong wire line is a framing violation.
+
+Defer chunking. The existing 256 KiB command capture limit, proposed
+64 KiB typed storage limits and 128 KiB final prompt budget serve different
+purposes. Measure all three after encoding and rendering. Block namespace
+activation if legitimate results cannot be represented without changing
+existing behavior. A larger transport requires separate negotiation and
+tests. No implicit truncation, command re-execution or retry loop.
+
+Before enabling the capability, add golden vectors for zero-length output,
+worst-case escaping and one-byte overflow. Test competing grants, lost
+acknowledgements, stale tokens after clear and restart, cross-connection
+replay, suspend during work and v1 peers that never receive v2 requests.
+
+### Subscriptions and lifecycle
 
 `SUBSCRIBE cwd=<bytes> shell_cwd=<bytes> topics=<list> since=<seq>` answers
 `SUBSCRIBE ok=true seq=<current>` and enters relay mode, which remains terminal for

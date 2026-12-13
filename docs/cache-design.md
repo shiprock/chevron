@@ -157,7 +157,7 @@ cycle's inputs once and does not write a shared final-prompt cache. Explicit `CH
 from the generated v2 path. Shell, config and protocol compatibility are negotiated
 rather than guessed from the presence of `%{`.
 
-The v2 async design composes current cheap segments synchronously in the Rust
+With a resident client, the v2 async design composes current cheap segments synchronously in the Rust
 renderer, using a cache-only snapshot of typed probe data, then refreshes only slow
 probes asynchronously. The foreground phase must not start Git walks, commands,
 network requests or health probes on a miss. Missing/invalidated probe data is omitted
@@ -175,8 +175,9 @@ Both arrive under protocol version 2, whose negotiation, capability and retireme
 rules are specified in [protocol.md](protocol.md). A new client that reaches an old
 daemon, or times out on the socket, renders the Git segment as unknown in the foreground and triggers the
 existing stop and auto-spawn paths off the critical path. Inline compute is not a
-foreground fallback in any of these cases; only the explicit daemon-disabled mode
-computes in the prompt process, through its own bounded worker.
+foreground fallback for the resident client. The synchronous compatibility
+path for shells without a resident client is defined in the
+[execution matrix](cache-rollout.md#who-executes-a-command).
 
 Before implementing this split, benchmark a release-build probe-free render including
 process launch, config loading, cache-only reads, formatting and shell installation.
@@ -270,7 +271,7 @@ transition period. Never silently re-enable the old shared cache as fallback.
 |---|---|---|---|
 | Shell presentation | session, cycle, request, captured context | fresh synchronous composition; slow probes refresh asynchronously; placeholder only over budget | shell |
 | Git status | canonical worktree plus actual gitdir/common-dir identity; daemon incarnation | current 100 ms TTL baseline plus watcher invalidation; invalidated data is not fresh | daemon actor |
-| Custom command | command definition, scope path (cwd by default, worktree, global or session), cache schema, digest of declared context values with `PATH` included by default | explicit TTL; never serve expired output after command failure | daemon actor stores; the shell's resident client computes |
+| Custom command | command definition, scope path (cwd by default, worktree, global or session), cache schema, digest of declared context values with `PATH` included by default | explicit TTL; never serve expired output after command failure | daemon actor stores, caller computes |
 | Weather observations | provider, provider account identity if semantically relevant, location resolution and units | configured fresh TTL; bounded stale-on-error, proposed maximum 6 hours | daemon actor |
 | Location lookup | lookup source and declared context | bounded TTL for IP geolocation; explicit coordinates need no lookup | daemon actor |
 | Health probe | host and actual target identity, probe/parser revision | existing probe TTL; expired results become unknown rather than falsely healthy | daemon actor |
@@ -305,8 +306,9 @@ Undeclared environment dependence is the user's responsibility and is documented
 such. The shell sends the cycle's working directory and the current values of the
 declared context variables with each request; the resident client overlays them on
 its base environment and runs the command after a `LEASE`, under its deadline, output
-cap and process-group cleanup, then stores the result with `PUT`; the foreground only
-reads. Commands requiring fresh side effects
+cap and process-group cleanup, then stores the result with `PUT`; the resident foreground only
+reads. A synchronous caller without a resident client can acquire the same
+lease and compute within the remaining budget. Commands requiring fresh side effects
 should not be cached. TTL zero neither reads nor writes entries. Failure backoff is
 separate from cached success: a short bounded retry delay may prevent repeated failed
 runs, but must not make expired output valid or survive a relevant key change. Do not
@@ -379,8 +381,8 @@ Automatic maintenance never removes a file it does not own. Foreign-owned entrie
 inside a validated owned directory are listed by doctor, which offers an explicit
 directory-relative unlink; that operation is safe because unlink does not follow the
 final component and the directory is ours. The same explicit path removes the legacy
-on-disk caches once nothing reads them: the hashed command files in the temporary
-directory, the weather map and the health directory. They are never read again after
+on-disk caches once nothing reads them: the command files under the cache
+root, the weather map and the health directory. They are never read again after
 their replacement ships, and never deleted implicitly.
 
 Durable writes in the state root use an exclusive unpredictable temporary file in the
@@ -391,58 +393,37 @@ and nothing else on disk needs fsync.
 
 ## Daemon-owned probe caches
 
-The daemon actor is the single owner of every probe cache: Git status, custom-command
-output, weather observations, location lookups and health probes. Entries live in
-memory as typed values in per-namespace maps keyed by opaque canonical keys, with
-per-namespace entry caps and payload limits, least-recently-used eviction and a total
-memory budget. Nothing a prompt reads is stored on shared disk, so cross-process
-locks, temporary-file protocols, garbage collection, symlink rules and
-network-filesystem detection disappear from the design. The socket, verified as
-described under daemon ownership, is the only trust boundary. Outcomes remain
-explicit: `Fresh`, `Stale`, `Miss`, `Busy` and `Unsafe`, never an empty string that
-hides the cause.
+The [rollout plan](cache-rollout.md) defines the transition from disk
+to a single actor per probe namespace. A durable ownership record selects a
+backend and epoch. Only the actor owns migrated values. Never choose disk
+because a socket is unreachable. A restart starts cold. A rollback uses a
+fresh epoch so a cleared record cannot reappear.
 
-Requests, all under a bumped protocol version negotiated in the existing `HELLO`
-exchange: `SNAPSHOT` returns every cached typed probe a cycle needs in one round trip
-and never computes; `LEASE` asks permission to compute one key and returns a token or
-`Busy`; `PUT` completes a lease and is rejected when the token is stale; `SUBSCRIBE`
-keeps its semantics and gains generations; `SHUTDOWN` and `VERSION` replace pidfile
-handling. An unknown request kind is an error, and a client that meets an old daemon
-proceeds as described under shell presentation. Wire format, limits and compatibility
-rules are normative in [protocol.md](protocol.md).
+Use the [v2 probe exchange](protocol.md#probe-cache-exchange) for reads,
+admission, completion and invalidation. A snapshot never computes. Daemon
+workers run fixed probes with validated inputs. The caller runs configured
+commands, location commands and credential-dependent requests under a
+connection-bound lease. A successful empty command value hides its segment.
+A size refusal is distinct from temporary contention. A lease prevents
+competing publication but cannot guarantee exactly-once execution.
 
-Placement follows the dependency. Daemon workers compute Git status, fetch weather and
-location, and run health probes; none of these depend on the caller's environment.
-Custom commands depend on the shell's environment, so the shell's resident client
-runs them with the cycle's working directory and the declared context values the shell
-sent, after obtaining a lease, and stores the result with `PUT`. The lease prevents duplicate runs across
-shells; the declared context in the key keeps shells with different environments apart.
+Age begins at worker dispatch or lease grant on the daemon's injected,
+suspend-aware clock. Reject future observation timestamps. A slow fetch
+never receives a new lifetime at completion. Clear revokes outstanding
+work and retry metadata and advances the affected generation even on a miss.
 
-Freshness starts at compute start, measured on the daemon's injected monotonic clock.
-Wall-clock time is used only for provider-declared validity such as an observation
-timestamp, and a future wall-clock value is invalid. A slow fetch never receives a new
-lifetime at completion. Cache-clear is a request that invalidates a namespace or key
-and increments its generation; it needs no coordination with writers because there is
-one owner.
+After cutover, an unavailable daemon means no probe reuse. Keep the
+[execution matrix](cache-rollout.md#who-executes-a-command) for synchronous
+callers and resident shells. A status bar receives empty weather without
+a network call. The planned dependency of `weather` on `daemon` requires
+a separate packaging cutover. Keep standalone builds working until then.
 
-The daemon persists no probe cache in v2. A restart or idle exit starts cold: the first
-prompt shows the Git segment as unknown until the asynchronous refresh lands, weather
-fetches once, and health probes run once. If measurement shows that cold starts matter,
-a later slice may write a typed snapshot of weather and health entries to the state
-root at exit and reload it with validation; that is a single-writer file and needs
-none of the retired multi-writer machinery.
-
-Without the daemon, whether disabled with `CHEVRON_NO_DAEMON=1` or unavailable, there
-is no probe caching: Git status computes inline under its bound, commands run on every
-prompt under their timeout, and weather prints an empty line, because a status bar
-calling it every second must not reach the network every second. Doctor and the
-init-time notice explain the state. The `weather` cargo feature therefore depends on
-the `daemon` feature, so the documented distribution builds keep their cache.
-
-Initial in-memory limits, to validate before release: 256 KiB per command output,
-64 KiB per weather or health entry, 128 KiB per internal prompt frame, 1024 command
-entries, 64 weather entries, 32 health entries, the existing watched-repository cap,
-and a 32 MiB total budget. These are design budgets, not measurements.
+The 32 MiB aggregate budget takes precedence over per-namespace ceilings.
+The [rollout limits](cache-rollout.md#actor-rules) cover reservations,
+queues and metadata as well as values. The proposed 4 KiB inline wire
+allowance is separate from the 256 KiB command capture limit, 64 KiB
+typed storage bound and 128 KiB internal prompt frame. Preserve the
+existing watched-repository cap. Measure before changing any user limit.
 
 ## Daemon invalidation and work ownership
 
@@ -490,15 +471,15 @@ in place is acceptable only if every outstanding lease, waiter and subscriber is
 failed explicitly first. Add a regression test that kills the actor and proves the
 next client request leads to a respawn rather than an indefinite unavailable stream.
 
-As a prerequisite within this slice, introduce an injected monotonic `Clock` interface
-(`now()`), with production `Instant`-backed and manually advanced test implementations.
+Inject elapsed and wall clocks with manually advanced test implementations.
+Use [suspend-aware age checks](cache-rollout.md#age-and-deadlines) for probes.
 Route get/insert freshness, lease start, LRU and debounce decisions through it. Pair it
 with explicit timer/tick delivery and a controllable compute executor so tests advance
 time and complete jobs in chosen orders without real sleeps. Transport integration
 may retain real timeout tests; actor correctness must not depend on wall-clock timing.
 
 Invalidation increments generation even if the cached entry is absent. Completion
-is accepted only for a matching live token, and freshness starts at compute start.
+is accepted only for a matching live token. The actor owns the start time.
 Rejected work releases its slot; one dirty/pending flag schedules a bounded retry
 when subscribers or requests still need the result. Never wait for an obsolete
 computation as though it were a fresh hit. Idle subscribers need a completion/resync
@@ -602,7 +583,7 @@ rendering functional; rollback must not restore unsafe legacy reads.
 | Slow repository under sustained churn | recompute interval scales with measured cost; detail degrades before the segment disappears; CPU stays bounded |
 | `sudo` with preserved HOME or runtime directory | effective UID mismatch bypasses writes; foreign-owned entries are removed only by explicit doctor cleanup |
 | Logout on systemd; `/tmp` purge on macOS | history database and spool survive in the state root |
-| Daemon absent or disabled | bounded inline Git status, commands each prompt, weather empty with one notice; no per-second network calls from tmux |
+| Daemon absent or disabled after cutover | Verify the [execution matrix](cache-rollout.md#who-executes-a-command) and no per-second network calls from tmux. |
 | Custom command with `session`, `worktree` or `global` scope and declared context | no sharing across differing declared values; expected sharing within scope |
 | Two shells in different directories/environments/configs | neither can install the other's result or overwrite its presentation state |
 | Re-sourced init or nested interactive shell | no duplicate hooks, inherited publication authority or orphaned client processes |

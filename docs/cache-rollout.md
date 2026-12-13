@@ -1,6 +1,7 @@
 # Probe cache rollout
 
-Proposal `beads_plx-h2h` for `beads_plx-y8h` under `beads_plx-rzh`.
+Revised proposal `beads_plx-7q6` builds on `beads_plx-h2h`.
+Implementation is tracked in `beads_plx-y8h` under `beads_plx-rzh`.
 Fix reuse decisions first. Move ownership to the daemon once both backends
 pass the same policy tests. See [cache design](cache-design.md) and
 [architecture](architecture.md) for longer-term plans.
@@ -23,150 +24,171 @@ shell presentation outside this change. Cache cleanup must never touch them.
 
 ## First change to ship
 
-Fix location fallback independently in `beads_plx-svd`. Return the actual
-source from the resolver and version the command-location key so a previously
-misclassified IP result cannot mask the fix. Test with a fake IP provider and
-a command that fails once and then recovers. On the third invocation, a fresh
-command hit should call neither the command nor the provider. This change
-needs no protocol or packaging changes.
+Fix location fallback in `beads_plx-svd` without changing the daemon, shell
+scripts or packaging. Keep the existing 15-minute default weather TTL.
+Record the source that actually answered. Version the command-location key
+so old IP results saved under command keys cannot hide a recovery.
 
-## 1. Define identity and validity before changing ownership
+1. Explicit coordinates bypass both resolvers. Otherwise prefer a fresh
+   configured-command location. On a miss or expiry retry the command when
+   eligible, even if the IP location is fresh.
+2. On command failure, preserve the last success and record a separate retry
+   time for this command context. Start at 5 seconds, double to 60 seconds
+   and reset on success, context change or clear. Persist the retry time
+   across one-shot invocations. An IP success leaves that timer alone.
+3. During command backoff or after failure, use a fresh IP entry or try IP
+   lookup under its own key and retry timer. Save an IP success only there.
+   When both fail, prefer the last valid command location, then the last
+   eligible IP location. If neither exists, print nothing and exit zero.
+   A stale answer never renews a timestamp.
+4. A zero weather TTL requests a refresh on every invocation, retains
+   offline fallback and opts out of retry suppression. Document the cost.
+   A zero command-segment TTL disables that segment's cache entirely.
 
-Version records by namespace and schema. Store a key digest, computation
-start and typed value. Digest length-prefixed bytes with explicit presence
-bits so unset, empty and non-UTF-8 inputs stay distinct. Exclude secrets
-even from digests. Keep commands, environment values and paths out of
-filenames and logs. Escape data at final rendering.
+For positive TTLs keep separate counters for location commands, IP lookup
+and provider fetches. Use the same 5–60 second schedule for each, counting
+from failure completion. Persist retry metadata even on a cold miss. Clear
+removes both value and retry state. Reuse eligible stale data during backoff.
 
-- **Commands.** Capture the physical cwd, command, `PATH` and sorted, explicitly
-  declared nonsecret variable names and values once for both lookup and
-  execution. Bypass caching if canonicalization fails. File edits and
-  undeclared environment changes remain subject to TTL. Preserve positive
-  TTLs and run uncached at zero without retry suppression. Keep the 100 ms
-  default timeout despite the 500 ms config comment. Defer alternate
-  scopes and mandatory opt-in to a versioned configuration migration.
-- **Location.** Validate finite coordinates and geographic ranges. A configured
-  command uses the command context rules. Cache IP results separately by host
-  and lookup service, with a short TTL and explicit invalidation for network
-  changes. Keep lookup priority and skip resolution on a fresh hit.
-- **Weather.** Store [WeatherData](../src/weather/providers.rs) by canonical
-  provider, opaque account identity when relevant, exact validated coordinates
-  and units. Normalize negative zero. Bypass shared reuse when account identity
-  cannot be established safely. Merge provider and current location labels at
-  render time. Preserve silent success on failure. Keep the existing offline
-  fallback initially for valid same-key data. Never fall back to malformed,
-  future-dated, cleared or wrong-account data.
-- **Health.** Key parsed results by host, probe and parser revision, OS/tool
-  identity and stable target identifier. Recheck the target before publication.
-  If obtaining a reliable ID costs as much as the probe, run uncached. Timeout,
-  parse failure or expiry without a successful refresh yields unknown.
+Use injected time and instantaneous fake providers. With a TTL over one
+minute, poll once a second from second 0 through 59. A persistently failing
+command runs at 0, 5, 15 and 35. A successful IP provider runs once. If the
+command recovers at second 5, select it immediately and perform no lookup at
+second 6. Repeat with both failing, with and without a prior location, and
+with a legacy misclassified entry. These counts assume sequential calls.
+Cross-process coalescing arrives with daemon ownership.
 
-Require matching identity and `0 <= age < caller TTL`. Measure from compute
-start using checked wall time on disk and the actor's monotonic clock in
-memory. A slow result can answer its caller without gaining a new lifetime.
-Exclude stderr, partial values and failures from successful results. Preserve
-weather's zero TTL behavior of refreshing with offline fallback.
+## 1. Make each reuse decision explicit
 
-## 2. Bound the disk transition
+Use a versioned record with namespace, schema, opaque identity, start time
+and a typed result. Compute identities locally using a keyed digest
+(HMAC-SHA-256) over length-prefixed fields with presence bits. Distinguish
+unset, empty and non-UTF-8 values. Create the per-install random key once
+with exclusive creation and owner-only permissions in private state.
+Rotation invalidates old identities. Disable reuse when initialization or
+verification fails.
+Never use a public, unkeyed hash as a substitute.
 
-Keep `TextCache`, absolute roots and standalone weather builds. Use private
-schema directories. Ignore legacy entries lacking proof of identity. Store
-observations and locations separately instead of rewriting one weather map.
+Keep command source, cwd, environment values and credentials out of cache
+headers, filenames, logs and daemon requests. Store only the digest and
+necessary result fields. Command output can itself contain secrets. Keep it
+private, exclude it from diagnostics and recommend TTL zero for sensitive
+commands. Preserve literal escaping at the final renderer.
 
-If the disk phase spans releases, propose fixed slots indexed by digest.
-Compare the full digest on read. Collisions cause eviction or a miss.
-Start with 1,024 command slots (256 KiB output each), 64 weather, 64
-location and 32 health slots (64 KiB per typed value). Bound metadata
-separately and store command text after a header to avoid escaping overhead.
-
-1. Read without locking. On a miss try the slot's stable, nonblocking writer
-   lock, then re-read. Never unlink a live lock. The owner alone runs the
-   bounded probe and publishes. Release locks before resolving another key.
-2. A contender may re-read within the caller's remaining budget. At the
-   deadline omit the command, use eligible offline weather or return unknown
-   health. Never wait for an unbounded lock or start duplicate work on timeout.
-3. Clear a slot under that same lock after checking the digest. Report busy
-   if occupied. Namespace-wide atomic clear waits for the actor stage.
-   Use one exclusively created staging file per slot and atomic rename.
-   Require reliable local locks. Clean abandoned staging under the same lock.
-
-Measure contention and collision misses. Skip slots if daemon migration is
-immediate. When storage is unsafe, propose empty weather to avoid per-second
-network calls from tmux. Announce this change to today's uncached fallback.
-
-## 3. Transfer ownership one namespace at a time
-
-Require verified peers, capability negotiation and cross-version tests.
-Add read-only `SNAPSHOT` before resident clients. Request refresh separately.
-Migrate health, then weather and location together, then commands once the
-resident client captures current shell context. Each namespace has one
-owner. Never read old files on a daemon miss.
-
-| Event | Actor decision |
+| Domain | Identity and policy |
 |---|---|
-| Fresh lookup | Return the typed value, age and generation without starting work. |
-| Eligible miss | Reserve a bounded worker slot or grant a connection-bound lease. Recheck freshness before granting. |
-| In flight, backed off or saturated | Return busy with retry delay. Preserve a distinct stale candidate only for eligible weather. |
-| Completion | Accept once if owner, namespace, schema, key, daemon incarnation, generation, unique lease and deadline still match. Validate payload and size before installation. |
-| Clear, eviction, disconnect, expiry or restart | Revoke affected leases. Never reuse tokens after recreation. Discard late success and failure. A restart is cold. |
+| Custom commands | Capture command, canonical cwd, `PATH` and sorted, declared nonsecret context once for lookup and execution. Run uncached on canonicalization failure. File edits and undeclared inputs remain subject to TTL. Preserve the omitted 30-second TTL, explicit TTLs and 100 ms default timeout. A successful empty output is a cacheable hidden segment. The current [runner](../src/process.rs) collapses empty output and failure, so separate those outcomes first. Never reuse stderr, partial output or failed results. Retry failures after 1, 2, 4 and then 5 seconds. Reset on success, identity change or clear. |
+| Location | Validate finite latitude in [-90, 90] and longitude in [-180, 180]. Use command context for command sources. Scope IP by host and service. Until a portable network-change signal exists, expire IP freshness at the shorter of caller TTL and 5 minutes, and support explicit clear. Do not claim immediate network-change detection. |
+| Weather | Cache [observations](../src/weather/providers.rs) by provider, account context, units and versioned coordinate policy. Use the existing two-decimal grid only for providers whose tolerance is verified. Otherwise use exact validated coordinates. Normalize negative zero. Keep exact location and display labels separate and merge them at render time. Icon, font and user-label changes require no fetch. |
+| Account-specific weather | Derive a domain-separated local HMAC tag over provider and credential to partition accounts and detect rotation. Send credentials only to the intended provider. The cache receives only the final opaque identity and observation. Never store the credential or intermediate tag. If secure partitioning or retry storage is unavailable, return empty weather silently. Never start an uncached network loop from tmux. Announce this change to today's fallback. |
+| Health | Include host, parser revision, OS/tool identity and stable target ID. Recheck the target before publishing. If reliable identification costs as much as the probe, run uncached. On failure or expiry without a new result report unknown. |
 
-Use daemon workers for fixed, trusted probes. The caller executes custom
-commands, configured location commands and credential-dependent requests
-under lease when they need caller context. Never send shell programs or API
-keys to the actor. Reuse [bounded execution](../src/process.rs). Leases protect
-publication. External effects can still repeat.
-Cancel expired work and count workers against capacity until reaped. Keep
-Git and history admission independent. Notify subscribers only of changed
-visible state, with resync after a sequence gap.
+### Age and deadlines
 
-Use the proposed slot counts and a 32 MiB actor budget. Charge values, keys, queues, reservations and failure metadata. Evict
-inactive least-recently-used entries first. Reject new work when full. Limit
-clients to four outstanding leases and begin with four concurrent daemon probe
-workers and 32 pending jobs. For failed cacheable probes propose jittered retry
-delays doubling from one second to one minute. Clear retry state on success,
-identity change or invalidation. A retry timer never extends freshness.
+A fresh hit requires matching identity and `0 <= age < caller TTL`. Disk
+records use checked wall time. Reject future starts and implausible retry
+timestamps. The actor timestamps worker dispatch or lease grant itself.
+Client timestamps cannot restart a TTL. Use an injected suspend-inclusive
+elapsed clock. Where unavailable, compare monotonic and wall-clock deltas
+and expire affected entries, retries and leases on divergence beyond clock
+tolerance. Test an overnight suspend with a frozen monotonic clock, wall
+clock reversal and a late completion. A slow success may answer the current
+caller within budget without becoming fresh for another lifetime.
 
-## Wire decision before enabling leases
+Only weather and location allow offline reuse. Initially retain existing
+same-identity fallback. Gate a proposed six-hour maximum age for stale
+observations and locations on compatibility review. Never serve malformed,
+future-dated, cleared or mismatched data. Failure backoff cannot extend age.
 
-Current v1 accepts 8 KiB requests and 64 KiB replies. The proposed v2 line
-limit is 16 KiB. A 256 KiB command cannot fit one `PUT` or `PROBE` line.
-Amend [protocol.md](protocol.md) before implementing these changes.
+## 2. Keep the file transition small
 
-- Negotiate `probe.chunks` and use distinct `PUT_CHUNKS` requests and
-  `SNAPSHOT_CHUNKS` replies. Keep standard v2 messages for small
-  values. Without negotiation report oversized data as unavailable.
-- Reuse the v2 header with `n` counting all body lines and a final `END`.
-  Each `PROBE` declares its decoded size and chunk count. Follow it with
-  ordered `DATA` lines carrying probe index, chunk index and percent-encoded
-  bytes. A put carries one probe and its lease token. Cap chunks at 4 KiB
-  decoded, leaving room for fields after worst-case threefold expansion.
-  Require full chunks except for a final remainder per probe. Reject more
-  than 96 body lines before allocating buffers. This accommodates 16 probe
-  headers, 64 full chunks and up to 16 partial chunks.
-- Bound an exchange to 16 probes, 256 KiB decoded payload in total, 1 MiB
-  encoded and one absolute deadline. Apply per-domain caps too. Mark excess
-  probes busy and omit any segment exceeding the separate 128 KiB internal
-  prompt budget. Validate counts, sequence, limits and terminator before
-  exposing any data. Reject incomplete frames and close the connection.
-- Specify a lease failure message carrying a token and reason code. For daemon
-  work, accept typed, allowlisted probe inputs and derive the key server-side.
-  An opaque key alone cannot tell a worker what to fetch.
+Keep [TextCache](../src/cache.rs), absolute roots, private schema directories
+and standalone weather builds. Use one atomically published file per
+observation or location identity. This prevents unrelated updates from
+replacing one another. Ignore legacy entries without proven identity.
+Preserve the 256 KiB command output bound and cap typed weather, location
+and health results at 64 KiB each. Bound metadata separately.
 
-## Release gates and open decisions
+Skip fixed slots and temporary lease machinery. Two simultaneous misses
+may still compute twice. Do not promise cross-process ordering or atomic
+namespace clear during this stage. Budget cleanup work per invocation and
+limit it to verified, owned entries in the active schema. Before splitting
+the weather map, test a bounded directory scan, an entry count ceiling and
+refusal of new admissions at capacity. If those limits require a second
+coordinator, defer the split to the actor and ship the identity fixes alone.
 
-- **Compatibility choices.** Until explicit cutover keep file-backed behavior
-  with no daemon. The target design runs commands uncached, keeps Git bounded,
-  returns empty weather without network calls and makes weather depend on
-  daemon support. Confirm that packaging change, offline behavior on cold
-  restart, a proposed six-hour maximum stale weather age and uncached direct
-  health checks before retiring disk storage. Keep a coordinated rollback
-  switch per namespace. Roll back into a new empty generation.
-- **Evidence.** Use injected clocks, fake providers and synchronized clients
-  to test TTL boundaries, fallback identity, simultaneous refresh, unrelated
-  writes, clear during compute, crash, duplicate completion, restart, eviction,
-  saturation and backoff. Verify redacted doctor counts, ages and rejection
-  reasons with sentinel secrets. Add actor model and integration regressions
-  under [tests/tla](../tests/tla/README.md). Run Linux and macOS fixtures,
-  cross-version clients, shell PTYs and the release stress harness. Compare
-  cold and warm latency distributions and probe counts with the current build.
-  Set foreground budgets from measurements before changing shell behavior.
+## 3. Transfer ownership independently of daemon availability
+
+Choose the backend using a durable, versioned per-namespace record in
+private state. It contains the backend and a unique epoch. Socket reachability
+never selects a backend. An invalid record disables reuse. Initialize a new
+installation explicitly. Losing a record must never reactivate a prior epoch.
+
+1. Start with health, then switch weather and location together, then
+   commands. Verify peer identity, negotiated capabilities, rollback support
+   and the acceptance tests below before each switch.
+2. Serialize ownership changes. Block new admissions, drain or cancel old
+   writers and atomically publish the new owner with a fresh epoch.
+   Change the weather and location pair in one atomic record.
+   Bind every request, result and file path to its epoch. Reject work from
+   an earlier epoch even after a crash. Old clients that ignore epochs must
+   be upgraded or isolated before cutover.
+3. After cutover, clear invalidates values, retries and pending work in
+   the active owner. If the actor is unreachable, report clear as unavailable.
+   Retired files stay unreachable. An actor restart starts empty. Rollback
+   publishes a fresh disk epoch and imports nothing. Test clear, daemon
+   death, offline render, restart and rollback with poisoned old files.
+
+### Who executes a command?
+
+| Mode | On a miss |
+|---|---|
+| Disk owner | Preserve bounded inline execution on every supported shell. |
+| Actor owner with a resident client | The foreground reads a snapshot only. The resident client obtains a lease and refreshes asynchronously with the captured shell context. |
+| Actor owner without a resident client | Default Zsh, Bash, fish and one-shot callers can request a lease and run inline within the remaining synchronous budget. A busy lease never triggers a duplicate run. Gate command cutover on this path working without live redraw. |
+| Actor unavailable after cutover | Never open retired files. Synchronous callers run commands uncached under their budget. A resident foreground stays snapshot-only and schedules bounded uncached refresh outside the foreground. Weather returns empty without network access. Direct health checks run bounded and uncached. |
+
+Live redraw and resident-client availability are independent. TTL zero
+bypasses leases and retry state. Preserve the execution phase for that mode.
+Test each shell with the daemon reachable, disabled, stopped and restarted.
+
+### Actor rules
+
+Use the proposed [v2 probe exchange](protocol.md#probe-cache-exchange).
+The actor owns state and delegates I/O. Daemon workers run fixed probes.
+Callers execute user commands, configured location commands and requests
+that require credentials. A lease controls publication, never exactly-once
+external effects.
+
+- Recheck freshness before reserving one job per identity. Bound queueing,
+  execution and publication by one deadline. Reap cancelled workers before
+  releasing capacity. Keep Git and history admission independent.
+- Accept one completion matching connection, incarnation, epoch, namespace,
+  schema, identity, generation, token and deadline. Invalidate pending work
+  on clear, eviction, disconnect or expiry. Drop late failures as well as
+  successes. Notify subscribers only on visible changes and resync on gaps.
+- Start with a **32 MiB total budget** including keys, payloads, queues,
+  reservations, retries and metadata. It takes precedence over independent
+  ceilings of 1,024 commands, 64 observations, 64 locations and 32 health
+  results. Evict inactive least-recently-used entries first. Start with four
+  daemon workers, 32 pending jobs and four leases per connection. Reject
+  admission when full. Measure these proposed limits under load.
+
+## Release gates
+
+- **Protocol.** Keep v1 unchanged. Start v2 with small, bounded values and
+  distinguish permanent oversize from temporary contention. Defer chunking.
+  Measure encoded payload sizes and final rendered sizes before migrating
+  commands. Preserve the existing 256 KiB runner limit. A 4 KiB transport
+  allowance must never silently become the command limit. Keep affected
+  namespaces on disk until a compatible transport or an explicitly versioned
+  size policy is approved. Test escaping and the 128 KiB prompt budget.
+- **Operations.** Confirm standalone weather packaging, offline behavior,
+  the stale-age limit and failure policy before cutover. Doctor reports
+  counts, age, owner and rejection reasons. Test redaction with sentinel
+  secrets. Measure cold and warm latency and actual probe counts.
+- **Evidence.** Run deterministic two-client tests for contention, late
+  results, expiry, eviction, clear and restart. Add actor model and
+  integration regressions under [tests/tla](../tests/tla/README.md).
+  Run cross-version tests, Linux and macOS fixtures, shell PTYs and the
+  release stress harness before changing ownership.
