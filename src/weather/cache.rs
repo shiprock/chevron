@@ -136,18 +136,19 @@ pub fn default_path() -> PathBuf {
 /// parsed — the caller should treat that as a cache miss, not an error.
 #[must_use]
 pub fn read(path: &Path) -> Option<Entry> {
-    let contents = std::fs::read_to_string(path).ok()?;
+    let contents = crate::file_io::read_owned(path, 16 * 1024 * 1024).ok()?;
     serde_json::from_str(&contents).ok()
 }
 
-/// Write the cache atomically-ish: create parent dirs first, then write.
+/// Publish a complete cache file with one rename.
 /// Errors are non-fatal — caller ignores.
 pub fn write(path: &Path, entry: &Entry) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     let json = serde_json::to_string(entry).map_err(|e| format!("serialize: {e}"))?;
-    std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+    crate::file_io::publish(path, json.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(())
 }
 

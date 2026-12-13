@@ -1,7 +1,5 @@
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -101,15 +99,6 @@ fn age(meta: &std::fs::Metadata, now: SystemTime) -> Duration {
         .unwrap_or(Duration::MAX)
 }
 
-// Never open an existing entry for writing, including the prune marker.
-// Publish a complete private file in one rename, even with concurrent prompts.
-fn publish(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    temp.write_all(bytes)?;
-    temp.persist(path)?;
-    Ok(())
-}
-
 fn get_cached_output_in(
     dir: Option<&Path>,
     command: &str,
@@ -126,19 +115,10 @@ fn get_cached_output_in(
     let ttl = Duration::from_secs(cache_secs);
 
     // Check cache freshness
-    let mut contents = String::new();
-    if let Ok(file) = std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
+    if let Ok(file) = crate::file_io::open_owned(&path)
         && let Ok(meta) = file.metadata()
-        && meta.is_file()
         && age(&meta, SystemTime::now()) < ttl
-        && file
-            .take(MAX_OUTPUT_BYTES as u64 + 1)
-            .read_to_string(&mut contents)
-            .is_ok()
-        && contents.len() <= MAX_OUTPUT_BYTES
+        && let Ok(contents) = crate::file_io::text(file, MAX_OUTPUT_BYTES as u64)
     {
         let trimmed = contents.trim().to_string();
         if !trimmed.is_empty() {
@@ -150,7 +130,7 @@ fn get_cached_output_in(
     let output = run_in_with_timeout(command, timeout, cwd)?;
 
     // Write to cache (best-effort)
-    if publish(dir, &path, output.as_bytes()).is_ok() {
+    if crate::file_io::publish(&path, output.as_bytes()).is_ok() {
         prune(dir, ttl);
     }
 
@@ -174,7 +154,7 @@ fn prune(dir: &Path, ttl: Duration) {
         return;
     }
     // Claim the interval before scanning so concurrent prompts skip it.
-    if publish(dir, &marker, b"").is_err() {
+    if crate::file_io::publish(&marker, b"").is_err() {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {

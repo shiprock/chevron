@@ -29,6 +29,7 @@ pub mod daemon;
 pub mod doctor;
 #[cfg(feature = "daemon")]
 pub mod event;
+pub(crate) mod file_io;
 pub mod health;
 #[cfg(feature = "daemon")]
 pub mod history;

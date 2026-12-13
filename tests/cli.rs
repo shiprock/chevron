@@ -45,6 +45,37 @@ fn init_repo(dir: &std::path::Path) {
 }
 
 #[test]
+fn config_and_kubeconfig_do_not_wait_for_pipe_writers() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let pipe = root.join("pipe");
+    let link = root.join("link");
+    let cfg = root.join("config.toml");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::os::unix::fs::symlink(&pipe, &link).unwrap();
+    std::fs::write(&cfg, "[segments]\norder=['k8s','character']").unwrap();
+    for config in [&cfg, &pipe, &link] {
+        assert_cmd::Command::from_std(cmd())
+            .args(["prompt", "20", "0", "0", "0"])
+            .current_dir(root)
+            .env("HOME", root)
+            .env("PWD", root)
+            .env("CHEVRON_CONFIG", config)
+            .env("KUBECONFIG", &link)
+            .timeout(std::time::Duration::from_secs(5))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(" $ "));
+    }
+}
+
+#[test]
 fn version_segments_skip_named_pipes() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
@@ -992,7 +1023,8 @@ fn config_is_never_loaded_from_the_working_directory() {
         String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
     };
     for env in [
-        &[("XDG_CONFIG_HOME", Some(""))][..],
+        &[("CHEVRON_CONFIG", Some("chevron/config.toml"))][..],
+        &[("XDG_CONFIG_HOME", Some(""))],
         &[("XDG_CONFIG_HOME", Some(".config"))],
         &[("XDG_CONFIG_HOME", Some("")), ("HOME", None)],
         &[("HOME", None)],

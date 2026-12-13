@@ -580,7 +580,8 @@ fn check_starship(home: &str) -> Check {
     if !path.exists() {
         return Check::info("starship", "starship", "not configured");
     }
-    let contents = std::fs::read_to_string(&path).unwrap_or_default();
+    let contents =
+        crate::file_io::read_text(&path, crate::file_io::CONFIG_LIMIT).unwrap_or_default();
     let pretty = friendly_path(&path, home);
     if contents.contains("chevron") {
         Check::ok(
@@ -604,7 +605,8 @@ fn check_tmux(home: &str) -> Check {
         if !p.exists() {
             continue;
         }
-        let contents = std::fs::read_to_string(&p).unwrap_or_default();
+        let contents =
+            crate::file_io::read_text(&p, crate::file_io::CONFIG_LIMIT).unwrap_or_default();
         let pretty = friendly_path(&p, home);
         if contents.contains("chevron tmux-title") {
             return Check::ok("tmux", "tmux", format!("{pretty} uses chevron tmux-title"));

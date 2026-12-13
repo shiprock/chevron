@@ -187,7 +187,7 @@ impl Config {
         let Some(path) = config_path() else {
             return Self::default();
         };
-        let Ok(contents) = std::fs::read_to_string(&path) else {
+        let Ok(contents) = crate::file_io::read_text(&path, crate::file_io::CONFIG_LIMIT) else {
             return Self::default();
         };
         match toml::from_str(&contents) {
@@ -217,8 +217,8 @@ impl Config {
 /// whatever directory the shell stood in supply the config, and with it
 /// a `custom_command` to run on the next prompt.
 pub(crate) fn config_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("CHEVRON_CONFIG") {
-        return Some(PathBuf::from(path));
+    if let Some(path) = env_dir("CHEVRON_CONFIG") {
+        return Some(path);
     }
     let base = env_dir("XDG_CONFIG_HOME").or_else(|| Some(env_dir("HOME")?.join(".config")))?;
     Some(base.join("chevron").join("config.toml"))

@@ -20,13 +20,14 @@ fn cache_dir() -> Option<PathBuf> {
 /// Read the cached value for `key` if it exists and is younger than `ttl`.
 pub fn read(key: &str, ttl: Duration) -> Option<String> {
     let path = cache_dir()?.join(key);
-    let meta = fs::metadata(&path).ok()?;
+    let file = crate::file_io::open_owned(&path).ok()?;
+    let meta = file.metadata().ok()?;
     let mtime = meta.modified().ok()?;
     let age = SystemTime::now().duration_since(mtime).ok()?;
     if age > ttl {
         return None;
     }
-    fs::read_to_string(&path).ok()
+    crate::file_io::text(file, 1024 * 1024).ok()
 }
 
 /// Write `value` to the cache under `key`. Best-effort; failures are silent.
@@ -37,7 +38,7 @@ pub fn write(key: &str, value: &str) {
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let _ = fs::write(dir.join(key), value);
+    let _ = crate::file_io::publish(&dir.join(key), value.as_bytes());
 }
 
 #[cfg(test)]

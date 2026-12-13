@@ -918,7 +918,7 @@ struct GitWatch {
 
 impl GitWatch {
     fn new(git_dir: &Path) -> Self {
-        let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        let common_dir = crate::file_io::read_text(git_dir.join("commondir"), 64 * 1024)
             .ok()
             .and_then(|path| {
                 git_dir

@@ -1,5 +1,4 @@
 use std::fmt::Write;
-use std::path::PathBuf;
 
 use crate::color::{arrow, fg};
 use crate::segments::prompt::PromptContext;
@@ -38,27 +37,28 @@ impl Segment for K8sSegment {
     }
 }
 
-fn kubeconfig_path() -> PathBuf {
-    if let Ok(val) = std::env::var("KUBECONFIG") {
-        // KUBECONFIG can be colon-separated; use the first entry
-        let first = val.split(':').next().unwrap_or(&val);
-        return PathBuf::from(first);
-    }
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".kube").join("config")
+#[derive(serde::Deserialize)]
+struct KubeConfig {
+    #[serde(rename = "current-context")]
+    current_context: Option<String>,
+}
+
+fn context_in(path: &std::path::Path) -> Option<String> {
+    let contents = crate::file_io::read_text(path, 4 * 1024 * 1024).ok()?;
+    serde_yaml_ng::from_str::<KubeConfig>(&contents)
+        .ok()?
+        .current_context
+        .filter(|name| !name.is_empty())
 }
 
 fn read_kube_context() -> Option<String> {
-    let contents = std::fs::read_to_string(kubeconfig_path()).ok()?;
-    for line in contents.lines() {
-        if let Some(ctx) = line.trim().strip_prefix("current-context:") {
-            let ctx = ctx.trim().trim_matches('"');
-            if !ctx.is_empty() {
-                return Some(ctx.to_string());
-            }
-        }
+    if let Some(paths) = std::env::var_os("KUBECONFIG").filter(|v| !v.is_empty()) {
+        // The first file to define the context wins. Ignore empty filenames.
+        return std::env::split_paths(&paths)
+            .filter(|path| !path.as_os_str().is_empty())
+            .find_map(|path| context_in(&path));
     }
-    None
+    context_in(&crate::config::env_dir("HOME")?.join(".kube/config"))
 }
 
 #[cfg(test)]
@@ -107,6 +107,22 @@ mod tests {
             read_kube_context().unwrap(),
             "arn:aws:eks:us-east-1:123:cluster/prod"
         );
+        unsafe { std::env::remove_var("KUBECONFIG") };
+    }
+
+    #[test]
+    #[serial]
+    fn merges_contexts_in_order_and_decodes_yaml() {
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("one");
+        let second = tmp.path().join("two");
+        std::fs::write(&first, "extension:\n  current-context: ignored\n").unwrap();
+        std::fs::write(&second, "current-context: 'qa #1' # comment\n").unwrap();
+        let paths = std::env::join_paths([std::path::Path::new(""), &first, &second]).unwrap();
+        unsafe { std::env::set_var("KUBECONFIG", paths) };
+        assert_eq!(read_kube_context().as_deref(), Some("qa #1"));
+        std::fs::write(&first, "current-context: prod\n").unwrap();
+        assert_eq!(read_kube_context().as_deref(), Some("prod"));
         unsafe { std::env::remove_var("KUBECONFIG") };
     }
 

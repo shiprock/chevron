@@ -70,7 +70,7 @@ pub(super) fn section() -> Vec<Check> {
 }
 
 fn load_shell_config(path: &Path) -> (ShellConfig, Check) {
-    match std::fs::read_to_string(path) {
+    match crate::file_io::read_text(path, crate::file_io::CONFIG_LIMIT) {
         Ok(text) => match toml::from_str::<Config>(&text) {
             Ok(config) => (
                 config.shell,

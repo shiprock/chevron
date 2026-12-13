@@ -713,13 +713,9 @@ fn output_path_for(outputs_dir: &Path, id: &str) -> PathBuf {
 /// over the scan cap.
 fn output_contains(outputs_dir: &Path, id: &str, pattern: &str) -> bool {
     let path = output_path_for(outputs_dir, id);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return false;
-    };
-    if meta.len() > MAX_GREP_OUTPUT_SCAN_BYTES {
-        return false;
-    }
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = crate::file_io::open_owned(&path)
+        .and_then(|file| crate::file_io::bytes(file, MAX_GREP_OUTPUT_SCAN_BYTES))
+    else {
         return false;
     };
     // Strip ANSI escapes so colored "error" still matches a plain
@@ -736,8 +732,8 @@ fn output_contains(outputs_dir: &Path, id: &str, pattern: &str) -> bool {
 /// capture, 2 on I/O error.
 fn show_output(id: &str) -> i32 {
     let path = output_path_for(&paths::outputs_dir(), id);
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
+    let mut file = match crate::file_io::open_owned(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!(
                 "chevron history: no captured output for {id} (never captured, or removed by retention)"
@@ -750,9 +746,9 @@ fn show_output(id: &str) -> i32 {
         }
     };
     let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(&bytes)
-        .and_then(|()| stdout.flush())
+    // Stream large captures rather than allocating their entire contents.
+    std::io::copy(&mut file, &mut stdout)
+        .and_then(|_| stdout.flush())
         .map_or_else(|error| output_error(&error), |()| 0)
 }
 

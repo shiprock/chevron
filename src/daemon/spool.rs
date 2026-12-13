@@ -33,6 +33,8 @@ use super::{paths, proto};
 
 /// Combined cap on queued requests and reserved ends.
 const SPOOL_CAP: usize = 1024;
+// Spooling also handles requests larger than the live socket frame.
+const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
 const ENTRY_EXT: &str = "req";
 const SLOT_EXT: &str = "slot";
 const RESERVATION_LEASE: Duration = Duration::from_hours(24 * 7);
@@ -67,7 +69,7 @@ fn spool_event_in(dir: &Path, req: &proto::Request, cap: usize, now: SystemTime)
     };
     let slot = reservation_path(dir, id);
     let marker = format!("{MARKER_PREFIX}{id}");
-    let extra_reservation = match fs::read_to_string(&slot) {
+    let extra_reservation = match crate::file_io::read_owned(&slot, RECORD_LIMIT) {
         Ok(content) if content == marker => {
             if kind == "finish" {
                 return write_event(dir, &slot, req).is_ok();
@@ -140,6 +142,9 @@ fn reservation_path(dir: &Path, id: &str) -> PathBuf {
 fn write_event(dir: &Path, path: &Path, req: &proto::Request) -> io::Result<()> {
     let mut line = proto::encode_request(req);
     line.push('\n');
+    if line.len() as u64 > RECORD_LIMIT {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     write_record(dir, path, &line)
 }
 
@@ -181,7 +186,7 @@ fn expire_reservation(path: &Path, now: SystemTime) -> bool {
     if !is_reservation_path(path) || !lease_elapsed(path, now) {
         return false;
     }
-    fs::read_to_string(path)
+    crate::file_io::read_owned(path, RECORD_LIMIT)
         .is_ok_and(|content| is_reservation(path, &content) && fs::remove_file(path).is_ok())
 }
 
@@ -195,7 +200,8 @@ fn release_reservation_in(dir: &Path, id: &str) {
     let path = reservation_path(dir, id);
     if path.is_file()
         && let Ok(_writer) = lock_writers(dir)
-        && fs::read_to_string(&path).is_ok_and(|content| content == format!("{MARKER_PREFIX}{id}"))
+        && crate::file_io::read_owned(&path, RECORD_LIMIT)
+            .is_ok_and(|content| content == format!("{MARKER_PREFIX}{id}"))
     {
         let _ = fs::remove_file(path);
     }
@@ -221,7 +227,7 @@ pub fn ingest_from(dir: &Path, state_tx: &Sender<StateMsg>, intake: &Intake) -> 
     let mut sent = 0;
     let now = SystemTime::now();
     for path in entries(dir) {
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Ok(content) = crate::file_io::read_owned(&path, RECORD_LIMIT) else {
             continue;
         };
         if is_reservation(&path, &content) {

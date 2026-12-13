@@ -372,7 +372,7 @@ fn get_ip_addr() -> String {
 
 #[cfg(target_os = "linux")]
 fn get_ncores() -> u32 {
-    std::fs::read_to_string("/proc/cpuinfo")
+    crate::file_io::read_text("/proc/cpuinfo", 16 * 1024 * 1024)
         .ok()
         .map_or(1, |s| {
             #[allow(clippy::cast_possible_truncation)]
@@ -383,7 +383,7 @@ fn get_ncores() -> u32 {
 
 #[cfg(target_os = "linux")]
 fn get_load_avg(index: usize) -> f64 {
-    std::fs::read_to_string("/proc/loadavg")
+    crate::file_io::read_text("/proc/loadavg", 4096)
         .ok()
         .and_then(|s| s.split_whitespace().nth(index).and_then(|v| v.parse().ok()))
         .unwrap_or(0.0)
@@ -415,7 +415,7 @@ fn get_mem_compressed() -> u64 {
 
 #[cfg(target_os = "linux")]
 fn parse_meminfo_kb(key: &str) -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
+    crate::file_io::read_text("/proc/meminfo", 64 * 1024)
         .ok()
         .and_then(|s| {
             s.lines()
@@ -455,7 +455,7 @@ fn get_disk_used() -> u64 {
 
 #[cfg(target_os = "linux")]
 fn get_uptime_secs() -> u64 {
-    std::fs::read_to_string("/proc/uptime")
+    crate::file_io::read_text("/proc/uptime", 4096)
         .ok()
         .and_then(|s| {
             s.split_whitespace()

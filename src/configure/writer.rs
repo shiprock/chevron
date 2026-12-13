@@ -14,7 +14,7 @@ pub struct WriteResult {
 
 /// Write `contents` to `path`. If `path` already exists, copy it to
 /// `<path>.bak` first (overwriting any prior .bak). The write itself is
-/// atomic: contents go to `<path>.tmp` and are renamed into place.
+/// atomic: publish a private temporary file in the same directory.
 pub fn write_with_backup(path: &Path, contents: &str) -> io::Result<WriteResult> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -22,16 +22,14 @@ pub fn write_with_backup(path: &Path, contents: &str) -> io::Result<WriteResult>
 
     let backed_up = if path.exists() {
         let bak = backup_path(path);
-        std::fs::copy(path, &bak)?;
+        let original = crate::file_io::read_bytes(path, crate::file_io::CONFIG_LIMIT)?;
+        crate::file_io::publish(&bak, &original)?;
         Some(bak)
     } else {
         None
     };
 
-    // Write atomic: tmp + rename.
-    let tmp = tmp_path(path);
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)?;
+    crate::file_io::publish(path, contents.as_bytes())?;
 
     Ok(WriteResult {
         backed_up,
@@ -47,15 +45,6 @@ fn backup_path(path: &Path) -> PathBuf {
         .map(std::ffi::OsStr::to_os_string)
         .unwrap_or_default();
     name.push(".bak");
-    path.with_file_name(name)
-}
-
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(std::ffi::OsStr::to_os_string)
-        .unwrap_or_default();
-    name.push(".tmp");
     path.with_file_name(name)
 }
 
@@ -119,8 +108,12 @@ mod tests {
     }
 
     #[test]
-    fn tmp_path_appends_dot_tmp() {
-        let p = Path::new("/tmp/config.toml");
-        assert_eq!(tmp_path(p), PathBuf::from("/tmp/config.toml.tmp"));
+    fn refuses_oversized_backup_without_overwriting_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let size = crate::file_io::CONFIG_LIMIT + 1;
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        assert!(write_with_backup(&path, "replacement").is_err());
+        assert_eq!(path.metadata().unwrap().len(), size);
     }
 }

@@ -151,7 +151,7 @@ impl Claim {
         let _ = lock.set_modified(now);
         let pid_path = paths::pid_path();
         if read_pidfile(&pid_path).ok() == Some(std::process::id()) {
-            if let Ok(f) = OpenOptions::new().write(true).open(&pid_path) {
+            if let Ok(f) = crate::file_io::open_owned(&pid_path) {
                 let _ = f.set_modified(now);
             }
         } else {
@@ -452,7 +452,7 @@ pub(super) fn lock_exclusive(path: &Path, flags: libc::c_int) -> io::Result<File
 /// I/O error opening or reading the file, or `InvalidData` if the file
 /// content isn't a valid `u32`.
 pub fn read_pidfile(path: &Path) -> io::Result<u32> {
-    let s = fs::read_to_string(path)?;
+    let s = crate::file_io::read_owned(path, 128)?;
     s.trim()
         .parse()
         .map_err(|e: std::num::ParseIntError| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -567,10 +567,7 @@ pub fn status() -> i32 {
 
 fn write_pidfile(path: &Path) -> io::Result<()> {
     let pid = std::process::id();
-    let tmp = path.with_extension("pid.tmp");
-    fs::write(&tmp, pid.to_string())?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::file_io::publish(path, pid.to_string().as_bytes())
 }
 
 #[cfg(test)]

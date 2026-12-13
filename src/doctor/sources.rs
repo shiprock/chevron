@@ -1,7 +1,6 @@
 //! Bounded static discovery, never shell evaluation. Module files are evidence
 //! of configuration, not proof that a conditional/custom loader executed them.
 use std::collections::{HashSet, VecDeque};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::ShellTarget;
@@ -67,18 +66,9 @@ pub(super) fn files(home: &str, target: ShellTarget) -> Vec<(PathBuf, String)> {
         if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
+        let Ok(contents) = crate::file_io::read_text(&path, MAX_FILE_BYTES) else {
             continue;
         };
-        let mut contents = String::new();
-        if file
-            .take(MAX_FILE_BYTES + 1)
-            .read_to_string(&mut contents)
-            .is_err()
-            || contents.len() as u64 > MAX_FILE_BYTES
-        {
-            continue;
-        }
         for line in active_lines(&contents) {
             if let Some(source) = source_path(line, home) {
                 queue.push_back((source, depth + 1));

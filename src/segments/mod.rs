@@ -21,23 +21,8 @@ pub mod venv;
 
 use std::path::{Path, PathBuf};
 
-/// Version files may be symlinks. Check the opened descriptor so a
-/// replacement between lookup and open cannot block the foreground prompt.
 fn read_version_file(path: &Path) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    const LIMIT: u64 = 64 * 1024;
-    let file = std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
-    (text.len() as u64 <= LIMIT).then_some(text)
+    crate::file_io::read_text(path, 64 * 1024).ok()
 }
 
 /// Walk up from `start` looking for `filename`. Returns the path to the file

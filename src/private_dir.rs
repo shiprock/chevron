@@ -148,7 +148,7 @@ fn open_owned(path: &Path, uid: u32) -> Result<(File, u32), Refusal> {
     Ok((handle, meta.mode() & 0o7777))
 }
 
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     // SAFETY: geteuid() has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
