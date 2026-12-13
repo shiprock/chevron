@@ -11,10 +11,12 @@
 //! [`ChildGuard::spawn_group`] puts the child in a new process group and
 //! kills the whole group on drop.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::ops::{Deref, DerefMut};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// A spawned child that is killed and reaped on drop unless it was
 /// already waited for.
@@ -127,78 +129,203 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Collect nonempty, trimmed UTF-8 from a successful shell command.
-/// The deadline covers both the shell and all writers to its stdout.
+pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    let fd = fd.as_raw_fd();
+    // SAFETY: fcntl on a descriptor the caller owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Direct argv execution for finite probes. Callers decide which statuses
+/// and output encodings are meaningful. Each stream has its own byte limit.
+pub(crate) fn output(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    run(command, timeout, limit, &[])
+}
+
+/// Shell syntax is only for explicitly configured shell commands.
 pub(crate) fn shell_output(
     command: &str,
     cwd: Option<&std::path::Path>,
-    timeout: std::time::Duration,
+    timeout: Duration,
     max_bytes: usize,
 ) -> Option<String> {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    let start = Instant::now();
-    // The shell leads a new process group. Until the shell is reaped, its
-    // pid reserves the group id, so dropping the guard on any incomplete
-    // path kills the shell and every descendant, including a background
-    // writer that would otherwise outlive a failed command.
     let mut shell = Command::new("sh");
     shell
         .args(["-c", command])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if let Some(dir) = cwd {
         shell.current_dir(dir);
     }
-    let mut child = ChildGuard::spawn_group(&mut shell).ok()?;
-    let mut stdout = child.stdout.take()?;
-    let fd = stdout.as_raw_fd();
-    // SAFETY: fd is owned by the live ChildStdout; fcntl does not retain it.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: the same owned descriptor remains open throughout this call.
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    let result = run(&mut shell, timeout, max_bytes, &[]).ok()?;
+    if !result.status.success() {
         return None;
     }
-    let mut output = Vec::new();
-    let mut eof = false;
-    loop {
-        // Check even while a producer continuously writes to the pipe.
-        if start.elapsed() >= timeout {
-            return None;
-        }
-        let mut chunk = [0_u8; 8192];
-        match stdout.read(&mut chunk) {
-            Ok(0) => eof = true,
-            Ok(n) => {
-                if output.len() + n > max_bytes {
-                    return None;
-                }
-                output.extend_from_slice(&chunk[..n]);
-                continue;
+    let text = String::from_utf8(result.stdout).ok()?.trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// A renderer needs the real terminal as stdout for capability detection.
+#[cfg(feature = "banner")]
+pub(crate) fn render(
+    command: &mut Command,
+    input: &[u8],
+    timeout: Duration,
+) -> io::Result<ExitStatus> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    run(command, timeout, 0, input).map(|result| result.status)
+}
+
+// Take one chunk at a time so a continuously writable pipe cannot
+// starve the other descriptors or prevent the deadline check.
+fn drain(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
+    let Some(reader) = pipe else { return Ok(false) };
+    let mut chunk = [0; 8192];
+    match reader.read(&mut chunk) {
+        Ok(0) => *pipe = None,
+        Ok(n) => {
+            if n > limit.saturating_sub(buf.len()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "command output exceeds limit",
+                ));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            buf.extend_from_slice(&chunk[..n]);
         }
-        // Reap only once no descendant holds the pipe open, so an
-        // incomplete command still finds the shell's group to kill.
-        if eof && let Some(status) = child.try_wait().ok()? {
-            if !status.success() {
-                return None;
-            }
-            let text = String::from_utf8(output).ok()?.trim().to_owned();
-            return (!text.is_empty()).then_some(text);
-        }
-        std::thread::sleep(Duration::from_millis(5).min(timeout.saturating_sub(start.elapsed())));
+        Err(e) if retryable(&e) => return Ok(false),
+        Err(e) => return Err(e),
     }
+    Ok(true)
+}
+
+fn retryable(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+fn run(
+    command: &mut Command,
+    timeout: Duration,
+    limit: usize,
+    mut input: &[u8],
+) -> io::Result<Output> {
+    let start = Instant::now();
+    let mut child = ChildGuard::spawn_group(command)?;
+    let mut stdin = child.stdin.take();
+    let mut out = child.stdout.take();
+    let mut err = child.stderr.take();
+    for fd in [
+        stdin.as_ref().map(AsFd::as_fd),
+        out.as_ref().map(AsFd::as_fd),
+        err.as_ref().map(AsFd::as_fd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        set_nonblocking(fd)?;
+    }
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    while start.elapsed() < timeout {
+        let mut progressed = drain(&mut out, &mut stdout, limit)?;
+        progressed |= drain(&mut err, &mut stderr, limit)?;
+        if let Some(writer) = stdin.as_mut() {
+            if !input.is_empty() {
+                match writer.write(input) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => {
+                        input = &input[n..];
+                        progressed = true;
+                    }
+                    Err(e) if retryable(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if input.is_empty() {
+                stdin = None;
+            }
+        }
+        // Keep the leader unreaped until the last writer closes. Its PID
+        // reserves the group ID for ChildGuard cleanup on every error.
+        if stdin.is_none()
+            && out.is_none()
+            && err.is_none()
+            && let Some(status) = child.try_wait()?
+        {
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if !progressed {
+            std::thread::sleep(
+                Duration::from_millis(5).min(timeout.saturating_sub(start.elapsed())),
+            );
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_drains_both_pipes_and_preserves_status() {
+        let result = output(
+            Command::new("sh").args([
+                "-c",
+                "head -c 100000 /dev/zero >&2; head -c 100000 /dev/zero; exit 8",
+            ]),
+            Duration::from_secs(5),
+            100_000,
+        )
+        .unwrap();
+        assert_eq!(result.status.code(), Some(8));
+        assert_eq!(result.stdout.len(), 100_000);
+        assert_eq!(result.stderr.len(), 100_000);
+    }
+
+    #[test]
+    fn probe_limits_include_stderr_and_descendants() {
+        let result = output(
+            Command::new("sh").args(["-c", "printf oversize >&2"]),
+            Duration::from_secs(2),
+            3,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let result = output(
+            Command::new("sh").args(["-c", "sleep 3 >/dev/null & exit 0"]),
+            Duration::from_millis(100),
+            128,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(feature = "banner")]
+    #[test]
+    fn renderer_cannot_block_on_an_unread_input_pipe() {
+        let result = render(
+            Command::new("sleep").arg("3"),
+            &vec![1; 1024 * 1024],
+            Duration::from_millis(100),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
 
     /// Whether `pid` still names a process (running or a zombie).
     fn exists(pid: u32) -> bool {

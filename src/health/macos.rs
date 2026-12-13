@@ -6,6 +6,10 @@ use crate::config::Thresholds;
 use super::cache;
 use super::check::Check;
 
+fn probe(command: &mut Command, seconds: u64) -> std::io::Result<std::process::Output> {
+    crate::process::output(command, Duration::from_secs(seconds), 512 * 1024)
+}
+
 // ── CPU temperature ─────────────────────────────────────────────────────────
 
 /// Parse the leading number from `osx-cpu-temp` output (e.g. "56.3°C\n" → 56.3).
@@ -22,7 +26,7 @@ fn parse_cpu_temp(raw: &str) -> Option<f64> {
 }
 
 pub fn cpu_temp(thresh: &Thresholds) -> Check {
-    let Ok(output) = Command::new("osx-cpu-temp").output() else {
+    let Ok(output) = probe(&mut Command::new("osx-cpu-temp"), 2) else {
         return Check::unknown("cpu_temp", "CPU Temperature", "N/A (install osx-cpu-temp)");
     };
     if !output.status.success() {
@@ -71,7 +75,7 @@ pub fn disk_health() -> Check {
     let status = if let Some(cached) = cache::read(KEY, TTL) {
         cached
     } else {
-        let Ok(output) = Command::new("diskutil").args(["info", "disk0"]).output() else {
+        let Ok(output) = probe(Command::new("diskutil").args(["info", "disk0"]), 5) else {
             return Check::unknown("disk_health", "Disk Health", "N/A");
         };
         let text = String::from_utf8_lossy(&output.stdout);
@@ -117,10 +121,10 @@ fn parse_firewall_state(raw: &str) -> FirewallState {
 }
 
 pub fn firewall() -> Check {
-    let Ok(output) = Command::new("/usr/libexec/ApplicationFirewall/socketfilterfw")
-        .arg("--getglobalstate")
-        .output()
-    else {
+    let Ok(output) = probe(
+        Command::new("/usr/libexec/ApplicationFirewall/socketfilterfw").arg("--getglobalstate"),
+        2,
+    ) else {
         return Check::unknown("firewall", "Firewall", "N/A");
     };
     let text = String::from_utf8_lossy(&output.stdout);
@@ -170,7 +174,7 @@ pub fn software_updates() -> Check {
     let combined = if let Some(cached) = cache::read(KEY, TTL) {
         cached
     } else {
-        let Ok(out) = Command::new("softwareupdate").arg("-l").output() else {
+        let Ok(out) = probe(Command::new("softwareupdate").arg("-l"), 30) else {
             return Check::unknown("software_updates", "Software Updates", "N/A");
         };
         let combined = format!(

@@ -1,5 +1,6 @@
 use std::fmt::Write;
 use std::process::Command;
+use std::time::Duration;
 
 use git2::Repository;
 
@@ -103,10 +104,11 @@ fn render_drift(repo: &Repository, out: &mut String) {
         return;
     }
 
-    let Ok(branch_oid) = repo.revparse_single(&branch).map(|o| o.id()) else {
+    // A shorthand can resolve to a tag. Compare the actual HEAD and local ref.
+    let Ok(branch_oid) = repo.refname_to_id("HEAD") else {
         return;
     };
-    let Ok(main_oid) = repo.revparse_single(&main).map(|o| o.id()) else {
+    let Ok(main_oid) = repo.refname_to_id(&format!("refs/heads/{main}")) else {
         return;
     };
 
@@ -135,32 +137,28 @@ fn render_drift(repo: &Repository, out: &mut String) {
 }
 
 fn render_open_prs(out: &mut String) {
-    // Use --jq to format each PR as: number\ttitle\tbranch\tci_state
-    // ci_state is one of: passing, running, failing, unknown
+    // Keep the TSV shape and let Rust aggregate check runs and legacy
+    // commit statuses. A completed run has a conclusion, queued runs do not.
     let jq = concat!(
         ".[] | [(.number | tostring), .title, .headRefName, ",
-        "(if (.statusCheckRollup // [] | length) == 0 then \"unknown\" ",
-        "elif (.statusCheckRollup | all(.conclusion == \"SUCCESS\")) then \"passing\" ",
-        "elif (.statusCheckRollup | any(.status == \"IN_PROGRESS\")) then \"running\" ",
-        "else \"failing\" end)] | @tsv",
+        "([.statusCheckRollup[]? | (if (.conclusion // \"\") != \"\" then .conclusion ",
+        "else (.state // .status // \"UNKNOWN\") end)] | join(\",\"))] | @tsv",
     );
 
-    let result = Command::new("gh")
-        .args([
-            "pr",
-            "list",
-            "--author",
-            "@me",
-            "--state",
-            "open",
-            "--limit",
-            "10",
-            "--json",
-            "number,title,headRefName,statusCheckRollup",
-            "--jq",
-            jq,
-        ])
-        .output();
+    let result = gh(&[
+        "pr",
+        "list",
+        "--author",
+        "@me",
+        "--state",
+        "open",
+        "--limit",
+        "10",
+        "--json",
+        "number,title,headRefName,statusCheckRollup",
+        "--jq",
+        jq,
+    ]);
 
     let Ok(output) = result else { return };
     if !output.status.success() {
@@ -178,9 +176,9 @@ fn render_open_prs(out: &mut String) {
         if parts.len() < 4 {
             continue;
         }
-        let (number, title, branch, ci_state) = (parts[0], parts[1], parts[2], parts[3]);
+        let (number, title, branch, states) = (parts[0], parts[1], parts[2], parts[3]);
 
-        let ci = match ci_state {
+        let ci = match ci_state(states) {
             "passing" => " [\x1b[32mpassing\x1b[0m]",
             "running" => " [\x1b[33mrunning\x1b[0m]",
             "failing" => " [\x1b[31mfailing\x1b[0m]",
@@ -193,16 +191,14 @@ fn render_open_prs(out: &mut String) {
 }
 
 fn render_ci_status(out: &mut String) {
-    let result = Command::new("gh")
-        .args([
-            "pr",
-            "checks",
-            "--json",
-            "name,bucket",
-            "--jq",
-            ".[] | [.name, .bucket] | @tsv",
-        ])
-        .output();
+    let result = gh(&[
+        "pr",
+        "checks",
+        "--json",
+        "name,bucket",
+        "--jq",
+        ".[] | [.name, .bucket] | @tsv",
+    ]);
 
     let Ok(output) = result else { return };
     if !output.status.success() {
@@ -232,13 +228,33 @@ fn render_ci_status(out: &mut String) {
     let _ = writeln!(out);
 }
 
+fn ci_state(states: &str) -> &'static str {
+    let mut result = "passing";
+    for state in states.split(',') {
+        match state {
+            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE" | "STALE" => return "failing",
+            "QUEUED" | "REQUESTED" | "PENDING" | "WAITING" | "EXPECTED" | "IN_PROGRESS" => {
+                result = "running";
+            }
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            _ if result != "running" => result = "unknown",
+            _ => {}
+        }
+    }
+    result
+}
+
+fn gh(args: &[&str]) -> std::io::Result<std::process::Output> {
+    crate::process::output(
+        Command::new("gh").args(args),
+        Duration::from_secs(5),
+        1024 * 1024,
+    )
+}
+
 fn has_gh() -> bool {
-    Command::new("gh")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    gh(&["--version"]).is_ok_and(|output| output.status.success())
 }
 
 fn current_branch(repo: &Repository) -> String {
@@ -314,6 +330,15 @@ mod tests {
     };
     use crate::segments::testutil::init_repo;
     use tempfile::TempDir;
+
+    #[test]
+    fn combines_rollup_states_without_treating_queue_as_failure() {
+        assert_eq!(super::ci_state("SUCCESS"), "passing");
+        assert_eq!(super::ci_state("SUCCESS,NEUTRAL,SKIPPED"), "passing");
+        assert_eq!(super::ci_state("SUCCESS,QUEUED"), "running");
+        assert_eq!(super::ci_state("PENDING,FAILURE"), "failing");
+        assert_eq!(super::ci_state(""), "unknown");
+    }
 
     // --- plural ---
 
@@ -539,6 +564,8 @@ mod tests {
         let head_oid = repo.head().unwrap().target().unwrap();
         let head_commit = repo.find_commit(head_oid).unwrap();
         repo.branch("feature", &head_commit, false).unwrap();
+        repo.tag_lightweight("feature", head_commit.as_object(), false)
+            .unwrap();
         repo.set_head("refs/heads/feature").unwrap();
 
         // Add a commit on the feature branch

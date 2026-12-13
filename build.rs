@@ -18,6 +18,10 @@ fn main() {
     println!("cargo:rustc-env=CHEVRON_BUILD_ID={id}");
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "build metadata runs before the runtime command runner is available"
+)]
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     if !out.status.success() {

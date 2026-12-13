@@ -70,6 +70,14 @@ nix build --no-link
 
 ## Code paths and invariants
 
+- Use `src/file_io.rs` for bounded regular-file reads. Allow symlinked user
+  configuration, and use `open_owned` or `read_owned` for local cache and state
+  entries. Check the opened descriptor and limit reads even when metadata
+  reports a small file.
+- Run finite probes through `process::output` with explicit time and output
+  limits. Keep arguments separate. Reserve `shell_output` for user-configured
+  shell commands. Keep PTYs, daemon startup, and the Git scanner on their
+  dedicated lifecycle paths. Explain any Clippy exception at the call site.
 - [CLI dispatch](src/main.rs) calls the [prompt composer](src/segments/prompt.rs)
   and serves the embedded Zsh, Bash, and fish scripts in [`src/shell.rs`](src/shell.rs).
   [`Cargo.toml`](Cargo.toml) defines feature availability. `daemon` is enabled by

@@ -16,6 +16,7 @@
 //! every mainstream Linux distro).
 
 #![allow(
+    clippy::disallowed_methods, // External fixtures cannot use the private runtime helpers.
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
