@@ -3213,6 +3213,31 @@ fn history_grep_output_skips_rows_with_no_capture() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn history_reports_full_output_device() {
+    let dir = TempDir::new().unwrap();
+    seed_outputs(dir.path());
+    // No newline, so even a buffered write must be checked at flush.
+    std::fs::write(dir.path().join("outputs/b.log"), "partial").unwrap();
+    for args in [["--format", "cmds"], ["--show-output", "b"]] {
+        let output = cmd()
+            .arg("history")
+            .args(args)
+            .env("CHEVRON_STATE_DIR", dir.path())
+            .stdout(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("stdout"));
+    }
+}
+
 #[test]
 fn history_show_output_dumps_captured_bytes() {
     let dir = TempDir::new().unwrap();

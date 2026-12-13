@@ -211,12 +211,22 @@ pub fn run(args: &[String]) -> i32 {
 
     for (idx, row) in ordered.iter().enumerate() {
         let line = format_row(row, idx, &filters.format, use_color, terminal, now_ms);
-        if writeln!(stdout, "{line}").is_err() {
-            // EPIPE — downstream closed (e.g. `| head`); exit cleanly.
-            return 0;
+        if let Err(error) = writeln!(stdout, "{line}") {
+            return output_error(&error);
         }
     }
-    0
+    stdout
+        .flush()
+        .map_or_else(|error| output_error(&error), |()| 0)
+}
+
+fn output_error(error: &std::io::Error) -> i32 {
+    // An early reader exit (e.g. `| head`) is normal.
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        return 0;
+    }
+    eprintln!("chevron history: writing stdout: {error}");
+    2
 }
 
 // ── arg parsing ─────────────────────────────────────────────────────────────
@@ -740,11 +750,10 @@ fn show_output(id: &str) -> i32 {
         }
     };
     let mut stdout = std::io::stdout().lock();
-    if stdout.write_all(&bytes).is_err() {
-        return 0; // EPIPE — downstream closed; not an error.
-    }
-    let _ = stdout.flush();
-    0
+    stdout
+        .write_all(&bytes)
+        .and_then(|()| stdout.flush())
+        .map_or_else(|error| output_error(&error), |()| 0)
 }
 
 /// Strip ANSI control sequences (CSI: `ESC [ … letter`) and OSC
