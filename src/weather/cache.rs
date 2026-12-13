@@ -2,9 +2,9 @@
 //!
 //! The cache file is JSON at `$XDG_CACHE_HOME/chevron/weather.json`, falling back
 //! to `~/.cache/chevron/weather.json`. We store one entry per cache key — a tuple
-//! of (provider, rounded lat, rounded lon, units, render flags) — so callers who
-//! switch between e.g. metric and imperial during a debug session don't thrash,
-//! and two status bars with different render flags don't serve each other's line.
+//! of provider, rounded coordinates, units, render flags and visible location
+//! labels. Two status bars with different display settings can share the
+//! cache without serving each other's rendered lines.
 //! The file remembers auto-resolved locations by source, so a fresh cache
 //! answers without re-running IP geolocation or the same location command.
 //!
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::Options;
+use super::{Options, location::Location};
 
 /// Cache key: stringified so it's a valid JSON object key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -26,15 +26,18 @@ pub struct Key(String);
 
 impl Key {
     #[must_use]
-    pub fn new(provider: &str, lat: f64, lon: f64, opts: &Options) -> Self {
-        // Round to 2 decimal places to collapse neighboring requests and
-        // avoid cache thrash on sub-100m jitter from IP geolocation.
-        // The cached value is the RENDERED line, so everything that
-        // shapes the render belongs in the key.
-        Self(format!(
-            "{provider}:{lat:.2}:{lon:.2}:{}:city={},icon={},nerd={}",
-            opts.units, opts.show_city, opts.show_icon, opts.use_nerd_font
-        ))
+    pub fn new(provider: &str, loc: &Location, opts: &Options) -> Self {
+        // The cached line includes fallback labels from IP geolocation.
+        // Explicit coordinates can match that location without its labels.
+        let mut key = format!(
+            "{provider}:{:.2}:{:.2}:{}:city={},icon={},nerd={}",
+            loc.lat, loc.lon, opts.units, opts.show_city, opts.show_icon, opts.use_nerd_font
+        );
+        if opts.show_city {
+            key.push_str(":labels=");
+            key.push_str(&serde_json::json!([loc.city, loc.country]).to_string());
+        }
+        Self(key)
     }
 
     #[must_use]
@@ -154,18 +157,44 @@ mod tests {
     use serial_test::serial;
     use tempfile::TempDir;
 
+    fn location(lat: f64, lon: f64) -> Location {
+        Location {
+            lat,
+            lon,
+            city: None,
+            country: None,
+        }
+    }
+
+    #[test]
+    fn visible_location_labels_distinguish_rendered_lines() {
+        let mut opts = Options::default();
+        let plain = location(1.0, 2.0);
+        let mut named = plain.clone();
+        named.city = Some("Tacoma".into());
+        let city = Key::new("openmeteo", &named, &opts);
+        assert_ne!(city, Key::new("openmeteo", &plain, &opts));
+        named.country = Some("US".into());
+        assert_ne!(city, Key::new("openmeteo", &named, &opts));
+        opts.show_city = false;
+        assert_eq!(
+            Key::new("openmeteo", &named, &opts),
+            Key::new("openmeteo", &plain, &opts)
+        );
+    }
+
     fn key(provider: &str, lat: f64, lon: f64, units: &str) -> Key {
         let opts = Options {
             units: units.into(),
             ..Options::default()
         };
-        Key::new(provider, lat, lon, &opts)
+        Key::new(provider, &location(lat, lon), &opts)
     }
 
     #[test]
     fn key_differs_by_render_flags() {
         let base = Options::default();
-        let a = Key::new("openmeteo", 1.0, 2.0, &base);
+        let a = Key::new("openmeteo", &location(1.0, 2.0), &base);
         for other in [
             Options {
                 show_city: !base.show_city,
@@ -180,7 +209,7 @@ mod tests {
                 ..Options::default()
             },
         ] {
-            assert_ne!(a, Key::new("openmeteo", 1.0, 2.0, &other));
+            assert_ne!(a, Key::new("openmeteo", &location(1.0, 2.0), &other));
         }
     }
 

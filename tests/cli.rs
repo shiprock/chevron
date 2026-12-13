@@ -772,9 +772,9 @@ fn weather_cache_reuses_only_the_matching_location_command() {
     let mut cache: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
     cache["hits"] = serde_json::json!({
-        "openmeteo:47.25:-122.44:metric:city=true,icon=true,nerd=false":
+        "openmeteo:47.25:-122.44:metric:city=true,icon=true,nerd=false:labels=[null,null]":
             {"fetched_at": now, "rendered": "Tacoma 12C-CACHED"},
-        "openmeteo:47.61:-122.33:metric:city=true,icon=true,nerd=false":
+        "openmeteo:47.61:-122.33:metric:city=true,icon=true,nerd=false:labels=[null,null]":
             {"fetched_at": now, "rendered": "Seattle 13C-CACHED"}
     });
     std::fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();

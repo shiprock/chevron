@@ -108,7 +108,7 @@ fn run_inner(opts: &Options) -> Result<(), String> {
     };
 
     let provider_name = opts.provider.as_str();
-    let key = cache::Key::new(provider_name, loc.lat, loc.lon, opts);
+    let key = cache::Key::new(provider_name, &loc, opts);
 
     // 2. Cache lookup. If fresh, write rendered line and return.
     if let Some(hit) = cached.lookup(&key)
