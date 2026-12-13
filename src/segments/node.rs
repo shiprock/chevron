@@ -65,7 +65,7 @@ fn read_node_version(pwd: &str) -> Option<String> {
 }
 
 fn read_trimmed(path: &std::path::Path) -> Option<String> {
-    let contents = std::fs::read_to_string(path).ok()?;
+    let contents = super::read_version_file(path)?;
     let trimmed = contents.trim().to_string();
     if trimmed.is_empty() {
         None

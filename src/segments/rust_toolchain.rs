@@ -46,28 +46,31 @@ impl Segment for RustToolchainSegment {
 }
 
 fn read_rust_toolchain(pwd: &str) -> Option<String> {
-    // rust-toolchain.toml (modern format, has [toolchain]\nchannel = "...")
-    if let Some(path) = find_ancestor_file(pwd, "rust-toolchain.toml", 5)
-        && let Ok(contents) = std::fs::read_to_string(path)
-        && let Some(channel) = parse_toolchain_toml(&contents)
-    {
-        return Some(channel);
-    }
-
-    // rust-toolchain (legacy format, just the channel name)
-    if let Some(path) = find_ancestor_file(pwd, "rust-toolchain", 5)
-        && let Ok(contents) = std::fs::read_to_string(path)
-    {
-        let trimmed = contents.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('[') {
-            return Some(trimmed.to_string());
-        }
-    }
-
-    // RUSTUP_TOOLCHAIN env var
     std::env::var("RUSTUP_TOOLCHAIN")
         .ok()
         .filter(|v| !v.is_empty())
+        .or_else(|| project_toolchain(pwd))
+}
+
+fn project_toolchain(pwd: &str) -> Option<String> {
+    // Match rustup's nearest-file search. Within one directory the
+    // extensionless name wins and supports both TOML and a plain channel.
+    for dir in std::path::Path::new(pwd).ancestors().take(6) {
+        if let Some(contents) = super::read_version_file(&dir.join("rust-toolchain")) {
+            let line = contents.trim();
+            if !line.is_empty()
+                && !line.contains(char::is_whitespace)
+                && !line.starts_with(['[', '#'])
+            {
+                return Some(line.to_owned());
+            }
+            return parse_toolchain_toml(&contents);
+        }
+        if let Some(contents) = super::read_version_file(&dir.join("rust-toolchain.toml")) {
+            return parse_toolchain_toml(&contents);
+        }
+    }
+    None
 }
 
 /// Extract `channel` from the `[toolchain]` table of a
@@ -122,6 +125,27 @@ mod tests {
     }
 
     #[test]
+    fn nearest_toolchain_file_accepts_toml_without_extension() {
+        let tmp = TempDir::new().unwrap();
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(
+            tmp.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel='stable'",
+        )
+        .unwrap();
+        std::fs::write(
+            nested.join("rust-toolchain"),
+            "[toolchain]\nchannel='nightly'",
+        )
+        .unwrap();
+        assert_eq!(
+            project_toolchain(nested.to_str().unwrap()).as_deref(),
+            Some("nightly")
+        );
+    }
+
+    #[test]
     fn reads_toolchain_toml_file() {
         let tmp = TempDir::new().unwrap();
         std::fs::write(
@@ -130,7 +154,7 @@ mod tests {
         )
         .unwrap();
         let pwd = tmp.path().to_string_lossy().to_string();
-        assert_eq!(read_rust_toolchain(&pwd).unwrap(), "stable");
+        assert_eq!(project_toolchain(&pwd).unwrap(), "stable");
     }
 
     #[test]
@@ -138,11 +162,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("rust-toolchain"), "nightly\n").unwrap();
         let pwd = tmp.path().to_string_lossy().to_string();
-        assert_eq!(read_rust_toolchain(&pwd).unwrap(), "nightly");
+        assert_eq!(project_toolchain(&pwd).unwrap(), "nightly");
     }
 
     #[test]
-    fn toolchain_toml_takes_precedence() {
+    fn extensionless_file_wins_in_same_directory() {
         let tmp = TempDir::new().unwrap();
         std::fs::write(
             tmp.path().join("rust-toolchain.toml"),
@@ -151,7 +175,7 @@ mod tests {
         .unwrap();
         std::fs::write(tmp.path().join("rust-toolchain"), "nightly\n").unwrap();
         let pwd = tmp.path().to_string_lossy().to_string();
-        assert_eq!(read_rust_toolchain(&pwd).unwrap(), "stable");
+        assert_eq!(project_toolchain(&pwd).unwrap(), "nightly");
     }
 
     #[test]
@@ -159,6 +183,7 @@ mod tests {
     fn reads_rustup_toolchain_env() {
         let tmp = TempDir::new().unwrap();
         let pwd = tmp.path().to_string_lossy().to_string();
+        std::fs::write(tmp.path().join("rust-toolchain"), "nightly").unwrap();
         unsafe { std::env::set_var("RUSTUP_TOOLCHAIN", "beta") };
         assert_eq!(read_rust_toolchain(&pwd).unwrap(), "beta");
         unsafe { std::env::remove_var("RUSTUP_TOOLCHAIN") };

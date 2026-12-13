@@ -44,6 +44,50 @@ fn init_repo(dir: &std::path::Path) {
         .unwrap();
 }
 
+#[test]
+fn version_segments_skip_named_pipes() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let config = root.join("config.toml");
+    std::fs::write(
+        &config,
+        r#"[segments]
+order = ["node", "python", "rust_toolchain", "character"]
+"#,
+    )
+    .unwrap();
+    for name in ["Cargo.toml", "package.json", "pyproject.toml"] {
+        std::fs::write(root.join(name), "").unwrap();
+    }
+    for name in [
+        ".node-version",
+        "pyvenv.cfg",
+        ".python-version",
+        "rust-toolchain.toml",
+    ] {
+        assert!(
+            Command::new("mkfifo")
+                .arg(root.join(name))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert_cmd::Command::from_std(cmd())
+        .args(["prompt", "20", "0", "0", "0"])
+        .current_dir(root)
+        .env("PWD", root)
+        .env("HOME", root)
+        .env("XDG_CACHE_HOME", root)
+        .env("VIRTUAL_ENV", root)
+        .env("CHEVRON_CONFIG", config)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .timeout(std::time::Duration::from_secs(5))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(" $ "));
+}
+
 // ── dispatch ────────────────────────────────────────────────────────────────
 
 #[test]

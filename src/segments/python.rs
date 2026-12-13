@@ -56,7 +56,7 @@ fn read_python_version(pwd: &str) -> Option<String> {
     // pyvenv.cfg in the active venv (has "version = 3.x.y")
     if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
         let cfg_path = PathBuf::from(&venv).join("pyvenv.cfg");
-        if let Ok(contents) = std::fs::read_to_string(cfg_path)
+        if let Some(contents) = super::read_version_file(&cfg_path)
             && let Some(version) = parse_pyvenv_version(&contents)
         {
             return Some(version);
@@ -65,7 +65,7 @@ fn read_python_version(pwd: &str) -> Option<String> {
 
     // .python-version file (pyenv)
     if let Some(path) = find_ancestor_file(pwd, ".python-version", 5)
-        && let Ok(contents) = std::fs::read_to_string(path)
+        && let Some(contents) = super::read_version_file(&path)
     {
         let trimmed = contents.trim();
         if !trimmed.is_empty() {
