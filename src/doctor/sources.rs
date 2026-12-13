@@ -94,37 +94,48 @@ fn source_path(line: &str, home: &str) -> Option<PathBuf> {
         .strip_prefix("source ")
         .or_else(|| line.strip_prefix(". "))?
         .trim();
-    let (path, quote) = if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
-        let (path, tail) = rest[1..].split_once(quote)?;
-        if !tail.is_empty() && !tail.starts_with([' ', '\t', ';']) {
-            return None;
+    // Join adjacent literal fragments such as "$HOME"/"my prompt.sh".
+    // Only expand a leading home reference, never evaluate shell code.
+    let mut path = String::new();
+    let mut quote = None;
+    let mut home_prefix = false;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            c if quote == Some(c) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            ' ' | '\t' | ';' if quote.is_none() => break,
+            '`' | '(' | ')' | '\\' => return None,
+            '$' if path.is_empty() && quote != Some('\'') => {
+                // Quotes cannot splice a variable name ($HO"ME" is not $HOME).
+                if !rest[i..].starts_with("$HOME") && !rest[i..].starts_with("${HOME}") {
+                    return None;
+                }
+                home_prefix = true;
+                path.push(ch);
+            }
+            '$' if quote != Some('\'') => return None,
+            _ => path.push(ch),
         }
-        (path, Some(quote))
-    } else {
-        (rest.split_whitespace().next()?.trim_end_matches(';'), None)
-    };
-    let expanded = if quote.is_none()
-        && let Some(suffix) = path.strip_prefix("~/")
-    {
-        Path::new(home).join(suffix)
-    } else if quote != Some('\'')
-        && let Some(suffix) = path
-            .strip_prefix("$HOME/")
+    }
+    if quote.is_some() {
+        return None;
+    }
+    let suffix = if home_prefix {
+        path.strip_prefix("$HOME/")
             .or_else(|| path.strip_prefix("${HOME}/"))
-    {
-        Path::new(home).join(suffix)
+    } else if rest.starts_with("~/") {
+        path.strip_prefix("~/")
+    } else {
+        None
+    };
+    let expanded = if let Some(suffix) = suffix {
+        // Path::join would discard home for a repeated slash.
+        Path::new(home).join(suffix.trim_start_matches('/'))
     } else {
         PathBuf::from(path)
     };
-    // Literal absolute paths only. Relative paths resolve against the shell's
-    // runtime cwd, which doctor cannot infer from the config file location.
-    (expanded.is_absolute()
-        && !path.contains(['`', '(', ')'])
-        && !path
-            .replace("${HOME}", "")
-            .replace("$HOME", "")
-            .contains('$'))
-    .then_some(expanded)
+    // Relative paths depend on the shell's runtime working directory.
+    expanded.is_absolute().then_some(expanded)
 }
 
 #[cfg(test)]
@@ -168,6 +179,32 @@ mod tests {
                 Some("/home/test/a".into()),
                 "{line}"
             );
+        }
+    }
+
+    #[test]
+    fn joins_literal_source_fragments_under_home() {
+        for line in [
+            r#"source "$HOME"/a"#,
+            r#". "${HOME}"/a"#,
+            "source $HOME//a",
+            "source ~//a",
+            r#"source "$HOME/"a"#,
+        ] {
+            assert_eq!(
+                source_path(line, "/home/test"),
+                Some("/home/test/a".into()),
+                "{line}"
+            );
+        }
+        for line in [
+            "source '$HOME'/a",
+            r#"source "$HOME"/$(touch BAD)"#,
+            r#"source "$HOME"/$module"#,
+            r#"source $HO"ME"/a"#,
+            r#"source "$HOME"/"unclosed"#,
+        ] {
+            assert_eq!(source_path(line, "/home/test"), None, "{line}");
         }
     }
 
