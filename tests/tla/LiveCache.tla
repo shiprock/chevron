@@ -1,21 +1,25 @@
 ---- MODULE LiveCache ----
 EXTENDS Integers
 CONSTANTS IdleSample, LastVersion, GuardWatchGeneration, OwedRedraw
-\* `invalid` marks a snapshot a watch event outdated. The daemon never serves
+\* Worktree watch callbacks leave the snapshot servable. `invalid` marks a
+\* snapshot that a Git metadata change outdated, such as another tool
+\* rewriting the index without changing the counts. The daemon never serves
 \* it, so a prompt sampled then paints the branch without counts (-1) and
 \* `owed` records that the next installed scan must repaint it.
 VARIABLES version, cached, fresh, scanning, mailbox, render, painted,
-          watch, callback, lastEditDuringGap, acceptedOldCallback, invalid, owed
+          watch, callback, lastEditDuringGap, acceptedOldCallback, invalid, owed,
+          metaChanges
 watchVars == <<watch, callback, lastEditDuringGap, acceptedOldCallback>>
+metaVars == <<invalid, owed, metaChanges>>
 vars == <<version, cached, fresh, scanning, mailbox, render, painted, watchVars,
-          invalid, owed>>
+          metaVars>>
 
 Init ==
     /\ version = 0 /\ cached = 0 /\ painted = 0 /\ fresh = TRUE
     /\ scanning = -1 /\ mailbox = FALSE /\ render = FALSE
     /\ watch = "old" /\ callback = "none"
     /\ lastEditDuringGap = FALSE /\ acceptedOldCallback = FALSE
-    /\ invalid = FALSE /\ owed = FALSE
+    /\ invalid = FALSE /\ owed = FALSE /\ metaChanges = 0
 
 Edit ==
     /\ version < LastVersion
@@ -25,19 +29,22 @@ Edit ==
     /\ callback' \in (IF watch # "gap" /\ callback = "none"
                      THEN {callback, watch} ELSE {callback})
     /\ UNCHANGED <<cached, fresh, scanning, mailbox, render, painted, watch,
-                   acceptedOldCallback, invalid, owed>>
+                   acceptedOldCallback>>
+    /\ UNCHANGED metaVars
 
 DropWatch ==
     /\ watch = "old" /\ watch' = "gap"
     /\ UNCHANGED <<version, cached, fresh, scanning, mailbox, render, painted,
-                   callback, lastEditDuringGap, acceptedOldCallback, invalid, owed>>
+                   callback, lastEditDuringGap, acceptedOldCallback>>
+    /\ UNCHANGED metaVars
 
 RegisterWatch ==
     /\ watch = "gap" /\ watch' = "new"
     \* Handling the topology change also invalidates the cache and sends a hint.
-    /\ fresh' = FALSE /\ mailbox' = TRUE /\ invalid' = TRUE
+    /\ fresh' = FALSE /\ mailbox' = TRUE
     /\ UNCHANGED <<version, cached, scanning, render, painted, callback,
-                   lastEditDuringGap, acceptedOldCallback, owed>>
+                   lastEditDuringGap, acceptedOldCallback>>
+    /\ UNCHANGED metaVars
 
 DeliverCallback ==
     /\ callback # "none" /\ watch # "gap"
@@ -46,27 +53,37 @@ DeliverCallback ==
            accept == (~GuardWatchGeneration \/ current)
        IN /\ fresh' = IF accept THEN FALSE ELSE fresh
           /\ mailbox' = (mailbox \/ accept)
-          /\ invalid' = (invalid \/ accept)
           /\ acceptedOldCallback' = (acceptedOldCallback \/ (accept /\ ~current))
-    /\ UNCHANGED <<version, cached, scanning, render, painted, watch, lastEditDuringGap,
-                   owed>>
+    /\ UNCHANGED <<version, cached, scanning, render, painted, watch, lastEditDuringGap>>
+    /\ UNCHANGED metaVars
+
+\* A Git metadata change with no effect on the counts.
+MetadataChange ==
+    /\ metaChanges < 2
+    /\ metaChanges' = metaChanges + 1
+    /\ invalid' = TRUE /\ fresh' = FALSE /\ mailbox' = TRUE
+    /\ UNCHANGED <<version, cached, scanning, render, painted, owed>>
+    /\ UNCHANGED watchVars
 
 Expire ==
     /\ fresh /\ cached # version
     /\ fresh' = FALSE
-    /\ UNCHANGED <<version, cached, scanning, mailbox, render, painted, invalid, owed>>
+    /\ UNCHANGED <<version, cached, scanning, mailbox, render, painted>>
+    /\ UNCHANGED metaVars
     /\ UNCHANGED watchVars
 
 Heartbeat ==
     /\ IdleSample /\ ~mailbox
     /\ mailbox' = TRUE
-    /\ UNCHANGED <<version, cached, fresh, scanning, render, painted, invalid, owed>>
+    /\ UNCHANGED <<version, cached, fresh, scanning, render, painted>>
+    /\ UNCHANGED metaVars
     /\ UNCHANGED watchVars
 
 ReadHint ==
     /\ mailbox /\ ~render
     /\ mailbox' = FALSE /\ render' = TRUE
-    /\ UNCHANGED <<version, cached, fresh, scanning, painted, invalid, owed>>
+    /\ UNCHANGED <<version, cached, fresh, scanning, painted>>
+    /\ UNCHANGED metaVars
     /\ UNCHANGED watchVars
 
 Sample ==
@@ -75,7 +92,7 @@ Sample ==
     /\ owed' = (owed \/ invalid)
     /\ scanning' = IF ~fresh /\ scanning = -1 THEN version ELSE scanning
     /\ render' = FALSE
-    /\ UNCHANGED <<version, cached, fresh, mailbox, invalid>>
+    /\ UNCHANGED <<version, cached, fresh, mailbox, invalid, metaChanges>>
     /\ UNCHANGED watchVars
 
 Finish ==
@@ -84,11 +101,11 @@ Finish ==
     \* Hint only for changed counts or a prompt painted without counts.
     /\ mailbox' = (mailbox \/ scanning # cached \/ (OwedRedraw /\ owed))
     /\ owed' = (owed /\ ~OwedRedraw)
-    /\ UNCHANGED <<version, render, painted>>
+    /\ UNCHANGED <<version, render, painted, metaChanges>>
     /\ UNCHANGED watchVars
 
 Next ==
-    \/ Edit \/ DropWatch \/ RegisterWatch \/ DeliverCallback
+    \/ Edit \/ DropWatch \/ RegisterWatch \/ DeliverCallback \/ MetadataChange
     \/ Expire \/ Heartbeat \/ ReadHint \/ Sample \/ Finish
 Spec ==
     /\ Init /\ [][Next]_vars

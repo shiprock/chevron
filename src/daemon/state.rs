@@ -322,6 +322,10 @@ struct State {
     /// `workdir → last FS-event invalidation`. A status whose compute
     /// started before this is already outdated when it arrives.
     last_invalidated: HashMap<PathBuf, Instant>,
+    /// `workdir → last Git metadata change`, from the Git directory watch or
+    /// a stamp mismatch. A snapshot older than this is never served, while a
+    /// snapshot older than a working-tree edit stays servable.
+    last_metadata_change: HashMap<PathBuf, Instant>,
     // Standalone scans are untracked. An eviction forgets the victim's
     // invalidation history, so conservatively reject older standalone
     // scans. The LRU excludes tracked refreshes from eviction.
@@ -373,6 +377,7 @@ impl State {
             worktree_watches: None,
             last_query: HashMap::new(),
             last_invalidated: HashMap::new(),
+            last_metadata_change: HashMap::new(),
             last_eviction: None,
             watcher,
             db,
@@ -416,6 +421,12 @@ impl State {
             .is_some_and(|at| *at >= entry.computed_at)
     }
 
+    fn metadata_changed(&self, workdir: &Path, entry: &CacheEntry) -> bool {
+        self.last_metadata_change
+            .get(workdir)
+            .is_some_and(|at| *at >= entry.computed_at)
+    }
+
     fn prompt_status(
         &mut self,
         workdir: &Path,
@@ -445,10 +456,11 @@ impl State {
             }
         }
         // A bounded-age snapshot is a fallback while the caller waits for a
-        // newer scan. One that a Git metadata event invalidated is known to
-        // be wrong, such as ahead counts after a push, and is never served.
+        // newer scan. One that predates a Git metadata change is known to be
+        // wrong, such as ahead counts after a push, and is never served. A
+        // working-tree edit leaves it servable until the refresh repaints.
         match entry.filter(|entry| {
-            entry.is_fresh(now, MAX_STALE_AGE) && !self.was_invalidated(workdir, entry)
+            entry.is_fresh(now, MAX_STALE_AGE) && !self.metadata_changed(workdir, entry)
         }) {
             Some(entry) => Response::Recent(entry.status.clone()),
             None => Response::Refreshing(None),
@@ -511,7 +523,7 @@ impl State {
     fn observe_stamp(&mut self, workdir: &Path, stamp: &MetadataStamp, now: Instant) {
         if let Some(entry) = self.cache.get(workdir)
             && entry.stamp != *stamp
-            && !self.was_invalidated(workdir, entry)
+            && !self.metadata_changed(workdir, entry)
         {
             self.invalidate_worktree(workdir.to_path_buf(), now);
         }
@@ -809,7 +821,18 @@ impl State {
         }
     }
 
+    /// Record a Git metadata change: older scans cannot install and older
+    /// snapshots are no longer served.
     fn invalidate_worktree(&mut self, workdir: PathBuf, now: Instant) {
+        if self.watches.contains_key(&workdir) {
+            self.last_metadata_change.insert(workdir.clone(), now);
+            self.worktree_edited(workdir, now);
+        }
+    }
+
+    /// Record a working-tree edit: older scans cannot install, but the
+    /// snapshot stays servable while the refresh runs.
+    fn worktree_edited(&mut self, workdir: PathBuf, now: Instant) {
         if self.watches.contains_key(&workdir) {
             self.last_invalidated.insert(workdir.clone(), now);
             self.broadcast_git_paced(workdir, now);
@@ -922,6 +945,7 @@ impl State {
         self.last_eviction = Some(Instant::now());
         self.last_query.remove(&stale_workdir);
         self.last_invalidated.remove(&stale_workdir);
+        self.last_metadata_change.remove(&stale_workdir);
         self.last_broadcast.remove(&stale_workdir);
         self.owed_redraws.remove(&stale_workdir);
         self.pending_broadcasts
@@ -1290,7 +1314,7 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
             }
             StateMsg::FsRescan => state.invalidate_watches(),
             StateMsg::WorktreeChanged(workdir) => {
-                state.invalidate_worktree(workdir, Instant::now());
+                state.worktree_edited(workdir, Instant::now());
             }
             StateMsg::Lifecycle { event, committed } => {
                 state.persist_lifecycle(&event, committed);
@@ -1786,6 +1810,38 @@ mod tests {
         assert!(
             state.pending_broadcasts.is_empty(),
             "identical refresh queued a broadcast"
+        );
+    }
+
+    /// A working-tree edit refreshes the snapshot behind the prompt and keeps
+    /// serving it; a Git metadata change stops serving it at once.
+    #[test]
+    fn worktree_edits_keep_the_snapshot_but_metadata_changes_drop_it() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = PathBuf::from("/repo");
+        let git_dir = workdir.join(".git");
+        let status = fixture("main");
+        let stored = Instant::now();
+        state.observe_git_dir(&git_dir, &workdir, stored);
+        assert!(state.insert_at(
+            &workdir,
+            &git_dir,
+            status.clone(),
+            stored,
+            MetadataStamp::default(),
+            stored
+        ));
+        let later = stored + Duration::from_millis(1);
+        state.worktree_edited(workdir.clone(), later);
+        let aged = stored + TTL + Duration::from_millis(1);
+        assert_eq!(
+            state.prompt_status_at(&workdir, &git_dir, ("main", false), TTL, aged),
+            Response::Recent(status)
+        );
+        state.invalidate_worktree(workdir.clone(), later);
+        assert_eq!(
+            state.prompt_status_at(&workdir, &git_dir, ("main", false), TTL, aged),
+            Response::Refreshing(None)
         );
     }
 
