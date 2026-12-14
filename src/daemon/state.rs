@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
@@ -41,6 +41,11 @@ pub const TTL: Duration = Duration::from_millis(100);
 const MAX_REFRESHES: usize = 4;
 const MAX_COLD_WAITERS: usize = 16;
 const MAX_STALE_AGE: Duration = Duration::from_secs(30);
+/// A prompt waits for a new scan of an aged snapshot only when the worktree's
+/// last scan took at most this long, a quarter of the prompt's wait. Such a
+/// scan adds little latency and usually lands in time even when a refresh is
+/// already running. Slower worktrees get the snapshot at once.
+const WARM_WAIT_SCAN_LIMIT: Duration = Duration::from_millis(25);
 
 /// Soft cap on simultaneously-watched repos. Linux default
 /// `fs.inotify.max_user_watches` is 8192 system-wide; a recursive watch
@@ -90,6 +95,78 @@ struct CacheEntry {
     git_dir: PathBuf,
     status: RepoStatus,
     computed_at: Instant,
+    /// Time from the start of the scan to its installation.
+    scan_time: Duration,
+    /// Git metadata as of the start of the scan.
+    stamp: MetadataStamp,
+}
+
+/// Modification times and inodes of the Git metadata that prompt counts
+/// derive from: HEAD, the index, operation markers, config, packed-refs, the
+/// stash, and the directories holding the branch ref and its upstream ref.
+/// Git replaces each by renaming a lock file into place, which changes the
+/// inode and the directory's mtime. A request compares its stamp with the
+/// cached scan's to catch a change, such as the remote ref a push updates,
+/// before the watcher reports it. Lock files that are created and deleted
+/// without an update, such as by another tool's `git status`, are not stamped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetadataStamp(Vec<Option<(SystemTime, u64)>>);
+
+/// Files in a worktree's own Git directory that `RepoStatus` reads.
+const PRIVATE_METADATA: [&str; 9] = [
+    "HEAD",
+    "index",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
+/// Files in the shared Git directory that `RepoStatus` reads.
+const SHARED_METADATA: [&str; 4] = ["config", "packed-refs", "refs/stash", "logs/refs/stash"];
+
+impl MetadataStamp {
+    pub(super) fn of(repo: &git2::Repository) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let (private, common) = (repo.path(), repo.commondir());
+        // A fixed order, so stamps of one repository compare however its
+        // paths are spelled.
+        let mut paths: Vec<PathBuf> = PRIVATE_METADATA
+            .iter()
+            .map(|name| private.join(name))
+            .chain(SHARED_METADATA.iter().map(|name| common.join(name)))
+            .collect();
+        if let Ok(head) = repo.find_reference("HEAD")
+            && let Ok(Some(branch)) = head.symbolic_target()
+        {
+            let upstream = repo.branch_upstream_name(branch).ok();
+            let upstream = upstream.as_ref().and_then(|buf| buf.as_str().ok());
+            for name in std::iter::once(branch).chain(upstream) {
+                paths.extend(Path::new(name).parent().map(|dir| common.join(dir)));
+            }
+        }
+        Self(
+            paths
+                .iter()
+                .map(|path| {
+                    let meta = std::fs::metadata(path).ok()?;
+                    Some((meta.modified().ok()?, meta.ino()))
+                })
+                .collect(),
+        )
+    }
+
+    /// The stamp of the repository at `workdir`, or an empty stamp that
+    /// matches no request when the repository cannot be opened.
+    fn at(workdir: &Path, git_dir: &Path) -> Self {
+        git2::Repository::open(workdir)
+            .ok()
+            .filter(|repo| repo.path() == git_dir)
+            .map(|repo| Self::of(&repo))
+            .unwrap_or_default()
+    }
 }
 
 struct GitRefresh {
@@ -103,8 +180,12 @@ type AfterScan = Arc<dyn Fn(&Path) + Send + Sync>;
 
 type GitScan = Arc<dyn Fn(&Path, &Path) -> Option<RepoStatus> + Send + Sync>;
 
+/// A prompt waiting for a scan that reflects the repository as of its
+/// request. A scan that started earlier may predate the command the user
+/// just ran, so it cannot satisfy the caller.
 struct ColdWaiter {
     deadline: Instant,
+    requested: Instant,
     reply: Sender<RepoStatus>,
 }
 
@@ -140,6 +221,7 @@ pub enum StateMsg {
     Get {
         workdir: PathBuf,
         git_dir: PathBuf,
+        stamp: MetadataStamp,
         reply: Sender<Option<RepoStatus>>,
     },
     GetPromptStatus {
@@ -147,6 +229,7 @@ pub enum StateMsg {
         git_dir: PathBuf,
         branch: String,
         detached: bool,
+        stamp: MetadataStamp,
         reply: Sender<Response>,
         snapshot_ready: Sender<RepoStatus>,
         deadline: Instant,
@@ -156,7 +239,9 @@ pub enum StateMsg {
         workdir: PathBuf,
         git_dir: PathBuf,
         computed_at: Instant,
+        stamp: MetadataStamp,
         status: Option<RepoStatus>,
+        tx: Sender<StateMsg>,
     },
     /// Store a freshly-computed status and (idempotently) register a
     /// filesystem watch on the repo's gitdir. `computed_at` is when the
@@ -167,6 +252,7 @@ pub enum StateMsg {
         git_dir: PathBuf,
         status: RepoStatus,
         computed_at: Instant,
+        stamp: MetadataStamp,
     },
     /// Paths changed inside watched Git metadata. The actor routes shared
     /// changes to each worktree that uses them.
@@ -353,12 +439,82 @@ impl State {
                 return Response::Status(Some(entry.status.clone()));
             }
         }
-        // Serve any bounded-age snapshot as-is and refresh it behind the
-        // prompt; a changed result reaches live prompts as a redraw.
-        match entry.filter(|entry| entry.is_fresh(now, MAX_STALE_AGE)) {
+        // A bounded-age snapshot is a fallback while the caller waits for a
+        // newer scan. One that a Git metadata event invalidated is known to
+        // be wrong, such as ahead counts after a push, and is never served.
+        match entry.filter(|entry| {
+            entry.is_fresh(now, MAX_STALE_AGE) && !self.was_invalidated(workdir, entry)
+        }) {
             Some(entry) => Response::Recent(entry.status.clone()),
             None => Response::Refreshing(None),
         }
+    }
+
+    /// Answer a prompt from the cache and queue a refresh when the answer is
+    /// not current. The caller waits for that refresh when it has no usable
+    /// snapshot or when the worktree scans fast enough to wait for.
+    fn request_prompt_status(&mut self, msg: StateMsg, ttl: Duration) {
+        let StateMsg::GetPromptStatus {
+            workdir,
+            git_dir,
+            branch,
+            detached,
+            stamp,
+            reply,
+            snapshot_ready,
+            deadline,
+            tx,
+        } = msg
+        else {
+            return;
+        };
+        let requested = Instant::now();
+        self.observe_stamp(&workdir, &stamp, requested);
+        let status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
+        let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
+        let wait = match status {
+            Response::Refreshing(None) => true,
+            Response::Recent(_) => self.waits_for_scan(&workdir),
+            _ => false,
+        };
+        // Dropping `snapshot_ready` releases the listener at once.
+        let snapshot_ready = wait.then_some(ColdWaiter {
+            deadline,
+            requested,
+            reply: snapshot_ready,
+        });
+        let _ = reply.send(status);
+        if refresh {
+            self.queue_refresh(
+                GitRefresh {
+                    workdir,
+                    git_dir,
+                    tx,
+                },
+                snapshot_ready,
+            );
+        }
+    }
+
+    /// Treat a cached scan whose metadata stamp differs from the request's as
+    /// invalidated: Git changed metadata that the watcher has not reported.
+    /// Recording it once per scan lets a later scan install instead of being
+    /// rejected by every request that arrives before it finishes.
+    fn observe_stamp(&mut self, workdir: &Path, stamp: &MetadataStamp, now: Instant) {
+        if let Some(entry) = self.cache.get(workdir)
+            && entry.stamp != *stamp
+            && !self.was_invalidated(workdir, entry)
+        {
+            self.invalidate_worktree(workdir.to_path_buf(), now);
+        }
+    }
+
+    /// Whether a prompt served an aged snapshot of `workdir` should wait for
+    /// a new scan. Scans that fit the wait show changes on the next prompt.
+    fn waits_for_scan(&self, workdir: &Path) -> bool {
+        self.cache
+            .get(workdir)
+            .is_some_and(|entry| entry.scan_time <= WARM_WAIT_SCAN_LIMIT)
     }
 
     fn queue_refresh(&mut self, refresh: GitRefresh, snapshot_ready: Option<ColdWaiter>) {
@@ -403,6 +559,7 @@ impl State {
                 .name("chevrond-git-refresh".into())
                 .spawn(move || {
                     let computed_at = Instant::now();
+                    let stamp = MetadataStamp::at(&workdir, &git_dir);
                     let status = scan(&workdir, &git_dir);
                     #[cfg(test)]
                     if let Some(after_scan) = after_scan {
@@ -412,7 +569,9 @@ impl State {
                         workdir,
                         git_dir,
                         computed_at,
+                        stamp,
                         status,
+                        tx: tx.clone(),
                     });
                 });
             if worker.is_ok() {
@@ -423,43 +582,90 @@ impl State {
         }
     }
 
+    /// Install a finished scan and answer the callers it satisfies. Returns
+    /// the callers that still need a newer scan before their deadline: the
+    /// scan predates their request, or an invalidation outdated it.
     fn finish_refresh(
         &mut self,
         workdir: PathBuf,
         git_dir: &Path,
         computed_at: Instant,
+        stamp: MetadataStamp,
         status: Option<RepoStatus>,
-    ) {
+    ) -> Vec<ColdWaiter> {
         if !self.refreshing.remove(&workdir) {
-            return;
+            return Vec::new();
         }
-        let waiters = self.refresh_waiters.remove(&workdir);
-        if let Some(status) = status {
-            let now = Instant::now();
-            let redraw = self
-                .cache
-                .get(&workdir)
-                .is_none_or(|entry| entry.git_dir != git_dir || entry.status != status);
-            // A tracked worktree retained its invalidation history for
-            // the entire scan. Evictions in other worktrees are irrelevant.
-            let installed = self.install_at(&workdir, git_dir, status, computed_at, now);
-            if installed
-                && let Some(waiters) = waiters
-                && let Some(entry) = self.cache.get(&workdir)
-            {
-                for waiter in waiters.into_iter().filter(|waiter| waiter.deadline > now) {
+        let waiters = self.refresh_waiters.remove(&workdir).unwrap_or_default();
+        // A failed scan has nothing to offer; its callers fall back.
+        let Some(status) = status else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let redraw = self
+            .cache
+            .get(&workdir)
+            .is_none_or(|entry| entry.git_dir != git_dir || entry.status != status);
+        // A tracked worktree retained its invalidation history for
+        // the entire scan. Evictions in other worktrees are irrelevant.
+        let installed = self.install_at(&workdir, git_dir, status, computed_at, stamp, now);
+        let current = self
+            .cache
+            .get(&workdir)
+            .filter(|entry| entry.git_dir == git_dir && !self.was_invalidated(&workdir, entry));
+        let mut pending = Vec::new();
+        for waiter in waiters.into_iter().filter(|waiter| waiter.deadline > now) {
+            match current {
+                Some(entry) if entry.computed_at >= waiter.requested => {
                     let _ = waiter.reply.send(entry.status.clone());
                 }
-            }
-            // Announce new or changed results only: an identical refresh
-            // would repaint the same prompt. If an invalidation beat the
-            // scan, let live prompts request a retry.
-            if redraw || !installed {
-                self.broadcast_git_paced(workdir, now);
+                _ => pending.push(waiter),
             }
         }
+        // Rescanning for a different Git directory would move the watch.
+        if self
+            .watches
+            .get(&workdir)
+            .is_some_and(|watch| watch.git_dir != git_dir)
+        {
+            pending.clear();
+        }
+        // Announce new or changed results only: an identical refresh
+        // would repaint the same prompt. If an invalidation beat the
+        // scan, let live prompts request a retry.
+        if redraw || !installed {
+            self.broadcast_git_paced(workdir, now);
+        }
+        pending
     }
 
+    /// Finish a worker's scan and queue another for callers it could not
+    /// satisfy. Their deadlines bound the retries.
+    fn complete_refresh(
+        &mut self,
+        workdir: PathBuf,
+        git_dir: PathBuf,
+        computed_at: Instant,
+        stamp: MetadataStamp,
+        status: Option<RepoStatus>,
+        tx: Sender<StateMsg>,
+    ) {
+        let waiters = self.finish_refresh(workdir.clone(), &git_dir, computed_at, stamp, status);
+        if !waiters.is_empty() {
+            let refresh = GitRefresh {
+                workdir: workdir.clone(),
+                git_dir,
+                tx,
+            };
+            self.queue_refresh(refresh, None);
+            let queued = self.refresh_waiters.entry(workdir).or_default();
+            queued.extend(waiters);
+            queued.truncate(MAX_COLD_WAITERS);
+        }
+        self.start_refreshes();
+    }
+
+    #[cfg(test)]
     fn insert(
         &mut self,
         workdir: &Path,
@@ -467,7 +673,14 @@ impl State {
         status: RepoStatus,
         computed_at: Instant,
     ) -> bool {
-        self.insert_at(workdir, git_dir, status, computed_at, Instant::now())
+        self.insert_at(
+            workdir,
+            git_dir,
+            status,
+            computed_at,
+            MetadataStamp::default(),
+            Instant::now(),
+        )
     }
 
     fn insert_at(
@@ -476,12 +689,13 @@ impl State {
         git_dir: &Path,
         status: RepoStatus,
         computed_at: Instant,
+        stamp: MetadataStamp,
         now: Instant,
     ) -> bool {
         if self.last_eviction.is_some_and(|at| computed_at <= at) {
             return false;
         }
-        self.install_at(workdir, git_dir, status, computed_at, now)
+        self.install_at(workdir, git_dir, status, computed_at, stamp, now)
     }
 
     fn install_at(
@@ -490,6 +704,7 @@ impl State {
         git_dir: &Path,
         status: RepoStatus,
         computed_at: Instant,
+        stamp: MetadataStamp,
         now: Instant,
     ) -> bool {
         self.last_query.insert(workdir.to_path_buf(), now);
@@ -517,6 +732,8 @@ impl State {
                     git_dir: git_dir.to_path_buf(),
                     status,
                     computed_at,
+                    scan_time: now.saturating_duration_since(computed_at),
+                    stamp,
                 },
             );
         }
@@ -1026,53 +1243,36 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
             StateMsg::Get {
                 workdir,
                 git_dir,
+                stamp,
                 reply,
-            } => state.query_status(&workdir, &git_dir, ttl, &reply),
-            StateMsg::GetPromptStatus {
-                workdir,
-                git_dir,
-                branch,
-                detached,
-                reply,
-                snapshot_ready,
-                deadline,
-                tx,
             } => {
-                let status = state.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
-                let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
-                let snapshot_ready =
-                    matches!(status, Response::Refreshing(None)).then_some(ColdWaiter {
-                        deadline,
-                        reply: snapshot_ready,
-                    });
-                let _ = reply.send(status);
-                if refresh {
-                    state.queue_refresh(
-                        GitRefresh {
-                            workdir,
-                            git_dir,
-                            tx,
-                        },
-                        snapshot_ready,
-                    );
-                }
+                state.observe_stamp(&workdir, &stamp, Instant::now());
+                state.query_status(&workdir, &git_dir, ttl, &reply);
             }
+            msg @ StateMsg::GetPromptStatus { .. } => state.request_prompt_status(msg, ttl),
             StateMsg::PromptRefreshDone {
                 workdir,
                 git_dir,
                 computed_at,
+                stamp,
                 status,
-            } => {
-                state.finish_refresh(workdir, &git_dir, computed_at, status);
-                state.start_refreshes();
-            }
+                tx,
+            } => state.complete_refresh(workdir, git_dir, computed_at, stamp, status, tx),
             StateMsg::Insert {
                 workdir,
                 git_dir,
                 status,
                 computed_at,
+                stamp,
             } => {
-                state.insert(&workdir, &git_dir, status, computed_at);
+                state.insert_at(
+                    &workdir,
+                    &git_dir,
+                    status,
+                    computed_at,
+                    stamp,
+                    Instant::now(),
+                );
             }
             StateMsg::FsEvent(paths) => {
                 state.invalidate_for_event_paths(&paths);
@@ -1445,7 +1645,14 @@ mod tests {
         state.register_watch(&original, workdir, started);
         let switched = started + Duration::from_millis(1);
         state.register_watch(&replacement, workdir, switched);
-        assert!(!state.insert_at(workdir, &original, fixture("main"), started, switched));
+        assert!(!state.insert_at(
+            workdir,
+            &original,
+            fixture("main"),
+            started,
+            MetadataStamp::default(),
+            switched
+        ));
         assert_eq!(state.watches[workdir].git_dir, replacement);
         let scanned = switched + Duration::from_millis(1);
         state.invalidate_at(
@@ -1457,11 +1664,19 @@ mod tests {
             &replacement,
             fixture("main"),
             scanned,
-            scanned + Duration::from_millis(2),
+            MetadataStamp::default(),
+            scanned + Duration::from_millis(2)
         ));
         let restored = scanned + Duration::from_millis(3);
         state.register_watch(&original, workdir, restored);
-        assert!(!state.insert_at(workdir, &original, fixture("main"), started, restored));
+        assert!(!state.insert_at(
+            workdir,
+            &original,
+            fixture("main"),
+            started,
+            MetadataStamp::default(),
+            restored
+        ));
     }
 
     #[test]
@@ -1484,7 +1699,7 @@ mod tests {
         assert!(state.get(&workdir, &git_dir, test_ttl()).is_none());
         assert_eq!(
             state.prompt_status(&workdir, &git_dir, ("main", false), test_ttl()),
-            Response::Recent(status)
+            Response::Refreshing(None)
         );
         assert_eq!(
             state.prompt_status(
@@ -1508,7 +1723,14 @@ mod tests {
         let git_dir = workdir.join(".git");
         let status = fixture("main");
         let stored = Instant::now();
-        assert!(state.insert_at(&workdir, &git_dir, status.clone(), stored, stored));
+        assert!(state.insert_at(
+            &workdir,
+            &git_dir,
+            status.clone(),
+            stored,
+            MetadataStamp::default(),
+            stored
+        ));
         assert_eq!(
             state.prompt_status_at(
                 &workdir,
@@ -1542,7 +1764,13 @@ mod tests {
         state.pending_broadcasts.clear();
 
         state.refreshing.insert(workdir.clone());
-        state.finish_refresh(workdir, &git_dir, Instant::now(), Some(status));
+        state.finish_refresh(
+            workdir,
+            &git_dir,
+            Instant::now(),
+            MetadataStamp::default(),
+            Some(status),
+        );
         assert!(events.try_recv().is_err(), "identical refresh broadcast");
         assert!(
             state.pending_broadcasts.is_empty(),
@@ -1572,6 +1800,7 @@ mod tests {
                 },
                 Some(ColdWaiter {
                     deadline: Instant::now() + Duration::from_secs(5),
+                    requested: Instant::now(),
                     reply,
                 }),
             );
@@ -1584,11 +1813,235 @@ mod tests {
             refresh.workdir,
             &refresh.git_dir,
             Instant::now(),
+            MetadataStamp::default(),
             Some(status.clone()),
         );
         for receiver in receivers {
             assert_eq!(receiver.try_recv().unwrap(), status);
         }
+    }
+
+    /// A worktree whose scans take longer than the warm wait limit keeps the
+    /// instant snapshot: waiting would cost the prompt the full deadline.
+    #[test]
+    fn slow_worktree_serves_its_aged_snapshot_without_waiting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        crate::segments::testutil::init_repo(tmp.path());
+        let scan_delay = Duration::from_millis(300);
+        let scan: GitScan = Arc::new(move |workdir: &Path, git_dir: &Path| {
+            std::thread::sleep(scan_delay);
+            git_scan::compute(workdir, git_dir)
+        });
+        let state = State::with_scan(None, open_memory_db().unwrap(), scan);
+        let (tx, rx) = mpsc::channel();
+        let actor = std::thread::spawn(move || run_inner(rx, TTL, state));
+        let prompt = |wait| super::super::listener::handle_prompt_status(tmp.path(), &tx, wait);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(prompt(Duration::from_secs(1)), Response::Status(Some(_))) {
+            assert!(Instant::now() < deadline, "the first scan never finished");
+        }
+        std::thread::sleep(TTL + Duration::from_millis(50));
+        let asked = Instant::now();
+        let response = prompt(Duration::from_secs(1));
+        assert!(matches!(response, Response::Recent(_)), "{response:?}");
+        assert!(
+            asked.elapsed() < scan_delay,
+            "the prompt waited for the scan"
+        );
+
+        tx.send(StateMsg::Shutdown).unwrap();
+        actor.join().unwrap();
+    }
+
+    /// A slow worktree serves aged snapshots without waiting, but never one
+    /// whose Git metadata changed since its scan, even before the watcher
+    /// reports the change. Here no watcher runs at all.
+    #[test]
+    fn slow_worktree_never_serves_counts_from_before_a_push() {
+        use crate::segments::testutil::{init_repo, one_ahead_of_upstream, push_to};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(tmp.path());
+        let (upstream, pushed) = one_ahead_of_upstream(&repo);
+        let scan: GitScan = Arc::new(|workdir: &Path, git_dir: &Path| {
+            std::thread::sleep(Duration::from_millis(300));
+            git_scan::compute(workdir, git_dir)
+        });
+        let state = State::with_scan(None, open_memory_db().unwrap(), scan);
+        let (tx, rx) = mpsc::channel();
+        let actor = std::thread::spawn(move || run_inner(rx, TTL, state));
+        let prompt = |wait| super::super::listener::handle_prompt_status(tmp.path(), &tx, wait);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(prompt(Duration::from_secs(1)), Response::Status(Some(s)) if s.ahead == 1) {
+            assert!(Instant::now() < deadline, "the first scan never finished");
+        }
+        std::thread::sleep(TTL + Duration::from_millis(50));
+        assert!(matches!(prompt(Duration::from_secs(1)), Response::Recent(s) if s.ahead == 1));
+
+        push_to(&repo, &upstream, pushed);
+        match prompt(super::super::PROMPT_COLD_WAIT) {
+            Response::Branch(status) => assert_eq!(status.ahead, 0),
+            response => panic!("expected the branch without counts: {response:?}"),
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match prompt(Duration::from_secs(1)) {
+                Response::Status(Some(status)) => {
+                    assert_eq!(status.ahead, 0);
+                    break;
+                }
+                Response::Branch(_) => assert!(Instant::now() < deadline, "no rescan"),
+                response => panic!("pushed counts served: {response:?}"),
+            }
+        }
+
+        tx.send(StateMsg::Shutdown).unwrap();
+        actor.join().unwrap();
+    }
+
+    /// The stamp changes when Git renames a new ref, index or HEAD into
+    /// place and stays equal otherwise, including across lock churn and when
+    /// the same repository is reached through a symlink.
+    #[test]
+    fn metadata_stamp_follows_git_updates() {
+        use crate::segments::testutil::{init_repo, one_ahead_of_upstream, push_to};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(tmp.path());
+        let (upstream, pushed) = one_ahead_of_upstream(&repo);
+        let link = tempfile::TempDir::new().unwrap();
+        let alias = link.path().join("alias");
+        std::os::unix::fs::symlink(tmp.path(), &alias).unwrap();
+        let via_link = git2::Repository::open(&alias).unwrap();
+        let stamp = MetadataStamp::of(&repo);
+        assert_eq!(stamp, MetadataStamp::of(&repo));
+        assert_eq!(stamp, MetadataStamp::of(&via_link));
+
+        // Directory mtimes only need to differ; give coarse clocks a tick.
+        let changed = |before: &MetadataStamp| {
+            std::thread::sleep(Duration::from_millis(10));
+            let after = MetadataStamp::of(&repo);
+            assert_ne!(*before, after);
+            after
+        };
+        push_to(&repo, &upstream, pushed);
+        let stamp = changed(&stamp);
+        std::fs::write(tmp.path().join("staged"), "x").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("staged")).unwrap();
+        index.write().unwrap();
+        let stamp = changed(&stamp);
+        // Another tool's `git status` takes the index lock and drops it.
+        let lock = repo.path().join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(stamp, MetadataStamp::of(&repo));
+        repo.set_head_detached(pushed).unwrap();
+        changed(&stamp);
+    }
+
+    /// A scan that began before a prompt's request can predate the command
+    /// the user just ran, such as a push. It must not answer that prompt.
+    #[test]
+    fn scan_started_before_a_request_does_not_answer_it() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let workdir = tmp.path().to_path_buf();
+        let git_dir = repo.path().to_path_buf();
+        let began = Instant::now();
+        let requested = began + Duration::from_millis(1);
+        let (reply, result) = mpsc::channel();
+        state.refreshing.insert(workdir.clone());
+        state.refresh_waiters.insert(
+            workdir.clone(),
+            vec![ColdWaiter {
+                deadline: Instant::now() + Duration::from_secs(5),
+                requested,
+                reply,
+            }],
+        );
+
+        let pending = state.finish_refresh(
+            workdir.clone(),
+            &git_dir,
+            began,
+            MetadataStamp::default(),
+            Some(fixture("old")),
+        );
+        assert!(result.try_recv().is_err(), "an earlier scan answered");
+        assert_eq!(pending.len(), 1);
+
+        state.refreshing.insert(workdir.clone());
+        state.refresh_waiters.insert(workdir.clone(), pending);
+        let later = requested + Duration::from_millis(1);
+        let pending = state.finish_refresh(
+            workdir,
+            &git_dir,
+            later,
+            MetadataStamp::default(),
+            Some(fixture("new")),
+        );
+        assert!(pending.is_empty());
+        assert_eq!(result.try_recv().unwrap(), fixture("new"));
+    }
+
+    /// A completion that an invalidation outdated keeps its caller waiting
+    /// for another scan instead of dropping it.
+    #[test]
+    fn invalidated_completion_keeps_its_caller_for_a_rescan() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let workdir = tmp.path().canonicalize().unwrap();
+        let git_dir = repo.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        let requested = Instant::now();
+        state.refreshing.insert(workdir.clone());
+        state.refresh_waiters.insert(
+            workdir.clone(),
+            vec![ColdWaiter {
+                deadline: requested + Duration::from_secs(5),
+                requested,
+                reply,
+            }],
+        );
+        state.register_watch(&git_dir, &workdir, requested);
+        let computed_at = Instant::now();
+        state.invalidate_for_event_paths(&[git_dir.join("refs/remotes/origin/main")]);
+
+        state.complete_refresh(
+            workdir.clone(),
+            git_dir.clone(),
+            computed_at,
+            MetadataStamp::default(),
+            Some(fixture("old")),
+            tx,
+        );
+        assert!(result.try_recv().is_err(), "an outdated scan answered");
+        assert_eq!(state.refresh_waiters[&workdir].len(), 1);
+        assert!(state.refreshing.contains(&workdir), "no rescan started");
+        let Ok(StateMsg::PromptRefreshDone {
+            computed_at,
+            status,
+            tx,
+            ..
+        }) = rx.recv_timeout(Duration::from_secs(5))
+        else {
+            panic!("expected the rescan to finish");
+        };
+        let status = status.unwrap();
+        state.complete_refresh(
+            workdir,
+            git_dir,
+            computed_at,
+            MetadataStamp::default(),
+            Some(status.clone()),
+            tx,
+        );
+        assert_eq!(result.try_recv().unwrap(), status);
     }
 
     #[test]
@@ -1606,6 +2059,7 @@ mod tests {
             (0..MAX_COLD_WAITERS)
                 .map(|_| ColdWaiter {
                     deadline: expired,
+                    requested: Instant::now(),
                     reply: mpsc::channel().0,
                 })
                 .collect(),
@@ -1619,12 +2073,19 @@ mod tests {
             },
             Some(ColdWaiter {
                 deadline: expired + Duration::from_secs(5),
+                requested: Instant::now(),
                 reply,
             }),
         );
         assert_eq!(state.refresh_waiters[&workdir].len(), 1);
         let status = fixture("main");
-        state.finish_refresh(workdir, &git_dir, Instant::now(), Some(status.clone()));
+        state.finish_refresh(
+            workdir,
+            &git_dir,
+            Instant::now(),
+            MetadataStamp::default(),
+            Some(status.clone()),
+        );
         assert_eq!(result.try_recv().unwrap(), status);
     }
 
@@ -1672,6 +2133,7 @@ mod tests {
             &quiet,
             Some(ColdWaiter {
                 deadline: Instant::now() + Duration::from_secs(10),
+                requested: Instant::now(),
                 reply: waiter,
             }),
         );
@@ -1688,12 +2150,19 @@ mod tests {
                 git_dir,
                 computed_at,
                 status,
+                ..
             } = msg
             else {
                 panic!("expected a refresh completion");
             };
             assert_eq!(&workdir, expected);
-            state.finish_refresh(workdir, &git_dir, computed_at, status);
+            state.finish_refresh(
+                workdir,
+                &git_dir,
+                computed_at,
+                MetadataStamp::default(),
+                status,
+            );
             state.start_refreshes();
             if expected != &quiet {
                 offer(&mut state, expected, None);
@@ -1725,6 +2194,7 @@ mod tests {
     fn query(tx: &Sender<StateMsg>, workdir: PathBuf) -> Option<RepoStatus> {
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(StateMsg::Get {
+            stamp: MetadataStamp::default(),
             git_dir: workdir.join(".git"),
             workdir,
             reply: reply_tx,
@@ -1735,6 +2205,7 @@ mod tests {
 
     fn insert(tx: &Sender<StateMsg>, workdir: &Path, git_dir: &Path, branch: &str) {
         tx.send(StateMsg::Insert {
+            stamp: MetadataStamp::default(),
             workdir: workdir.to_path_buf(),
             git_dir: git_dir.to_path_buf(),
             status: fixture(branch),
@@ -1769,6 +2240,7 @@ mod tests {
         let (tx, handle) = spawn(Duration::from_millis(50), open_memory_db().unwrap()).unwrap();
         let workdir = PathBuf::from("/repo");
         tx.send(StateMsg::Insert {
+            stamp: MetadataStamp::default(),
             workdir: workdir.clone(),
             git_dir: workdir.join(".git"),
             status: fixture("master"),
@@ -1816,6 +2288,7 @@ mod tests {
         insert(&tx, &workdir, &git_dir, "master");
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(StateMsg::Get {
+            stamp: MetadataStamp::default(),
             git_dir: workdir.join(".git"),
             workdir,
             reply: reply_tx,
@@ -1836,6 +2309,7 @@ mod tests {
         let (reply_tx, reply_rx) = mpsc::channel();
         drop(reply_rx);
         tx.send(StateMsg::Get {
+            stamp: MetadataStamp::default(),
             git_dir: PathBuf::from("/x/.git"),
             workdir: PathBuf::from("/x"),
             reply: reply_tx,
@@ -2913,6 +3387,7 @@ mod tests {
                 },
                 Some(ColdWaiter {
                     deadline: Instant::now() + Duration::from_secs(5),
+                    requested: Instant::now(),
                     reply: snapshot,
                 }),
             );
@@ -2943,11 +3418,18 @@ mod tests {
                     git_dir,
                     computed_at,
                     status,
+                    ..
                 }) = rx.recv_timeout(Duration::from_secs(5))
                 else {
                     panic!("expected a refresh completion");
                 };
-                state.finish_refresh(workdir, &git_dir, computed_at, status);
+                state.finish_refresh(
+                    workdir,
+                    &git_dir,
+                    computed_at,
+                    MetadataStamp::default(),
+                    status,
+                );
                 state.start_refreshes();
                 check(&state, "finish");
             }

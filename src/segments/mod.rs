@@ -73,4 +73,44 @@ pub(crate) mod testutil {
 
         repo
     }
+
+    /// Give HEAD's branch an `origin` upstream at the current commit, then
+    /// commit once more so the branch is one ahead. Returns the upstream ref
+    /// name and the local commit, which `push_to` publishes.
+    pub fn one_ahead_of_upstream(repo: &Repository) -> (String, git2::Oid) {
+        let head = repo.head().unwrap();
+        let branch = head.shorthand().unwrap().to_string();
+        let base = repo.find_commit(head.target().unwrap()).unwrap();
+        let upstream = format!("refs/remotes/origin/{branch}");
+        repo.remote("origin", "https://example.invalid/repo.git")
+            .unwrap();
+        repo.reference(&upstream, base.id(), true, "fetch").unwrap();
+        let mut config = repo.config().unwrap();
+        config
+            .set_str(&format!("branch.{branch}.remote"), "origin")
+            .unwrap();
+        config
+            .set_str(
+                &format!("branch.{branch}.merge"),
+                &format!("refs/heads/{branch}"),
+            )
+            .unwrap();
+        let sig = repo.signature().unwrap();
+        let local = repo
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "local",
+                &base.tree().unwrap(),
+                &[&base],
+            )
+            .unwrap();
+        (upstream, local)
+    }
+
+    /// Move the upstream ref the way `git push` does.
+    pub fn push_to(repo: &Repository, upstream: &str, commit: git2::Oid) {
+        repo.reference(upstream, commit, true, "push").unwrap();
+    }
 }

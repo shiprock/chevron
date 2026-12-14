@@ -1,4 +1,4 @@
-use super::{MAX_STALE_AGE, State, TTL, open_memory_db};
+use super::{MAX_STALE_AGE, MetadataStamp, State, TTL, open_memory_db};
 use crate::daemon::proto::Response;
 use crate::segments::git::RepoStatus;
 use proptest::prelude::*;
@@ -73,13 +73,15 @@ fn expected_reply(repo: &Worktree, now: Instant) -> Response {
     let Some((scan, _installed)) = repo.cache else {
         return Response::Refreshing(None);
     };
+    // An invalidated snapshot is known to be outdated and is never served.
     if scan.git_dir != repo.git_dir
         || scan.head != repo.head
+        || scan.generation != repo.generation
         || now.duration_since(scan.started) >= MAX_STALE_AGE
     {
         return Response::Refreshing(None);
     }
-    if scan.generation == repo.generation && now.duration_since(scan.started) < TTL {
+    if now.duration_since(scan.started) < TTL {
         Response::Status(Some(scan.status()))
     } else {
         Response::Recent(scan.status())
@@ -123,6 +125,7 @@ fn a_scan_from_before_eviction_does_not_resurrect_invalidated_counts() {
         &directory,
         new.status(),
         after_eviction,
+        MetadataStamp::default(),
         after_eviction
     ));
     assert_eq!(state.cache[&worktree].status, new.status());
@@ -151,7 +154,13 @@ fn a_tracked_scan_installs_after_unrelated_evictions() {
         untracked: 42,
         ..RepoStatus::default()
     };
-    state.finish_refresh(quiet.clone(), &quiet_git, began, Some(status.clone()));
+    state.finish_refresh(
+        quiet.clone(),
+        &quiet_git,
+        began,
+        MetadataStamp::default(),
+        Some(status.clone()),
+    );
     assert_eq!(state.cache[&quiet].status, status);
 }
 
@@ -193,13 +202,7 @@ proptest! {
                         let repo = &mut worktrees[scan.worktree];
                         let accepted = scan.generation == repo.generation
                             && repo.cache.is_none_or(|(prior, _)| scan.id >= prior.id);
-                        let actual = state.insert_at(
-                            &paths[scan.worktree],
-                            &gitdir(scan.worktree, scan.git_dir),
-                            scan.status(),
-                            scan.started,
-                            now,
-                        );
+                        let actual = state.insert_at(&paths[scan.worktree], &gitdir(scan.worktree, scan.git_dir), scan.status(), scan.started, MetadataStamp::default(), now);
                         prop_assert_eq!(actual, accepted, "completion at step {}", step);
                         if accepted {
                             repo.cache = Some((scan, now));

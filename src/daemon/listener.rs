@@ -23,7 +23,8 @@ use git2::Repository;
 
 use super::proto::{self, EventPayload, Request, Response};
 use super::state::{
-    HistoryWrite, Intake, LifecycleEvent, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber,
+    HistoryWrite, Intake, LifecycleEvent, MetadataStamp, SUBSCRIBER_CHANNEL_CAP, StateMsg,
+    Subscriber,
 };
 use crate::segments::git::RepoStatus;
 
@@ -335,6 +336,7 @@ pub(super) fn handle_prompt_status(
     let Some((repo, workdir, git_dir)) = discover_worktree(cwd) else {
         return Response::Status(None);
     };
+    let stamp = MetadataStamp::of(&repo);
     let branch = RepoStatus::branch_only(&repo);
     let (reply, response) = mpsc::channel();
     let (snapshot_ready, snapshot) = mpsc::channel();
@@ -344,6 +346,7 @@ pub(super) fn handle_prompt_status(
             git_dir,
             branch: branch.branch.clone(),
             detached: branch.detached,
+            stamp,
             reply,
             snapshot_ready,
             deadline,
@@ -354,9 +357,13 @@ pub(super) fn handle_prompt_status(
             response.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         && Instant::now() < deadline
     {
-        if status != Response::Refreshing(None) {
-            return status;
-        }
+        // Wait for a scan that started after this request. An expired
+        // snapshot is only the fallback if that scan misses the deadline.
+        let fallback = match status {
+            Response::Refreshing(None) => Response::Branch(branch.clone()),
+            Response::Recent(snapshot) => Response::Recent(snapshot),
+            status => return status,
+        };
         if let Ok(status) =
             snapshot.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             && Instant::now() < deadline
@@ -365,6 +372,7 @@ pub(super) fn handle_prompt_status(
         {
             return Response::Status(Some(status));
         }
+        return fallback;
     }
     Response::Branch(branch)
 }
@@ -381,6 +389,7 @@ pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
     let Some((mut repo, workdir, git_dir)) = discover_worktree(cwd) else {
         return Response::Status(None);
     };
+    let stamp = MetadataStamp::of(&repo);
     let branch = RepoStatus::branch_only(&repo);
 
     // Cache lookup.
@@ -389,6 +398,7 @@ pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
         .send(StateMsg::Get {
             workdir: workdir.clone(),
             git_dir: git_dir.clone(),
+            stamp: stamp.clone(),
             reply: reply_tx,
         })
         .is_err()
@@ -426,6 +436,7 @@ pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
         git_dir,
         status: status.clone(),
         computed_at,
+        stamp,
     });
     Response::Status(Some(status))
 }
@@ -784,6 +795,105 @@ mod tests {
                 assert_eq!(result, Response::Branch(branch.clone()));
                 assert!(requested_at.elapsed() >= wait);
             }
+        }
+    }
+
+    #[test]
+    fn aged_prompt_waits_for_a_new_scan_or_falls_back_to_its_snapshot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let old = RepoStatus {
+            ahead: 1,
+            ..RepoStatus::branch_only(&repo)
+        };
+        let new = RepoStatus::branch_only(&repo);
+
+        for scan_ready in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (served, completed) = (old.clone(), new.clone());
+            let actor = std::thread::spawn(move || {
+                let StateMsg::GetPromptStatus {
+                    reply,
+                    snapshot_ready,
+                    ..
+                } = rx.recv().unwrap()
+                else {
+                    panic!("expected a prompt request");
+                };
+                let _ = reply.send(Response::Recent(served));
+                if scan_ready {
+                    let _ = snapshot_ready.send(completed);
+                }
+                release_rx.recv().unwrap();
+                drop(snapshot_ready);
+            });
+            let wait = if scan_ready {
+                Duration::from_secs(1)
+            } else {
+                super::super::PROMPT_COLD_WAIT
+            };
+            let requested_at = Instant::now();
+            let result = handle_prompt_status(tmp.path(), &tx, wait);
+            release_tx.send(()).unwrap();
+            actor.join().unwrap();
+            if scan_ready {
+                assert_eq!(result, Response::Status(Some(new.clone())));
+            } else {
+                assert_eq!(result, Response::Recent(old.clone()));
+                assert!(requested_at.elapsed() >= wait);
+            }
+        }
+    }
+
+    /// After `git push`, the next prompt must not show the pushed commits as
+    /// still ahead. The cached counts predate the push, whether or not the
+    /// metadata watcher has reported the ref update yet. This worktree scans
+    /// quickly, so the prompt waits for the new counts.
+    #[test]
+    fn prompt_after_push_does_not_show_pushed_commits_as_ahead() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = crate::segments::testutil::init_repo(tmp.path());
+        let base = repo.head().unwrap().target().unwrap();
+        let (upstream, pushed) = crate::segments::testutil::one_ahead_of_upstream(&repo);
+
+        for watch in [false, true] {
+            crate::segments::testutil::push_to(&repo, &upstream, base);
+            let db = state::open_memory_db().unwrap();
+            let (tx, join) = if watch {
+                state::spawn(state::TTL, db).unwrap()
+            } else {
+                state::spawn_no_watcher(state::TTL, db).unwrap()
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match handle_prompt_status(tmp.path(), &tx, Duration::from_secs(1)) {
+                    Response::Status(Some(status)) | Response::Recent(status)
+                        if status.ahead == 1 =>
+                    {
+                        break;
+                    }
+                    response => {
+                        assert!(Instant::now() < deadline, "no warm snapshot: {response:?}");
+                    }
+                }
+            }
+            // The snapshot outlives the cache TTL, as between two prompts,
+            // and the next prompt follows the push before the watcher can
+            // report it.
+            std::thread::sleep(state::TTL + Duration::from_millis(50));
+            crate::segments::testutil::push_to(&repo, &upstream, pushed);
+            match handle_prompt_status(tmp.path(), &tx, Duration::from_secs(1)) {
+                Response::Status(Some(status)) => {
+                    assert_eq!(
+                        status.ahead, 0,
+                        "watch={watch}: pushed commit shown as ahead"
+                    );
+                }
+                response => panic!("watch={watch}: expected a current status: {response:?}"),
+            }
+            tx.send(StateMsg::Shutdown).unwrap();
+            join.join().unwrap();
         }
     }
 

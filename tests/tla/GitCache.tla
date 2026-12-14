@@ -36,31 +36,44 @@ Init ==
     /\ workerLimit \in 1..Workers
     /\ eviction = 0
 
-AtRequest(r, b) == [worktree |-> r, branch |-> b, deadline |-> now + WaitAge]
-Reply(r, b, d, kind, result) ==
-    [worktree |-> r, branch |-> b, sent |-> now, deadline |-> d,
-     observed |-> epoch[r], kind |-> kind, result |-> result]
+\* A waiting prompt remembers when it asked and the snapshot, if any, that it
+\* may show if no scan begun after the request finishes by its deadline.
+AtRequest(r, b, fallback) ==
+    [worktree |-> r, branch |-> b, deadline |-> now + WaitAge,
+     requested |-> now, requestEpoch |-> epoch[r], fallback |-> fallback]
+Reply(waiter, kind, result) ==
+    [worktree |-> waiter.worktree, branch |-> waiter.branch, sent |-> now,
+     deadline |-> waiter.deadline, requested |-> waiter.requested,
+     requestEpoch |-> waiter.requestEpoch, observed |-> epoch[waiter.worktree],
+     kind |-> kind, result |-> result]
+Fallback(waiter) ==
+    IF waiter.fallback = NoValue THEN Reply(waiter, "branch", NoValue)
+    ELSE Reply(waiter, "cached", waiter.fallback)
 
+\* An invalidated snapshot is known to be outdated and is never shown.
 Usable(w) ==
     IF cache[w] = NoValue THEN FALSE
-    ELSE cache[w].branch = head[w] /\ now - cache[w].started < StaleAge
+    ELSE /\ cache[w].branch = head[w] /\ cache[w].epoch = epoch[w]
+         /\ now - cache[w].started < StaleAge
 
-Fresh(w) ==
-    IF Usable(w) THEN cache[w].epoch = epoch[w] /\ now - cache[w].started < FreshAge
-    ELSE FALSE
+Fresh(w) == Usable(w) /\ now - cache[w].started < FreshAge
 
 Ask(c, w) ==
     /\ open
     /\ waiting[c] = NoValue
-    /\ LET deadline == now + WaitAge IN
+    \* A worktree whose scans fit the wait makes an aged snapshot wait for a
+    \* new scan. A slower one answers with the snapshot at once.
+    /\ \E fastScan \in BOOLEAN:
+       LET request == AtRequest(w, head[w], IF Usable(w) THEN cache[w] ELSE NoValue)
+           waits == ~Fresh(w) /\ (fastScan \/ ~Usable(w))
+       IN
          /\ queue' = IF ~Fresh(w) /\ w \notin (Queued \cup Running)
                      THEN Append(queue, w) ELSE queue
-         /\ waiting' = [waiting EXCEPT ![c] =
-                IF Usable(w) THEN NoValue ELSE AtRequest(w, head[w])]
+         /\ waiting' = [waiting EXCEPT ![c] = IF waits THEN request ELSE NoValue]
          /\ lastReplies' =
-                IF Usable(w) THEN {Reply(w, head[w], deadline,
-                                        IF Fresh(w) THEN "fresh" ELSE "cached", cache[w])}
-                ELSE {}
+                IF Fresh(w) THEN {Reply(request, "fresh", cache[w])}
+                ELSE IF waits THEN {}
+                ELSE {Reply(request, "cached", cache[w])}
     /\ UNCHANGED <<now, head, epoch, cache, newest, workers, standalone, open>>
 
 Start ==
@@ -91,24 +104,33 @@ Install(w, snap, accepted) ==
     /\ newest' = IF accepted /\ snap.started > newest[w]
                  THEN [newest EXCEPT ![w] = snap.started] ELSE newest
 
+\* A completion answers each prompt with the current snapshot if that snapshot
+\* began after the prompt's request. A prompt it cannot answer waits for a
+\* rescan until its deadline, unless the scan failed.
 Finish(w, succeeded) ==
     /\ open /\ workers[w] # NoValue
     /\ LET picture == workers[w]
            accepted == succeeded /\ CanInstall(w, picture)
+           current == IF accepted THEN picture ELSE cache[w]
+           Waiters == {c \in Clients : IF waiting[c] = NoValue THEN FALSE
+                                       ELSE waiting[c].worktree = w}
+           Answers(c) == /\ current # NoValue /\ current.epoch = epoch[w]
+                         /\ current.started >= waiting[c].requested
+           Retries(c) == ~Answers(c) /\ succeeded /\ now < waiting[c].deadline
+           Retrying == {c \in Waiters : Retries(c)}
        IN
          /\ Install(w, picture, accepted)
          /\ waiting' = [c \in Clients |->
-              IF waiting[c] = NoValue THEN NoValue
-              ELSE IF waiting[c].worktree = w THEN NoValue ELSE waiting[c]]
+              IF c \in Waiters /\ c \notin Retrying THEN NoValue ELSE waiting[c]]
+         /\ queue' = IF Retrying # {} THEN Append(queue, w) ELSE queue
          /\ lastReplies' =
               {LET waiter == waiting[c] IN
-                 IF accepted /\ waiter.branch = picture.branch /\ now <= waiter.deadline
-                 THEN Reply(w, waiter.branch, waiter.deadline, "first", picture)
-                 ELSE Reply(w, waiter.branch, waiter.deadline, "branch", NoValue)
-               : c \in {a \in Clients : IF waiting[a] = NoValue THEN FALSE
-                                       ELSE waiting[a].worktree = w}}
+                 IF Answers(c) /\ waiter.branch = current.branch /\ now <= waiter.deadline
+                 THEN Reply(waiter, "first", current)
+                 ELSE Fallback(waiter)
+               : c \in Waiters \ Retrying}
     /\ workers' = [workers EXCEPT ![w] = NoValue]
-    /\ UNCHANGED <<now, head, epoch, queue, standalone, open>>
+    /\ UNCHANGED <<now, head, epoch, standalone, open>>
 
 FinishStandalone ==
     /\ open /\ standalone # NoValue
@@ -128,7 +150,7 @@ Expire(c) ==
     /\ waiting[c] # NoValue
     /\ LET waiter == waiting[c] IN
         /\ now >= waiter.deadline
-        /\ lastReplies' = {Reply(waiter.worktree, waiter.branch, waiter.deadline, "branch", NoValue)}
+        /\ lastReplies' = {Fallback(waiter)}
     /\ waiting' = [waiting EXCEPT ![c] = NoValue]
     /\ UNCHANGED <<now, head, epoch, cache, newest, queue, workers, standalone, open>>
 
@@ -202,11 +224,15 @@ ReplySafety ==
               /\ reply.result.worktree = reply.worktree
               /\ reply.result.branch = reply.branch
               /\ IF reply.kind = "first" THEN
-                     reply.sent <= reply.deadline /\ reply.result.epoch = reply.observed
+                     /\ reply.sent <= reply.deadline
+                     /\ reply.result.epoch = reply.observed
+                     /\ reply.result.started >= reply.requested
                  ELSE IF reply.kind = "fresh" THEN
                      reply.result.epoch = reply.observed
                      /\ reply.sent - reply.result.started < FreshAge
-                 ELSE reply.sent - reply.result.started < StaleAge
+                 ELSE
+                     /\ reply.result.epoch = reply.requestEpoch
+                     /\ reply.requested - reply.result.started < StaleAge
 
 WaitersHaveWork ==
     \A c \in Clients:

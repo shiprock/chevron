@@ -151,11 +151,24 @@ Older daemons fall back to shell-side filtering until restarted.
 Interactive prompts show the Git branch on the first paint. When the daemon
 has no snapshot for that branch and worktree, it gives the background Git
 scan up to 100 ms to finish. This also applies when the prompt starts the
-daemon. Blue marks a branch whose counts are still unknown. Cached results
-render unchanged while the daemon refreshes them in the background; live
-refresh repaints the prompt only when the refreshed counts differ.
-With live refresh off, later results appear on the next prompt and the
-current input line stays steady. Standalone Git queries still wait for a
+daemon. Blue marks a branch whose counts are still unknown.
+
+Cached counts never outlive a Git metadata change. Each prompt stats the
+Git files its counts derive from (HEAD, the index, operation markers, config,
+packed refs, the stash, and the ref directories of the branch and its
+upstream) and compares them with the values recorded when the cached scan
+started. A push, fetch, commit, checkout, stage or stash replaces one of them.
+A difference, or a watcher event, discards the cached counts and the prompt
+waits for a new scan as above, even before the filesystem watcher reports
+the change.
+
+A snapshot more than 100 ms old with no Git change behind it can still miss
+working-tree edits, which the daemon does not watch outside live refresh. In
+a worktree whose last scan took at most 25 ms, the prompt waits for a scan
+that starts after it asks, so edits show on the next prompt. Slower worktrees
+show the snapshot at once and refresh it in the background; with live
+refresh on, the prompt repaints when the counts change, and otherwise they
+appear on the following prompt. Standalone Git queries still wait for a
 full result.
 
 The redraw reuses the async render path, so it is safe across PS2

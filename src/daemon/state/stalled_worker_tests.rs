@@ -58,6 +58,7 @@ impl Workers {
         let (reply, result) = mpsc::channel();
         self.tx
             .send(StateMsg::Get {
+                stamp: MetadataStamp::at(workdir, git_dir),
                 workdir: workdir.to_path_buf(),
                 git_dir: git_dir.to_path_buf(),
                 reply,
@@ -284,7 +285,13 @@ fn dispatch_restores_an_evicted_watch_before_the_scan() {
     };
     assert!(status.is_some());
     state.invalidate_for_event_paths(&[git_dir.join("HEAD")]);
-    state.finish_refresh(workdir.clone(), &git_dir, computed_at, status);
+    state.finish_refresh(
+        workdir.clone(),
+        &git_dir,
+        computed_at,
+        MetadataStamp::default(),
+        status,
+    );
     assert!(!state.cache.contains_key(&workdir));
 }
 
