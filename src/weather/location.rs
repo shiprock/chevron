@@ -127,18 +127,21 @@ fn ip_geolocate() -> Result<Location, String> {
 /// limits to once per TTL, within Nominatim's one-request-a-second policy.
 /// Only coordinates rounded to two decimals (about 1 km) leave the machine:
 /// enough to name a town, not to place a house.
-pub fn with_city(mut loc: Location) -> Location {
+///
+/// # Errors
+///
+/// When the lookup itself fails (network, timeout, unreadable answer), so the
+/// caller can try again later. An answer without a city is not an error.
+pub fn with_city(loc: &mut Location) -> Result<(), String> {
     if loc.city.is_some() {
-        return loc;
+        return Ok(());
     }
-    match reverse_geocode(round_2dp(loc.lat), round_2dp(loc.lon)) {
-        Ok((city, country)) => {
-            loc.city = city;
-            loc.country = loc.country.or(country);
-        }
-        Err(e) => super::debug(&format!("reverse geocode: {e}")),
+    let (city, country) = reverse_geocode(round_2dp(loc.lat), round_2dp(loc.lon))?;
+    loc.city = city;
+    if loc.country.is_none() {
+        loc.country = country;
     }
-    loc
+    Ok(())
 }
 
 fn round_2dp(v: f64) -> f64 {
@@ -250,12 +253,13 @@ mod tests {
 
     #[test]
     fn with_city_keeps_a_known_city_without_a_lookup() {
-        let loc = with_city(Location {
+        let mut loc = Location {
             lat: 0.0,
             lon: 0.0,
             city: Some("Tacoma".into()),
             country: Some("US".into()),
-        });
+        };
+        assert!(with_city(&mut loc).is_ok());
         assert_eq!(loc.city.as_deref(), Some("Tacoma"));
         assert_eq!(loc.country.as_deref(), Some("US"));
     }

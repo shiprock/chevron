@@ -88,6 +88,11 @@ pub struct CachedLocation {
     pub city: Option<String>,
     #[serde(default)]
     pub country: Option<String>,
+    /// When the city lookup for this position last failed, so it is
+    /// retried on a later run instead of waiting out the location's TTL.
+    /// `None` once a lookup has answered, even without a city.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city_failed_at: Option<u64>,
 }
 
 /// On-disk cache file contents. Keyed by [`Key::as_str`].
@@ -138,6 +143,28 @@ mod tests {
     use super::*;
     use serial_test::serial;
     use tempfile::TempDir;
+
+    #[test]
+    fn cached_location_reads_entries_without_a_failed_city_lookup() {
+        let old: CachedLocation = serde_json::from_str(
+            r#"{"resolved_at":1,"lat":47.1,"lon":-122.1,"city":null,"country":"US"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.city_failed_at, None);
+
+        let failed = CachedLocation {
+            city_failed_at: Some(5),
+            ..old.clone()
+        };
+        let json = serde_json::to_string(&failed).unwrap();
+        let back: CachedLocation = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.city_failed_at, Some(5));
+        assert!(
+            !serde_json::to_string(&old)
+                .unwrap()
+                .contains("city_failed_at")
+        );
+    }
 
     fn location(lat: f64, lon: f64) -> Location {
         Location {

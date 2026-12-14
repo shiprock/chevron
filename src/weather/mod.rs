@@ -92,28 +92,49 @@ fn run_inner(opts: &Options) -> Result<(), String> {
         location::resolve(opts)?
     } else {
         let source = cache::location_key(opts.location_cmd.as_deref());
+        let remembered = cached.locations.get(&source);
+        let (mut loc, resolved) = auto_location(remembered, now, ttl, || location::resolve(opts))?;
+
         // A city costs a request to a third party, so it is looked up only
-        // when asked for and shown, and like the location itself at most
-        // once per TTL.
-        let (loc, resolved) = auto_location(cached.locations.get(&source), now, ttl, || {
-            let loc = location::resolve(opts)?;
-            Ok(if opts.reverse_geocode && opts.show_city {
-                location::with_city(loc)
-            } else {
-                loc
-            })
-        })?;
-        if resolved && let Some(path) = &cache_path {
-            // Best-effort: remember it for the next invocations.
+        // when asked for and shown: with each new location, and after a
+        // failed lookup again from the remembered one, no sooner than
+        // CITY_RETRY_SECS so a failing service is not asked every second.
+        let mut city_failed_at = if resolved {
+            None
+        } else {
+            remembered.and_then(|c| c.city_failed_at)
+        };
+        let wants_city = opts.reverse_geocode && opts.show_city && loc.city.is_none();
+        let looked_up = city_lookup_due(wants_city, resolved, city_failed_at, now);
+        if looked_up {
+            city_failed_at = match location::with_city(&mut loc) {
+                Ok(()) => None,
+                Err(e) => {
+                    debug(&format!("reverse geocode: {e}"));
+                    Some(now)
+                }
+            };
+        }
+
+        if (resolved || looked_up)
+            && let Some(path) = &cache_path
+        {
+            // Best-effort: remember it for the next invocations. A retried
+            // city keeps the location's own age.
+            let resolved_at = match remembered {
+                Some(c) if !resolved => c.resolved_at,
+                _ => now,
+            };
             let mut entry = load();
             entry.locations.insert(
                 source,
                 cache::CachedLocation {
-                    resolved_at: now,
+                    resolved_at,
                     lat: loc.lat,
                     lon: loc.lon,
                     city: loc.city.clone(),
                     country: loc.country.clone(),
+                    city_failed_at,
                 },
             );
             let _ = cache::write(path, &entry);
@@ -164,6 +185,17 @@ fn run_inner(opts: &Options) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// How long after a failed city lookup it is tried again.
+const CITY_RETRY_SECS: u64 = 60;
+
+/// Whether to look the city up on this run: for a wanted city, with each newly
+/// resolved location, or for a remembered one once its last failed lookup is
+/// `CITY_RETRY_SECS` old. A lookup that answered without a city is not
+/// repeated until the location itself is resolved again.
+fn city_lookup_due(wants_city: bool, resolved: bool, failed_at: Option<u64>, now: u64) -> bool {
+    wants_city && (resolved || failed_at.is_some_and(|t| !cache::fresh(t, now, CITY_RETRY_SECS)))
 }
 
 /// The location for a run without explicit coordinates, and whether it
@@ -314,7 +346,48 @@ mod tests {
             lon: -122.44,
             city: Some("Tacoma".into()),
             country: Some("US".into()),
+            city_failed_at: None,
         }
+    }
+
+    #[test]
+    fn city_is_looked_up_with_each_new_location() {
+        assert!(city_lookup_due(true, true, None, 1_000));
+        assert!(city_lookup_due(true, true, Some(1_000), 1_000));
+        assert!(!city_lookup_due(false, true, None, 1_000));
+    }
+
+    #[test]
+    fn failed_city_lookup_is_retried_after_the_retry_interval() {
+        let failed = 1_000;
+        assert!(!city_lookup_due(true, false, Some(failed), failed));
+        assert!(!city_lookup_due(
+            true,
+            false,
+            Some(failed),
+            failed + CITY_RETRY_SECS - 1
+        ));
+        assert!(city_lookup_due(
+            true,
+            false,
+            Some(failed),
+            failed + CITY_RETRY_SECS
+        ));
+        // A clock that moved backwards retries rather than waiting it out.
+        assert!(city_lookup_due(true, false, Some(failed), failed - 10));
+        // Not when the city is no longer wanted.
+        assert!(!city_lookup_due(
+            false,
+            false,
+            Some(failed),
+            failed + CITY_RETRY_SECS
+        ));
+    }
+
+    #[test]
+    fn answered_city_lookup_waits_for_the_next_location() {
+        // An answer without a city leaves no failure to retry.
+        assert!(!city_lookup_due(true, false, None, 1_000_000));
     }
 
     fn elsewhere() -> location::Location {

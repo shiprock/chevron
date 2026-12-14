@@ -197,7 +197,7 @@ set -g status-right '#(chevron weather --units imperial) | %H:%M'
 set -g status-right '#(chevron weather --units imperial) | %H:%M'
 ```
 
-Zero-config (no API key, no lat/lon): uses [Open-Meteo](https://open-meteo.com/) and [ifconfig.co](https://ifconfig.co) for IP geolocation. Both are free and require no signup. A location from `--location-cmd`, or from an IP lookup that knows only the country, has no city name. With `--reverse-geocode` (off by default) chevron looks the city up through OpenStreetMap's [Nominatim](https://nominatim.org/), sending the coordinates rounded to two decimals (about 1 km), at most once per cache TTL and only while the city is shown.
+Zero-config (no API key, no lat/lon): uses [Open-Meteo](https://open-meteo.com/) and [ifconfig.co](https://ifconfig.co) for IP geolocation. Both are free and require no signup. A location from `--location-cmd`, or from an IP lookup that knows only the country, has no city name. With `--reverse-geocode` (off by default) chevron looks the city up through OpenStreetMap's [Nominatim](https://nominatim.org/), sending the coordinates rounded to two decimals (about 1 km), once per location refresh and only while the city is shown. A failed lookup is retried a minute later.
 
 ### Flags
 
