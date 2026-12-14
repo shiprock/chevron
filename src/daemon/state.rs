@@ -348,6 +348,10 @@ struct State {
     /// once the interval elapses, so pacing delays a redraw but never
     /// loses one.
     pending_broadcasts: Vec<PathBuf>,
+    /// Worktrees whose prompt was answered without counts since their last
+    /// installed scan. The next install must repaint live prompts even when
+    /// its counts match the cached ones.
+    owed_redraws: HashSet<PathBuf>,
 }
 
 impl State {
@@ -376,6 +380,7 @@ impl State {
             next_subscriber_id: 1,
             last_broadcast: HashMap::new(),
             pending_broadcasts: Vec::new(),
+            owed_redraws: HashSet::new(),
         }
     }
 
@@ -472,6 +477,9 @@ impl State {
         self.observe_stamp(&workdir, &stamp, requested);
         let status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
         let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
+        if status == Response::Refreshing(None) {
+            self.owed_redraws.insert(workdir.clone());
+        }
         let wait = match status {
             Response::Refreshing(None) => true,
             Response::Recent(_) => self.waits_for_scan(&workdir),
@@ -630,10 +638,12 @@ impl State {
         {
             pending.clear();
         }
-        // Announce new or changed results only: an identical refresh
-        // would repaint the same prompt. If an invalidation beat the
-        // scan, let live prompts request a retry.
-        if redraw || !installed {
+        // Announce new or changed results, and installs that follow a prompt
+        // shown without counts. Otherwise an identical refresh would repaint
+        // the same prompt. If an invalidation beat the scan, let live prompts
+        // request a retry.
+        let owed = installed && self.owed_redraws.remove(&workdir);
+        if redraw || owed || !installed {
             self.broadcast_git_paced(workdir, now);
         }
         pending
@@ -913,6 +923,7 @@ impl State {
         self.last_query.remove(&stale_workdir);
         self.last_invalidated.remove(&stale_workdir);
         self.last_broadcast.remove(&stale_workdir);
+        self.owed_redraws.remove(&stale_workdir);
         self.pending_broadcasts
             .retain(|path| path != &stale_workdir);
     }
@@ -1775,6 +1786,76 @@ mod tests {
         assert!(
             state.pending_broadcasts.is_empty(),
             "identical refresh queued a broadcast"
+        );
+    }
+
+    /// A prompt that asked while the snapshot was invalidated showed the
+    /// branch without counts. An identical refresh must still repaint it.
+    #[test]
+    fn identical_refresh_repaints_a_prompt_shown_without_counts() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = PathBuf::from("/repo");
+        let git_dir = workdir.join(".git");
+        let status = fixture("main");
+        let (sender, events) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_CAP);
+        state.add_subscriber(Subscriber {
+            sender,
+            cwd_filter: None,
+            shell_cwd: None,
+        });
+        state.observe_git_dir(&git_dir, &workdir, Instant::now());
+        assert!(state.insert(&workdir, &git_dir, status.clone(), Instant::now()));
+        state.invalidate_worktree(workdir.clone(), Instant::now());
+        let (reply, response) = mpsc::channel();
+        let (tx, _rx) = mpsc::channel();
+        state.request_prompt_status(
+            StateMsg::GetPromptStatus {
+                workdir: workdir.clone(),
+                git_dir: git_dir.clone(),
+                branch: "main".into(),
+                detached: false,
+                stamp: MetadataStamp::default(),
+                reply,
+                snapshot_ready: mpsc::channel().0,
+                deadline: Instant::now(),
+                tx,
+            },
+            TTL,
+        );
+        assert_eq!(response.try_recv().unwrap(), Response::Refreshing(None));
+        while events.try_recv().is_ok() {}
+        state.pending_broadcasts.clear();
+        state.last_broadcast.clear();
+
+        // The queued refresh is the one that finishes.
+        state.refresh_queue.clear();
+        state.refreshing.insert(workdir.clone());
+        let pending = state.finish_refresh(
+            workdir.clone(),
+            &git_dir,
+            Instant::now(),
+            MetadataStamp::default(),
+            Some(status.clone()),
+        );
+        assert!(pending.is_empty());
+        assert!(
+            events.try_recv().is_ok(),
+            "the countless prompt was not repainted"
+        );
+
+        // The debt is paid: the next identical refresh stays quiet.
+        state.last_broadcast.clear();
+        state.refreshing.insert(workdir.clone());
+        let _ = state.finish_refresh(
+            workdir,
+            &git_dir,
+            Instant::now(),
+            MetadataStamp::default(),
+            Some(status),
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "identical refresh broadcast twice"
         );
     }
 
