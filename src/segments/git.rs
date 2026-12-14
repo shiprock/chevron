@@ -322,8 +322,6 @@ pub fn render_segment(status: Option<&RepoStatus>, from_bg: Option<u8>) -> (Stri
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptFreshness {
     Current,
-    #[cfg(any(feature = "daemon", test))]
-    Stale,
     BranchOnly,
 }
 
@@ -337,17 +335,12 @@ pub(crate) fn render_prompt_segment(
     };
 
     let mut out = String::with_capacity(512);
-    let marker = if freshness == PromptFreshness::Current {
-        ""
-    } else {
-        " ~"
-    };
 
     if s.is_dirty() {
         // Pink bar: arrow from previous(usually path 237) to 161
         let _ = write!(
             out,
-            "{} {}{BRANCH_ICON} {}{marker} ",
+            "{} {}{BRANCH_ICON} {} ",
             arrow(from_bg, 161),
             fg(15),
             s.branch,
@@ -415,7 +408,7 @@ pub(crate) fn render_prompt_segment(
         if s.stashed > 0 {
             let _ = write!(
                 out,
-                "{} {}{BRANCH_ICON} {}{marker} {}{}{ARROW} {}{}\u{2691} {}{}{ARROW}",
+                "{} {}{BRANCH_ICON} {} {}{}{ARROW} {}{}\u{2691} {}{}{ARROW}",
                 arrow(from_bg, branch_bg),
                 fg(label_color),
                 s.branch,
@@ -429,7 +422,7 @@ pub(crate) fn render_prompt_segment(
         } else {
             let _ = write!(
                 out,
-                "{} {}{BRANCH_ICON} {}{marker} {}{}{ARROW}",
+                "{} {}{BRANCH_ICON} {} {}{}{ARROW}",
                 arrow(from_bg, branch_bg),
                 fg(label_color),
                 s.branch,
@@ -506,14 +499,17 @@ mod tests {
         }
     }
 
+    /// Cached counts render exactly like fresh ones: a staleness marker
+    /// appeared on nearly every prompt and its removal by the live repaint
+    /// shifted the line. Only unknown counts look different (blue).
     #[test]
     fn only_unknown_counts_use_blue() {
         let status = clean_status();
-        let (cached, _) = render_prompt_segment(Some(&status), Some(237), PromptFreshness::Stale);
+        let (cached, _) = render_prompt_segment(Some(&status), Some(237), PromptFreshness::Current);
         let (branch_only, _) =
             render_prompt_segment(Some(&status), Some(237), PromptFreshness::BranchOnly);
-        assert!(cached.contains(bg(148)) && cached.contains(" ~"));
-        assert!(branch_only.contains(bg(25)) && branch_only.contains(" ~"));
+        assert!(cached.contains(bg(148)) && !cached.contains('~'));
+        assert!(branch_only.contains(bg(25)) && !branch_only.contains('~'));
     }
 
     // ── Behavior tests (using top-level render() against real repos) ────

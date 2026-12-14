@@ -189,8 +189,10 @@ pub(super) fn prompt_status(
     let request = proto::Request::PromptStatus(cwd.to_path_buf());
     match request_response(&conn, &request, query_timeout(), response_timeout, deadline) {
         Some(proto::Response::Status(status)) => (status, PromptFreshness::Current),
-        Some(proto::Response::Recent(status)) => (Some(status), PromptFreshness::Current),
-        Some(proto::Response::Refreshing(Some(status))) => (Some(status), PromptFreshness::Stale),
+        // Older daemons still answer STALE; cached counts render as-is.
+        Some(proto::Response::Recent(status) | proto::Response::Refreshing(Some(status))) => {
+            (Some(status), PromptFreshness::Current)
+        }
         Some(proto::Response::Branch(status)) => (Some(status), PromptFreshness::BranchOnly),
         _ => (
             first_branch.or_else(|| branch_only(cwd)),

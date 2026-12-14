@@ -151,9 +151,9 @@ Older daemons fall back to shell-side filtering until restarted.
 Interactive prompts show the Git branch on the first paint. When the daemon
 has no snapshot for that branch and worktree, it gives the background Git
 scan up to 100 ms to finish. This also applies when the prompt starts the
-daemon. A `~` marks pending or outdated counts.
-Blue marks a branch whose counts are still unknown. Cached results
-keep their status color while the daemon refreshes them.
+daemon. Blue marks a branch whose counts are still unknown. Cached results
+render unchanged while the daemon refreshes them in the background; live
+refresh repaints the prompt only when the refreshed counts differ.
 With live refresh off, later results appear on the next prompt and the
 current input line stays steady. Standalone Git queries still wait for a
 full result.

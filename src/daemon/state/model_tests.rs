@@ -1,4 +1,4 @@
-use super::{MAX_STALE_AGE, STALE_MARKER_AGE, State, TTL, open_memory_db};
+use super::{MAX_STALE_AGE, State, TTL, open_memory_db};
 use crate::daemon::proto::Response;
 use crate::segments::git::RepoStatus;
 use proptest::prelude::*;
@@ -70,7 +70,7 @@ fn gitdir(worktree: usize, location: usize) -> PathBuf {
 }
 
 fn expected_reply(repo: &Worktree, now: Instant) -> Response {
-    let Some((scan, installed)) = repo.cache else {
+    let Some((scan, _installed)) = repo.cache else {
         return Response::Refreshing(None);
     };
     if scan.git_dir != repo.git_dir
@@ -81,10 +81,6 @@ fn expected_reply(repo: &Worktree, now: Instant) -> Response {
     }
     if scan.generation == repo.generation && now.duration_since(scan.started) < TTL {
         Response::Status(Some(scan.status()))
-    } else if scan.generation != repo.generation
-        || now.duration_since(installed) >= STALE_MARKER_AGE
-    {
-        Response::Refreshing(Some(scan.status()))
     } else {
         Response::Recent(scan.status())
     }

@@ -40,7 +40,6 @@ pub const TTL: Duration = Duration::from_millis(100);
 // Bound the number of concurrent Git scans and cold callers per worktree.
 const MAX_REFRESHES: usize = 4;
 const MAX_COLD_WAITERS: usize = 16;
-const STALE_MARKER_AGE: Duration = Duration::from_secs(1);
 const MAX_STALE_AGE: Duration = Duration::from_secs(30);
 
 /// Soft cap on simultaneously-watched repos. Linux default
@@ -91,7 +90,6 @@ struct CacheEntry {
     git_dir: PathBuf,
     status: RepoStatus,
     computed_at: Instant,
-    stored_at: Instant,
 }
 
 struct GitRefresh {
@@ -327,11 +325,6 @@ impl State {
             .is_some_and(|at| *at >= entry.computed_at)
     }
 
-    fn show_stale_marker(&self, workdir: &Path, entry: &CacheEntry, now: Instant) -> bool {
-        self.was_invalidated(workdir, entry)
-            || now.duration_since(entry.stored_at) >= STALE_MARKER_AGE
-    }
-
     fn prompt_status(
         &mut self,
         workdir: &Path,
@@ -360,10 +353,9 @@ impl State {
                 return Response::Status(Some(entry.status.clone()));
             }
         }
+        // Serve any bounded-age snapshot as-is and refresh it behind the
+        // prompt; a changed result reaches live prompts as a redraw.
         match entry.filter(|entry| entry.is_fresh(now, MAX_STALE_AGE)) {
-            Some(entry) if self.show_stale_marker(workdir, entry, now) => {
-                Response::Refreshing(Some(entry.status.clone()))
-            }
             Some(entry) => Response::Recent(entry.status.clone()),
             None => Response::Refreshing(None),
         }
@@ -444,11 +436,10 @@ impl State {
         let waiters = self.refresh_waiters.remove(&workdir);
         if let Some(status) = status {
             let now = Instant::now();
-            let redraw = self.cache.get(&workdir).is_none_or(|entry| {
-                entry.git_dir != git_dir
-                    || entry.status != status
-                    || self.show_stale_marker(&workdir, entry, now)
-            });
+            let redraw = self
+                .cache
+                .get(&workdir)
+                .is_none_or(|entry| entry.git_dir != git_dir || entry.status != status);
             // A tracked worktree retained its invalidation history for
             // the entire scan. Evictions in other worktrees are irrelevant.
             let installed = self.install_at(&workdir, git_dir, status, computed_at, now);
@@ -460,8 +451,9 @@ impl State {
                     let _ = waiter.reply.send(entry.status.clone());
                 }
             }
-            // Announce new, changed, or visibly stale results. If an
-            // invalidation beat the scan, let live prompts request a retry.
+            // Announce new or changed results only: an identical refresh
+            // would repaint the same prompt. If an invalidation beat the
+            // scan, let live prompts request a retry.
             if redraw || !installed {
                 self.broadcast_git_paced(workdir, now);
             }
@@ -525,7 +517,6 @@ impl State {
                     git_dir: git_dir.to_path_buf(),
                     status,
                     computed_at,
-                    stored_at: now,
                 },
             );
         }
@@ -1493,7 +1484,7 @@ mod tests {
         assert!(state.get(&workdir, &git_dir, test_ttl()).is_none());
         assert_eq!(
             state.prompt_status(&workdir, &git_dir, ("main", false), test_ttl()),
-            Response::Refreshing(Some(status))
+            Response::Recent(status)
         );
         assert_eq!(
             state.prompt_status(
@@ -1505,6 +1496,58 @@ mod tests {
             Response::Refreshing(None)
         );
         assert!(!state.insert(&workdir, &git_dir, fixture("outdated"), started));
+    }
+
+    /// Age alone never changes the reply: an entry older than a second is
+    /// served as-is (it used to come back STALE and paint a `~` that the
+    /// live repaint then removed, shifting the prompt).
+    #[test]
+    fn aged_snapshot_is_served_as_recent() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = PathBuf::from("/repo");
+        let git_dir = workdir.join(".git");
+        let status = fixture("main");
+        let stored = Instant::now();
+        assert!(state.insert_at(&workdir, &git_dir, status.clone(), stored, stored));
+        assert_eq!(
+            state.prompt_status_at(
+                &workdir,
+                &git_dir,
+                ("main", false),
+                TTL,
+                stored + Duration::from_secs(2)
+            ),
+            Response::Recent(status)
+        );
+    }
+
+    /// A refresh that reproduces the served counts must not wake live
+    /// shells: the repaint would redraw an identical prompt.
+    #[test]
+    fn identical_refresh_after_invalidation_does_not_broadcast() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = PathBuf::from("/repo");
+        let git_dir = workdir.join(".git");
+        let status = fixture("main");
+        let (sender, events) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_CAP);
+        state.add_subscriber(Subscriber {
+            sender,
+            cwd_filter: None,
+            shell_cwd: None,
+        });
+        state.observe_git_dir(&git_dir, &workdir, Instant::now());
+        assert!(state.insert(&workdir, &git_dir, status.clone(), Instant::now()));
+        state.invalidate_worktree(workdir.clone(), Instant::now());
+        while events.try_recv().is_ok() {}
+        state.pending_broadcasts.clear();
+
+        state.refreshing.insert(workdir.clone());
+        state.finish_refresh(workdir, &git_dir, Instant::now(), Some(status));
+        assert!(events.try_recv().is_err(), "identical refresh broadcast");
+        assert!(
+            state.pending_broadcasts.is_empty(),
+            "identical refresh queued a broadcast"
+        );
     }
 
     #[test]
