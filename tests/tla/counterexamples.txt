@@ -46,6 +46,7 @@ RepositoryIdentity ValidateScan INVARIANT NoMixedScan
 RepositoryIdentity MatchLookup INVARIANT NoWrongLookup
 PromptDeadline DeadlineWins PROPERTY TightBudgetReturns
 PromptDeadline DeadlineWins INVARIANT NoLateFullReply
+PromptDeadline CapBudget INVARIANT NoLateFullReply
 SpoolCapacity Serialized INVARIANT BoundedSpool
 WatchCoverage FanOut INVARIANT Routing
 WatchCoverage KeepShared INVARIANT WatchRetained
@@ -79,3 +80,5 @@ WarmPrompt DropInvalidated INVARIANT NoKnownStaleCounts
 WarmPrompt CheckStamp INVARIANT MetadataChangeNeverShowsOldCounts
 WarmPrompt.slow CheckStamp INVARIANT MetadataChangeNeverShowsOldCounts
 WarmPrompt.slow DropInvalidated INVARIANT MetadataChangeNeverShowsOldCounts
+WarmPrompt BranchAfterCommand INVARIANT NoStaleAfterCommand
+WarmPrompt.slow BranchAfterCommand INVARIANT NoStaleAfterCommand

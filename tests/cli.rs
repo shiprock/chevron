@@ -1752,7 +1752,7 @@ fn foreground_prompt_enforces_deadline_on_fragmented_replies() {
                 }
                 assert!(matches!(
                     proto::decode_request(&line),
-                    Ok(Request::PromptStatus(_))
+                    Ok(Request::PromptStatusWait { .. })
                 ));
                 let delay = if fragment_hello {
                     Duration::ZERO
@@ -1780,9 +1780,11 @@ fn foreground_prompt_legacy_status_shares_the_original_deadline() {
     use std::io::Write as _;
     use std::time::Duration;
 
-    // Allow a full second of scheduling slack for the legacy request on
+    // Allow a full second of scheduling slack for the legacy requests on
     // loaded macOS runners. Each response fits its own budget, but together
     // they exceed the original deadline. Resetting it would accept the reply.
+    // The oldest daemons know neither prompt request, so the client retries
+    // twice on the same connection.
     const BUDGET_MS: u64 = 1500;
     for old_peer_delay in [Duration::ZERO, Duration::from_millis(500)] {
         let stdout = scripted_foreground_prompt(BUDGET_MS, move |reader| {
@@ -1791,12 +1793,17 @@ fn foreground_prompt_legacy_status_shares_the_original_deadline() {
                 Ok(Request::Hello(_))
             ));
             writeln!(reader.get_mut(), "HELLO {}", proto::PROTO_VERSION).unwrap();
+            let unsupported = proto::encode_response(&Response::Err("malformed request".into()));
+            assert!(matches!(
+                proto::decode_request(&read_socket_line(reader)),
+                Ok(Request::PromptStatusWait { .. })
+            ));
+            writeln!(reader.get_mut(), "{unsupported}").unwrap();
             assert!(matches!(
                 proto::decode_request(&read_socket_line(reader)),
                 Ok(Request::PromptStatus(_))
             ));
             std::thread::sleep(old_peer_delay);
-            let unsupported = proto::encode_response(&Response::Err("malformed request".into()));
             writeln!(reader.get_mut(), "{unsupported}").unwrap();
             assert!(matches!(
                 proto::decode_request(&read_socket_line(reader)),
@@ -1817,6 +1824,34 @@ fn foreground_prompt_legacy_status_shares_the_original_deadline() {
             "old_peer_delay={old_peer_delay:?}: {stdout}"
         );
     }
+}
+
+/// A daemon from before `PROMPT_STATUS_WAIT` still answers the prompt
+/// request it knows, on the same connection.
+#[test]
+fn foreground_prompt_falls_back_to_prompt_status_on_an_older_daemon() {
+    use chevron::daemon::proto::{self, Request, Response};
+    use std::io::Write as _;
+
+    let stdout = scripted_foreground_prompt(1500, |reader| {
+        assert!(matches!(
+            proto::decode_request(&read_socket_line(reader)),
+            Ok(Request::Hello(_))
+        ));
+        writeln!(reader.get_mut(), "HELLO {}", proto::PROTO_VERSION).unwrap();
+        assert!(matches!(
+            proto::decode_request(&read_socket_line(reader)),
+            Ok(Request::PromptStatusWait { .. })
+        ));
+        let unsupported = proto::encode_response(&Response::Err("malformed request".into()));
+        writeln!(reader.get_mut(), "{unsupported}").unwrap();
+        assert!(matches!(
+            proto::decode_request(&read_socket_line(reader)),
+            Ok(Request::PromptStatus(_))
+        ));
+        let _ = reader.get_mut().write_all(daemon_prompt_reply().as_bytes());
+    });
+    assert!(stdout.contains("daemon-reply"), "{stdout}");
 }
 
 fn scripted_foreground_prompt(

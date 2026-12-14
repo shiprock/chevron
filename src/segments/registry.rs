@@ -131,8 +131,14 @@ impl Segment for GitSegment {
     }
 
     fn render(&self, ctx: &mut PromptContext, from_bg: Option<u8>) -> SegmentOutput {
-        let (status, freshness) =
-            crate::daemon::prompt_status_for_cwd(std::path::Path::new(&ctx.pwd));
+        // The shell marks the render that follows a command, whose effects
+        // a cached snapshot may not include.
+        let after_command = std::env::var_os("CHEVRON_CMD_RAN").is_some_and(|ran| ran == "1");
+        let (status, freshness) = crate::daemon::prompt_status_for_cwd(
+            std::path::Path::new(&ctx.pwd),
+            crate::daemon::prompt_wait(&ctx.config),
+            after_command,
+        );
         let (text, end_bg) = git::render_prompt_segment(status.as_ref(), from_bg, freshness);
         ctx.repo_status = status;
         SegmentOutput { text, end_bg }

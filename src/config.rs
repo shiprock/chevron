@@ -47,6 +47,8 @@ pub struct SegmentConfig {
     /// Cache TTL in seconds (`custom_command` segment). Default: 30.
     pub cache_secs: Option<u64>,
     /// Command timeout in milliseconds (`custom_command` segment). Default: 500.
+    /// For the `git` segment, the longest wait for current counts. Default: 300;
+    /// `0` never waits; at most 1000. Env override: `CHEVRON_GIT_WAIT_MS`.
     pub timeout_ms: Option<u64>,
     /// `[segment.path].repo_relative` — render paths relative to the
     /// containing git repo's parent dir when inside a repo. Default: true.

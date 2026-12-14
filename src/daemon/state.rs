@@ -41,11 +41,11 @@ pub const TTL: Duration = Duration::from_millis(100);
 const MAX_REFRESHES: usize = 4;
 const MAX_COLD_WAITERS: usize = 16;
 const MAX_STALE_AGE: Duration = Duration::from_secs(30);
-/// A prompt waits for a new scan of an aged snapshot only when the worktree's
-/// last scan took at most this long, a quarter of the prompt's wait. Such a
-/// scan adds little latency and usually lands in time even when a refresh is
-/// already running. Slower worktrees get the snapshot at once.
-const WARM_WAIT_SCAN_LIMIT: Duration = Duration::from_millis(25);
+/// Least time a prompt waits for a scan that its worktree's history says
+/// will land within the caller's limit.
+const PROMPT_WAIT_FLOOR: Duration = Duration::from_millis(100);
+/// Scans remembered per worktree to estimate the next one.
+const SCAN_HISTORY_LEN: usize = 8;
 
 /// Soft cap on simultaneously-watched repos. Linux default
 /// `fs.inotify.max_user_watches` is 8192 system-wide; a recursive watch
@@ -95,10 +95,46 @@ struct CacheEntry {
     git_dir: PathBuf,
     status: RepoStatus,
     computed_at: Instant,
-    /// Time from the start of the scan to its installation.
-    scan_time: Duration,
     /// Git metadata as of the start of the scan.
     stamp: MetadataStamp,
+}
+
+/// Durations of a worktree's recent scans, installed or not, for one Git
+/// directory. A scan that failed or timed out counts with its elapsed time.
+#[derive(Debug, Default)]
+struct ScanHistory {
+    git_dir: PathBuf,
+    samples: [Duration; SCAN_HISTORY_LEN],
+    len: usize,
+    next: usize,
+}
+
+impl ScanHistory {
+    fn record(&mut self, git_dir: &Path, elapsed: Duration) {
+        if self.git_dir != git_dir {
+            *self = Self {
+                git_dir: git_dir.to_path_buf(),
+                ..Self::default()
+            };
+        }
+        self.samples[self.next] = elapsed;
+        self.next = (self.next + 1) % SCAN_HISTORY_LEN;
+        self.len = (self.len + 1).min(SCAN_HISTORY_LEN);
+    }
+
+    /// The expected duration of the next scan: the second slowest of the
+    /// recent scans, so one cold or loaded scan does not decide, or the
+    /// slowest while there are too few to discount one.
+    fn estimate(&self, git_dir: &Path) -> Option<Duration> {
+        if self.len == 0 || self.git_dir != git_dir {
+            return None;
+        }
+        let mut samples = self.samples;
+        let samples = &mut samples[..self.len];
+        samples.sort_unstable();
+        let rank = if samples.len() >= 4 { 2 } else { 1 };
+        Some(samples[samples.len() - rank])
+    }
 }
 
 /// Modification times and inodes of the Git metadata that prompt counts
@@ -230,8 +266,14 @@ pub enum StateMsg {
         branch: String,
         detached: bool,
         stamp: MetadataStamp,
-        reply: Sender<Response>,
+        /// The shell ran a command since its last prompt, so a snapshot
+        /// may predate the command's effects.
+        after_command: bool,
+        /// The answer, and until when the caller may wait on
+        /// `snapshot_ready` for a scan that started after the request.
+        reply: Sender<(Response, Option<Instant>)>,
         snapshot_ready: Sender<RepoStatus>,
+        /// The latest the caller accepts an answer.
         deadline: Instant,
         tx: Sender<StateMsg>,
     },
@@ -356,6 +398,10 @@ struct State {
     /// installed scan. The next install must repaint live prompts even when
     /// its counts match the cached ones.
     owed_redraws: HashSet<PathBuf>,
+    /// `workdir → recent scan durations`. Sets how long a prompt waits.
+    scan_history: HashMap<PathBuf, ScanHistory>,
+    /// `workdir → start of its running scan`.
+    scan_started: HashMap<PathBuf, Instant>,
 }
 
 impl State {
@@ -386,6 +432,8 @@ impl State {
             last_broadcast: HashMap::new(),
             pending_broadcasts: Vec::new(),
             owed_redraws: HashSet::new(),
+            scan_history: HashMap::new(),
+            scan_started: HashMap::new(),
         }
     }
 
@@ -468,8 +516,10 @@ impl State {
     }
 
     /// Answer a prompt from the cache and queue a refresh when the answer is
-    /// not current. The caller waits for that refresh when it has no usable
-    /// snapshot or when the worktree scans fast enough to wait for.
+    /// not current. The caller waits for that refresh as long as the
+    /// worktree's scan history says it can land before the deadline. After
+    /// a command, a snapshot may predate the command's effects, so the
+    /// fallback is the branch without counts.
     fn request_prompt_status(&mut self, msg: StateMsg, ttl: Duration) {
         let StateMsg::GetPromptStatus {
             workdir,
@@ -477,6 +527,7 @@ impl State {
             branch,
             detached,
             stamp,
+            after_command,
             reply,
             snapshot_ready,
             deadline,
@@ -487,23 +538,29 @@ impl State {
         };
         let requested = Instant::now();
         self.observe_stamp(&workdir, &stamp, requested);
-        let status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
+        let ttl = if after_command { Duration::ZERO } else { ttl };
+        let mut status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
+        if after_command && matches!(status, Response::Recent(_)) {
+            status = Response::Refreshing(None);
+        }
         let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
         if status == Response::Refreshing(None) {
             self.owed_redraws.insert(workdir.clone());
         }
-        let wait = match status {
-            Response::Refreshing(None) => true,
-            Response::Recent(_) => self.waits_for_scan(&workdir),
-            _ => false,
-        };
+        let wait_until = refresh
+            .then(|| {
+                let limit = deadline.saturating_duration_since(requested);
+                self.wait_budget(&workdir, &git_dir, limit, requested)
+            })
+            .flatten()
+            .map(|budget| requested + budget);
         // Dropping `snapshot_ready` releases the listener at once.
-        let snapshot_ready = wait.then_some(ColdWaiter {
+        let snapshot_ready = wait_until.map(|deadline| ColdWaiter {
             deadline,
             requested,
             reply: snapshot_ready,
         });
-        let _ = reply.send(status);
+        let _ = reply.send((status, wait_until));
         if refresh {
             self.queue_refresh(
                 GitRefresh {
@@ -514,6 +571,37 @@ impl State {
                 snapshot_ready,
             );
         }
+    }
+
+    /// How long a prompt may wait for a scan that starts after its request,
+    /// or `None` when that scan is not expected within `limit`. A running
+    /// scan started too early to answer, so its remainder comes first.
+    /// Without history the prompt waits the whole limit once.
+    fn wait_budget(
+        &self,
+        workdir: &Path,
+        git_dir: &Path,
+        limit: Duration,
+        now: Instant,
+    ) -> Option<Duration> {
+        if limit.is_zero() {
+            return None;
+        }
+        let Some(estimate) = self
+            .scan_history
+            .get(workdir)
+            .and_then(|history| history.estimate(git_dir))
+        else {
+            return Some(limit);
+        };
+        let running = self
+            .scan_started
+            .get(workdir)
+            .map_or(Duration::ZERO, |started| {
+                estimate.saturating_sub(now.saturating_duration_since(*started))
+            });
+        let expected = estimate + running;
+        (expected <= limit).then(|| (expected * 3 / 2).clamp(PROMPT_WAIT_FLOOR.min(limit), limit))
     }
 
     /// Treat a cached scan whose metadata stamp differs from the request's as
@@ -527,14 +615,6 @@ impl State {
         {
             self.invalidate_worktree(workdir.to_path_buf(), now);
         }
-    }
-
-    /// Whether a prompt served an aged snapshot of `workdir` should wait for
-    /// a new scan. Scans that fit the wait show changes on the next prompt.
-    fn waits_for_scan(&self, workdir: &Path) -> bool {
-        self.cache
-            .get(workdir)
-            .is_some_and(|entry| entry.scan_time <= WARM_WAIT_SCAN_LIMIT)
     }
 
     fn queue_refresh(&mut self, refresh: GitRefresh, snapshot_ready: Option<ColdWaiter>) {
@@ -595,6 +675,8 @@ impl State {
                     });
                 });
             if worker.is_ok() {
+                self.scan_started
+                    .insert(refresh_key.clone(), Instant::now());
                 self.refreshing.insert(refresh_key);
             } else {
                 self.refresh_waiters.remove(&refresh_key);
@@ -616,6 +698,14 @@ impl State {
         if !self.refreshing.remove(&workdir) {
             return Vec::new();
         }
+        self.scan_started.remove(&workdir);
+        self.scan_history
+            .entry(workdir.clone())
+            .or_default()
+            .record(
+                git_dir,
+                Instant::now().saturating_duration_since(computed_at),
+            );
         let waiters = self.refresh_waiters.remove(&workdir).unwrap_or_default();
         // A failed scan has nothing to offer; its callers fall back.
         let Some(status) = status else {
@@ -754,7 +844,6 @@ impl State {
                     git_dir: git_dir.to_path_buf(),
                     status,
                     computed_at,
-                    scan_time: now.saturating_duration_since(computed_at),
                     stamp,
                 },
             );
@@ -948,6 +1037,8 @@ impl State {
         self.last_metadata_change.remove(&stale_workdir);
         self.last_broadcast.remove(&stale_workdir);
         self.owed_redraws.remove(&stale_workdir);
+        self.scan_history.remove(&stale_workdir);
+        self.scan_started.remove(&stale_workdir);
         self.pending_broadcasts
             .retain(|path| path != &stale_workdir);
     }
@@ -1871,6 +1962,7 @@ mod tests {
                 branch: "main".into(),
                 detached: false,
                 stamp: MetadataStamp::default(),
+                after_command: false,
                 reply,
                 snapshot_ready: mpsc::channel().0,
                 deadline: Instant::now(),
@@ -1878,7 +1970,7 @@ mod tests {
             },
             TTL,
         );
-        assert_eq!(response.try_recv().unwrap(), Response::Refreshing(None));
+        assert_eq!(response.try_recv().unwrap().0, Response::Refreshing(None));
         while events.try_recv().is_ok() {}
         state.pending_broadcasts.clear();
         state.last_broadcast.clear();
@@ -1958,8 +2050,190 @@ mod tests {
         }
     }
 
-    /// A worktree whose scans take longer than the warm wait limit keeps the
-    /// instant snapshot: waiting would cost the prompt the full deadline.
+    #[test]
+    fn scan_history_discounts_one_slow_scan_and_resets_with_its_git_dir() {
+        let ms = Duration::from_millis;
+        let (git, other) = (Path::new("/repo/.git"), Path::new("/other/.git"));
+        let mut history = ScanHistory::default();
+        assert_eq!(history.estimate(git), None);
+        // Too few samples to discount one: the slowest decides.
+        for elapsed in [ms(20), ms(400), ms(30)] {
+            history.record(git, elapsed);
+        }
+        assert_eq!(history.estimate(git), Some(ms(400)));
+        // From four samples on, one outlier is ignored.
+        history.record(git, ms(25));
+        assert_eq!(history.estimate(git), Some(ms(30)));
+        assert_eq!(history.estimate(other), None);
+        // Eight later scans push the outlier out of the window.
+        for _ in 0..SCAN_HISTORY_LEN {
+            history.record(git, ms(10));
+        }
+        assert_eq!(history.estimate(git), Some(ms(10)));
+        // Two slow scans in the window raise the estimate.
+        history.record(git, ms(200));
+        history.record(git, ms(300));
+        assert_eq!(history.estimate(git), Some(ms(200)));
+        history.record(other, ms(5));
+        assert_eq!(history.estimate(git), None);
+        assert_eq!(history.estimate(other), Some(ms(5)));
+    }
+
+    #[test]
+    fn wait_budget_follows_the_scan_history_within_the_limit() {
+        let ms = Duration::from_millis;
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = PathBuf::from("/repo");
+        let git_dir = workdir.join(".git");
+        let now = Instant::now();
+        let budget = |state: &State, limit| state.wait_budget(&workdir, &git_dir, limit, now);
+        // No history: wait the whole limit once. No limit: never wait.
+        assert_eq!(budget(&state, ms(300)), Some(ms(300)));
+        assert_eq!(budget(&state, Duration::ZERO), None);
+        let record = |state: &mut State, elapsed| {
+            state
+                .scan_history
+                .entry(workdir.clone())
+                .or_default()
+                .record(&git_dir, elapsed);
+        };
+        // Fast scans wait at least the floor, but never past the limit.
+        record(&mut state, ms(20));
+        assert_eq!(budget(&state, ms(300)), Some(PROMPT_WAIT_FLOOR));
+        assert_eq!(budget(&state, ms(50)), Some(ms(50)));
+        // Scans that fit get half again as long.
+        record(&mut state, ms(120));
+        assert_eq!(budget(&state, ms(300)), Some(ms(180)));
+        assert_eq!(budget(&state, ms(150)), Some(ms(150)));
+        // A scan that cannot land within the limit is not waited for.
+        assert_eq!(budget(&state, ms(100)), None);
+        // A running scan started too early to answer: its remainder counts.
+        state
+            .scan_started
+            .insert(workdir.clone(), now.checked_sub(ms(20)).unwrap());
+        assert_eq!(budget(&state, ms(300)), Some(ms(300)));
+        assert_eq!(budget(&state, ms(200)), None);
+        state
+            .scan_started
+            .insert(workdir.clone(), now.checked_sub(ms(500)).unwrap());
+        assert_eq!(budget(&state, ms(300)), Some(ms(180)));
+    }
+
+    /// Every finished scan counts toward the estimate, including one an
+    /// invalidation outdated and one that failed.
+    #[test]
+    fn rejected_and_failed_scans_join_the_history() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = PathBuf::from("/repo");
+        let git_dir = workdir.join(".git");
+        state.observe_git_dir(&git_dir, &workdir, Instant::now());
+        let started = Instant::now()
+            .checked_sub(Duration::from_millis(40))
+            .unwrap();
+        state.refreshing.insert(workdir.clone());
+        state.invalidate_worktree(workdir.clone(), Instant::now());
+        let stamp = MetadataStamp::default();
+        state.finish_refresh(
+            workdir.clone(),
+            &git_dir,
+            started,
+            stamp.clone(),
+            Some(fixture("main")),
+        );
+        assert!(
+            !state.cache.contains_key(&workdir),
+            "the outdated scan installed"
+        );
+        state.refreshing.insert(workdir.clone());
+        state.finish_refresh(workdir.clone(), &git_dir, started, stamp, None);
+        let history = &state.scan_history[&workdir];
+        assert_eq!(history.len, 2);
+        assert!(history.estimate(&git_dir).unwrap() >= Duration::from_millis(40));
+    }
+
+    /// After a command, a cached snapshot may predate the command's effects:
+    /// even one within the TTL is rescanned, and a missed scan falls back to
+    /// the branch without counts, which the next install repaints.
+    #[test]
+    fn after_a_command_the_prompt_never_falls_back_to_cached_counts() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = PathBuf::from("/repo");
+        let git_dir = workdir.join(".git");
+        state.observe_git_dir(&git_dir, &workdir, Instant::now());
+        assert!(state.insert(&workdir, &git_dir, fixture("main"), Instant::now()));
+        let ask = |state: &mut State, after_command| {
+            let (reply, response) = mpsc::channel();
+            let (tx, _rx) = mpsc::channel();
+            state.request_prompt_status(
+                StateMsg::GetPromptStatus {
+                    workdir: workdir.clone(),
+                    git_dir: git_dir.clone(),
+                    branch: "main".into(),
+                    detached: false,
+                    stamp: MetadataStamp::default(),
+                    after_command,
+                    reply,
+                    snapshot_ready: mpsc::channel().0,
+                    deadline: Instant::now() + Duration::from_millis(300),
+                    tx,
+                },
+                Duration::from_mins(1),
+            );
+            response.try_recv().unwrap()
+        };
+        let (fresh, wait) = ask(&mut state, false);
+        assert_eq!(fresh, Response::Status(Some(fixture("main"))));
+        assert_eq!(wait, None);
+        assert!(!state.owed_redraws.contains(&workdir));
+        let (after, wait) = ask(&mut state, true);
+        assert_eq!(after, Response::Refreshing(None));
+        assert!(wait.is_some(), "the prompt did not wait for the rescan");
+        assert!(state.owed_redraws.contains(&workdir));
+    }
+
+    /// The prompt after a command that edited files shows the new counts, or
+    /// the branch without counts if the scan misses its deadline, but never
+    /// the counts from before the edit. No watcher runs, so only the prompt
+    /// request can notice the edits.
+    #[test]
+    fn prompt_after_an_editing_command_never_shows_the_old_counts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut repo = crate::segments::testutil::init_repo(tmp.path());
+        let before = RepoStatus::compute(&mut repo).untracked;
+        let state = State::with_scan(None, open_memory_db().unwrap(), Arc::new(git_scan::compute));
+        let (tx, rx) = mpsc::channel();
+        let actor = std::thread::spawn(move || run_inner(rx, TTL, state));
+        let prompt = |after_command| {
+            super::super::listener::handle_prompt_status(
+                tmp.path(),
+                &tx,
+                super::super::DEFAULT_PROMPT_WAIT,
+                after_command,
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(prompt(false), Response::Status(Some(_))) {
+            assert!(Instant::now() < deadline, "the first scan never finished");
+        }
+        let mut current = 0;
+        for edit in 1..=20 {
+            std::fs::write(tmp.path().join(format!("edit-{edit}")), "new").unwrap();
+            match prompt(true) {
+                Response::Status(Some(status)) => {
+                    assert_eq!(status.untracked, before + edit, "edit {edit}");
+                    current += 1;
+                }
+                Response::Branch(status) => assert_eq!(status.untracked, 0),
+                response => panic!("edit {edit} showed cached counts: {response:?}"),
+            }
+        }
+        assert!(current > 0, "no prompt waited for its scan");
+        tx.send(StateMsg::Shutdown).unwrap();
+        actor.join().unwrap();
+    }
+
+    /// A worktree whose scans take longer than the prompt's limit keeps the
+    /// instant snapshot when no command ran: waiting could not succeed.
     #[test]
     fn slow_worktree_serves_its_aged_snapshot_without_waiting() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1972,7 +2246,8 @@ mod tests {
         let state = State::with_scan(None, open_memory_db().unwrap(), scan);
         let (tx, rx) = mpsc::channel();
         let actor = std::thread::spawn(move || run_inner(rx, TTL, state));
-        let prompt = |wait| super::super::listener::handle_prompt_status(tmp.path(), &tx, wait);
+        let prompt =
+            |wait| super::super::listener::handle_prompt_status(tmp.path(), &tx, wait, false);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while !matches!(prompt(Duration::from_secs(1)), Response::Status(Some(_))) {
@@ -1980,7 +2255,7 @@ mod tests {
         }
         std::thread::sleep(TTL + Duration::from_millis(50));
         let asked = Instant::now();
-        let response = prompt(Duration::from_secs(1));
+        let response = prompt(Duration::from_millis(250));
         assert!(matches!(response, Response::Recent(_)), "{response:?}");
         assert!(
             asked.elapsed() < scan_delay,
@@ -1991,9 +2266,10 @@ mod tests {
         actor.join().unwrap();
     }
 
-    /// A slow worktree serves aged snapshots without waiting, but never one
-    /// whose Git metadata changed since its scan, even before the watcher
-    /// reports the change. Here no watcher runs at all.
+    /// A worktree slower than the prompt's limit serves aged snapshots
+    /// without waiting, but never one whose Git metadata changed since its
+    /// scan, even before the watcher reports the change. Here no watcher
+    /// runs at all.
     #[test]
     fn slow_worktree_never_serves_counts_from_before_a_push() {
         use crate::segments::testutil::{init_repo, one_ahead_of_upstream, push_to};
@@ -2007,17 +2283,18 @@ mod tests {
         let state = State::with_scan(None, open_memory_db().unwrap(), scan);
         let (tx, rx) = mpsc::channel();
         let actor = std::thread::spawn(move || run_inner(rx, TTL, state));
-        let prompt = |wait| super::super::listener::handle_prompt_status(tmp.path(), &tx, wait);
+        let prompt =
+            |wait| super::super::listener::handle_prompt_status(tmp.path(), &tx, wait, false);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while !matches!(prompt(Duration::from_secs(1)), Response::Status(Some(s)) if s.ahead == 1) {
             assert!(Instant::now() < deadline, "the first scan never finished");
         }
         std::thread::sleep(TTL + Duration::from_millis(50));
-        assert!(matches!(prompt(Duration::from_secs(1)), Response::Recent(s) if s.ahead == 1));
+        assert!(matches!(prompt(Duration::from_millis(250)), Response::Recent(s) if s.ahead == 1));
 
         push_to(&repo, &upstream, pushed);
-        match prompt(super::super::PROMPT_COLD_WAIT) {
+        match prompt(super::super::LEGACY_PROMPT_WAIT) {
             Response::Branch(status) => assert_eq!(status.ahead, 0),
             response => panic!("expected the branch without counts: {response:?}"),
         }
@@ -3463,45 +3740,71 @@ mod tests {
         assert!(worktree_watch_dirs(root, 5).is_none());
     }
 
+    fn assert_within_watched_workdirs(state: &State, step: &str) {
+        let watched: HashSet<&PathBuf> = state.watches.keys().collect();
+        assert!(state.watches.len() <= MAX_WATCHES, "{step}: watches");
+        assert!(
+            state.last_query.keys().all(|k| watched.contains(k)),
+            "{step}: last_query"
+        );
+        assert!(
+            state.last_invalidated.keys().all(|k| watched.contains(k)),
+            "{step}: last_invalidated"
+        );
+        assert!(
+            state.last_broadcast.keys().all(|k| watched.contains(k)),
+            "{step}: last_broadcast"
+        );
+        assert!(
+            state.pending_broadcasts.iter().all(|k| watched.contains(k)),
+            "{step}: pending_broadcasts"
+        );
+        assert!(
+            state.cache.keys().all(|k| watched.contains(k)),
+            "{step}: cache"
+        );
+        assert!(
+            state
+                .last_metadata_change
+                .keys()
+                .all(|k| watched.contains(k)),
+            "{step}: last_metadata_change"
+        );
+        assert!(
+            state.owed_redraws.iter().all(|k| watched.contains(k)),
+            "{step}: owed_redraws"
+        );
+        assert!(
+            state.scan_history.keys().all(|k| watched.contains(k)),
+            "{step}: scan_history"
+        );
+        assert!(
+            state
+                .scan_started
+                .keys()
+                .all(|k| state.refreshing.contains(k)),
+            "{step}: scan_started"
+        );
+    }
+
     #[test]
     fn worktree_watch_dirs_none_when_not_a_repo() {
         let tmp = tempfile::TempDir::new().unwrap();
         assert!(worktree_watch_dirs(tmp.path(), 1000).is_none());
     }
+
     /// Per-worktree bookkeeping must stay bounded by the watch set for
     /// workdirs whose scans fail, whose repositories are gone, or whose
     /// completions are rejected. Every key of `last_query`,
-    /// `last_invalidated`, `last_broadcast`, `pending_broadcasts`, and
-    /// `cache` is a watched workdir, `watches` never exceeds
+    /// `last_invalidated`, `last_metadata_change`, `last_broadcast`,
+    /// `pending_broadcasts`, `owed_redraws`, `scan_history`, and `cache` is a
+    /// watched workdir, every running scan is in `refreshing`, `watches` never exceeds
     /// [`MAX_WATCHES`], and the refresh queue and waiters drain.
     #[test]
     fn per_worktree_state_stays_within_watched_workdirs() {
         let mut state = State::with_scan(None, open_memory_db().unwrap(), Arc::new(|_, _| None));
         let (tx, rx) = mpsc::channel();
-        let check = |state: &State, step: &str| {
-            let watched: HashSet<&PathBuf> = state.watches.keys().collect();
-            assert!(state.watches.len() <= MAX_WATCHES, "{step}: watches");
-            assert!(
-                state.last_query.keys().all(|k| watched.contains(k)),
-                "{step}: last_query"
-            );
-            assert!(
-                state.last_invalidated.keys().all(|k| watched.contains(k)),
-                "{step}: last_invalidated"
-            );
-            assert!(
-                state.last_broadcast.keys().all(|k| watched.contains(k)),
-                "{step}: last_broadcast"
-            );
-            assert!(
-                state.pending_broadcasts.iter().all(|k| watched.contains(k)),
-                "{step}: pending_broadcasts"
-            );
-            assert!(
-                state.cache.keys().all(|k| watched.contains(k)),
-                "{step}: cache"
-            );
-        };
+        let check = assert_within_watched_workdirs;
         let missing = PathBuf::from("/nonexistent/chevron-bounded-state");
         for i in 0..2 * MAX_WATCHES {
             // A query for a repository that no longer exists.

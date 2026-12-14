@@ -5,7 +5,7 @@ CONSTANTS Budget, KeepFragmentDeadline, KeepLegacyDeadline
 VARIABLES clock, cutoff, phase, fragments, outcome
 vars == <<clock, cutoff, phase, fragments, outcome>>
 
-Reading == {"hello", "prompt-status", "legacy-status"}
+Reading == {"hello", "prompt-wait", "prompt-status", "legacy-status"}
 Init ==
     /\ clock = 0 /\ cutoff = Budget /\ phase = "socket"
     /\ fragments = 0 /\ outcome = "pending"
@@ -31,7 +31,7 @@ ReadFragment ==
 
 FinishHello ==
     /\ phase = "hello" /\ clock < cutoff
-    /\ phase' = "prompt-status" /\ fragments' = 0
+    /\ phase' = "prompt-wait" /\ fragments' = 0
     /\ UNCHANGED <<clock, cutoff, outcome>>
 
 RejectHello ==
@@ -39,14 +39,22 @@ RejectHello ==
     /\ phase' = "done" /\ outcome' = "local-branch"
     /\ UNCHANGED <<clock, cutoff, fragments>>
 
+\* A daemon without PROMPT_STATUS_WAIT rejects it; the client retries the
+\* older prompt request on the same connection.
+UsePromptStatus ==
+    /\ phase = "prompt-wait" /\ clock < cutoff
+    /\ phase' = "prompt-status" /\ fragments' = 0
+    /\ cutoff' = IF KeepLegacyDeadline THEN cutoff ELSE clock + Budget
+    /\ UNCHANGED <<clock, outcome>>
+
 UseLegacyStatus ==
-    /\ phase = "prompt-status" /\ clock < cutoff
+    /\ phase \in {"prompt-wait", "prompt-status"} /\ clock < cutoff
     /\ phase' = "legacy-status" /\ fragments' = 0
     /\ cutoff' = IF KeepLegacyDeadline THEN cutoff ELSE clock + Budget
     /\ UNCHANGED <<clock, outcome>>
 
 FinishStatus ==
-    /\ phase \in {"prompt-status", "legacy-status"} /\ clock < cutoff
+    /\ phase \in {"prompt-wait", "prompt-status", "legacy-status"} /\ clock < cutoff
     /\ phase' = "done"
     /\ outcome' \in IF phase = "legacy-status" THEN {"full", "local-branch"}
                       ELSE {"full", "stale", "remote-branch", "local-branch"}
@@ -64,7 +72,7 @@ Expire ==
 
 Next ==
     \/ StartDaemon \/ Connect \/ ReadFragment \/ FinishHello \/ RejectHello
-    \/ UseLegacyStatus \/ FinishStatus \/ Tick \/ Expire
+    \/ UsePromptStatus \/ UseLegacyStatus \/ FinishStatus \/ Tick \/ Expire
 Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(Expire)
 
 Completes == <> (phase = "done")

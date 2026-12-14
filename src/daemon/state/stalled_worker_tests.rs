@@ -100,7 +100,7 @@ fn one_stalled_worker_leaves_capacity_for_a_quiet_repo() {
     for _ in 0..64 {
         warm_worktree(&noisy, &workers.tx);
     }
-    let reply = handle_prompt_status(&quiet, &workers.tx, TEST_WAIT);
+    let reply = handle_prompt_status(&quiet, &workers.tx, TEST_WAIT, false);
     assert!(matches!(reply, Response::Status(Some(status)) if status.repo_name == "quiet"));
     stalled.release.send(()).unwrap();
 }
@@ -129,8 +129,12 @@ fn saturated_workers_fall_back_then_resume_fifo_without_overwriting_newer_status
     let prompt_tx = workers.tx.clone();
     let caller = std::thread::spawn(move || {
         for _ in 0..3 {
-            let answer =
-                handle_prompt_status(&prompt_dir, &prompt_tx, super::super::PROMPT_COLD_WAIT);
+            let answer = handle_prompt_status(
+                &prompt_dir,
+                &prompt_tx,
+                super::super::LEGACY_PROMPT_WAIT,
+                false,
+            );
             if reply.send(answer).is_err() {
                 break;
             }
@@ -219,13 +223,13 @@ fn timed_out_processes_are_reaped_and_queued_scan_recovers_without_restart() {
     for blocked in &blockers {
         warm_worktree(blocked, &workers.tx);
     }
-    let branch = handle_prompt_status(&quiet, &workers.tx, super::super::PROMPT_COLD_WAIT);
+    let branch = handle_prompt_status(&quiet, &workers.tx, super::super::LEGACY_PROMPT_WAIT, false);
     assert_eq!(
         branch,
         Response::Branch(RepoStatus::branch_only(&quiet_repo))
     );
 
-    let recovered = handle_prompt_status(&quiet, &workers.tx, TEST_WAIT);
+    let recovered = handle_prompt_status(&quiet, &workers.tx, TEST_WAIT, false);
     assert!(matches!(recovered, Response::Status(Some(status)) if status.repo_name == "quiet"));
     // The healthy scan only needs one slot. Wait until every supervisor
     // has reaped its own child, then verify no timeout installed a result.

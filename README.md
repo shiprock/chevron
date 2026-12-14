@@ -148,28 +148,41 @@ Subscriptions follow directory changes (including symlinked paths).
 `--shell-cwd PATH` selects events from that physical directory or its ancestors.
 Older daemons fall back to shell-side filtering until restarted.
 
-Interactive prompts show the Git branch on the first paint. When the daemon
-has no snapshot for that branch and worktree, it gives the background Git
-scan up to 100 ms to finish. This also applies when the prompt starts the
-daemon. Blue marks a branch whose counts are still unknown.
+Interactive prompts show the Git branch on the first paint. When the cached
+counts may be out of date, the prompt waits for a scan that starts after it
+asks, for as long as that scan can be expected to finish within the prompt's
+Git wait (300 ms by default). The daemon keeps the durations of each
+worktree's last eight scans and expects the second slowest, so one cold or
+loaded scan does not decide. It waits half again as long as that, at least
+100 ms and at most the Git wait. A worktree whose scans take longer than the
+Git wait is not waited for at all. Blue marks a branch whose counts are
+still unknown.
+
+```toml
+[segment.git]
+timeout_ms = 300   # longest wait for current counts; 0 never waits, at most 1000
+```
+
+`CHEVRON_GIT_WAIT_MS` overrides the setting. The wait applies when the
+prompt starts the daemon too.
 
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,
 packed refs, the stash, and the ref directories of the branch and its
 upstream) and compares them with the values recorded when the cached scan
 started. A push, fetch, commit, checkout, stage or stash replaces one of them.
-A difference, or a watcher event, discards the cached counts and the prompt
-waits for a new scan as above, even before the filesystem watcher reports
-the change.
+A difference, or a watcher event, discards the cached counts, even before the
+filesystem watcher reports the change.
 
-A snapshot more than 100 ms old with no Git change behind it can still miss
-working-tree edits, which the daemon does not watch outside live refresh. In
-a worktree whose last scan took at most 25 ms, the prompt waits for a scan
-that starts after it asks, so edits show on the next prompt. Slower worktrees
-show the snapshot at once and refresh it in the background; with live
-refresh on, the prompt repaints when the counts change, and otherwise they
-appear on the following prompt. Standalone Git queries still wait for a
-full result.
+The prompt that follows a command never shows cached counts either, since the
+command may have edited files: it shows counts from a scan that started after
+the command, or the branch without counts if that scan misses the wait. The
+shell marks such a render with `CHEVRON_CMD_RAN=1`. After an empty Enter, a
+snapshot up to 100 ms old is current enough, and an older one is the fallback
+when the scan misses the wait, so edits made by other programs can show one
+prompt late. With live refresh on, the prompt repaints when the counts
+arrive; otherwise they appear on the following prompt. Standalone Git queries
+still wait for a full result.
 
 The redraw reuses the async render path, so it is safe across PS2
 continuations and transient-prompt collapse. Distro builds without the

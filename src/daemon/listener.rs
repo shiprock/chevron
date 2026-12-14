@@ -171,7 +171,19 @@ pub fn handle_connection(
                 }
             }
             Request::PromptStatus(path) => {
-                let resp = handle_prompt_status(&path, state_tx, super::PROMPT_COLD_WAIT);
+                // Older clients give up shortly after the legacy wait.
+                let resp = handle_prompt_status(&path, state_tx, super::LEGACY_PROMPT_WAIT, false);
+                if send_resp(&conn, &resp).is_err() {
+                    return;
+                }
+            }
+            Request::PromptStatusWait {
+                path,
+                wait,
+                after_command,
+            } => {
+                let wait = wait.min(super::MAX_PROMPT_WAIT);
+                let resp = handle_prompt_status(&path, state_tx, wait, after_command);
                 if send_resp(&conn, &resp).is_err() {
                     return;
                 }
@@ -327,10 +339,13 @@ fn discover_worktree(cwd: &Path) -> Option<(Repository, PathBuf, PathBuf)> {
     Some((repo, workdir, git_dir))
 }
 
+/// Answer a prompt within `wait`. With `after_command`, a missed scan falls
+/// back to the branch without counts instead of the cached counts.
 pub(super) fn handle_prompt_status(
     cwd: &Path,
     state_tx: &Sender<StateMsg>,
     wait: Duration,
+    after_command: bool,
 ) -> Response {
     let deadline = Instant::now() + wait;
     let Some((repo, workdir, git_dir)) = discover_worktree(cwd) else {
@@ -347,26 +362,30 @@ pub(super) fn handle_prompt_status(
             branch: branch.branch.clone(),
             detached: branch.detached,
             stamp,
+            after_command,
             reply,
             snapshot_ready,
             deadline,
             tx: state_tx.clone(),
         })
         .is_ok()
-        && let Ok(status) =
+        && let Ok((status, wait_until)) =
             response.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         && Instant::now() < deadline
     {
-        // Wait for a scan that started after this request. An expired
-        // snapshot is only the fallback if that scan misses the deadline.
+        // Wait for a scan that started after this request, as long as the
+        // worktree's scan history allows. An expired snapshot is only the
+        // fallback if that scan misses.
         let fallback = match status {
             Response::Refreshing(None) => Response::Branch(branch.clone()),
             Response::Recent(snapshot) => Response::Recent(snapshot),
             status => return status,
         };
-        if let Ok(status) =
-            snapshot.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            && Instant::now() < deadline
+        let Some(until) = wait_until.map(|until| until.min(deadline)) else {
+            return fallback;
+        };
+        if let Ok(status) = snapshot.recv_timeout(until.saturating_duration_since(Instant::now()))
+            && Instant::now() < until
             && status.branch == branch.branch
             && status.detached == branch.detached
         {
@@ -379,7 +398,7 @@ pub(super) fn handle_prompt_status(
 
 /// Schedule the initial worktree scan without holding up daemon startup.
 pub(super) fn warm_worktree(cwd: &Path, state_tx: &Sender<StateMsg>) {
-    let _ = handle_prompt_status(cwd, state_tx, Duration::ZERO);
+    let _ = handle_prompt_status(cwd, state_tx, Duration::ZERO, false);
 }
 
 /// Discover the repo at `cwd`, consult the cache, and compute on miss.
@@ -768,12 +787,13 @@ mod tests {
                 let StateMsg::GetPromptStatus {
                     reply,
                     snapshot_ready,
+                    deadline,
                     ..
                 } = rx.recv().unwrap()
                 else {
                     panic!("expected a prompt request");
                 };
-                let _ = reply.send(Response::Refreshing(None));
+                let _ = reply.send((Response::Refreshing(None), Some(deadline)));
                 if scan_ready {
                     let _ = snapshot_ready.send(completed);
                 }
@@ -783,10 +803,10 @@ mod tests {
             let wait = if scan_ready {
                 Duration::from_secs(1)
             } else {
-                super::super::PROMPT_COLD_WAIT
+                super::super::LEGACY_PROMPT_WAIT
             };
             let requested_at = Instant::now();
-            let result = handle_prompt_status(tmp.path(), &tx, wait);
+            let result = handle_prompt_status(tmp.path(), &tx, wait, false);
             release_tx.send(()).unwrap();
             actor.join().unwrap();
             if scan_ready {
@@ -816,12 +836,13 @@ mod tests {
                 let StateMsg::GetPromptStatus {
                     reply,
                     snapshot_ready,
+                    deadline,
                     ..
                 } = rx.recv().unwrap()
                 else {
                     panic!("expected a prompt request");
                 };
-                let _ = reply.send(Response::Recent(served));
+                let _ = reply.send((Response::Recent(served), Some(deadline)));
                 if scan_ready {
                     let _ = snapshot_ready.send(completed);
                 }
@@ -831,10 +852,10 @@ mod tests {
             let wait = if scan_ready {
                 Duration::from_secs(1)
             } else {
-                super::super::PROMPT_COLD_WAIT
+                super::super::LEGACY_PROMPT_WAIT
             };
             let requested_at = Instant::now();
-            let result = handle_prompt_status(tmp.path(), &tx, wait);
+            let result = handle_prompt_status(tmp.path(), &tx, wait, false);
             release_tx.send(()).unwrap();
             actor.join().unwrap();
             if scan_ready {
@@ -867,7 +888,7 @@ mod tests {
             };
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                match handle_prompt_status(tmp.path(), &tx, Duration::from_secs(1)) {
+                match handle_prompt_status(tmp.path(), &tx, Duration::from_secs(1), false) {
                     Response::Status(Some(status)) | Response::Recent(status)
                         if status.ahead == 1 =>
                     {
@@ -883,7 +904,7 @@ mod tests {
             // report it.
             std::thread::sleep(state::TTL + Duration::from_millis(50));
             crate::segments::testutil::push_to(&repo, &upstream, pushed);
-            match handle_prompt_status(tmp.path(), &tx, Duration::from_secs(1)) {
+            match handle_prompt_status(tmp.path(), &tx, Duration::from_secs(1), false) {
                 Response::Status(Some(status)) => {
                     assert_eq!(
                         status.ahead, 0,
@@ -905,7 +926,7 @@ mod tests {
         let wait = Duration::from_millis(20);
         let start = Instant::now();
         assert_eq!(
-            handle_prompt_status(tmp.path(), &tx, wait),
+            handle_prompt_status(tmp.path(), &tx, wait, false),
             Response::Branch(RepoStatus::branch_only(&repo))
         );
         assert!(start.elapsed() >= wait);
@@ -916,7 +937,7 @@ mod tests {
             panic!("expected the request to remain queued for background warming");
         };
         assert!(Instant::now() >= deadline);
-        assert!(reply.send(Response::Refreshing(None)).is_err());
+        assert!(reply.send((Response::Refreshing(None), None)).is_err());
     }
 
     #[test]

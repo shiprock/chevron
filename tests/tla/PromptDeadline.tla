@@ -1,38 +1,45 @@
 ---- MODULE PromptDeadline ----
+\* A prompt request reaches the actor behind a backlog. The client allows
+\* `Deadline`; the actor sets the effective wait `until` from the worktree's
+\* scan history, from zero for a worktree whose scan cannot land in time up
+\* to the client's limit. Without CapBudget it may exceed that limit.
 EXTENDS Naturals
-CONSTANTS Deadline, DeadlineWins
-VARIABLES tick, backlog, phase, fullAt
-vars == <<tick, backlog, phase, fullAt>>
+CONSTANTS Deadline, DeadlineWins, CapBudget
+VARIABLES tick, backlog, phase, fullAt, until
+vars == <<tick, backlog, phase, fullAt, until>>
 
-Init == tick = 0 /\ backlog = 2 /\ phase = "queued" /\ fullAt = 0
+Init ==
+    /\ tick = 0 /\ backlog = 2 /\ phase = "queued" /\ fullAt = 0
+    /\ until \in 0..(IF CapBudget THEN Deadline ELSE Deadline + 1)
 Drain ==
     /\ backlog > 0
     /\ backlog' = backlog - 1
-    /\ UNCHANGED <<tick, phase, fullAt>>
+    /\ UNCHANGED <<tick, phase, fullAt, until>>
 
 Dispatch ==
     /\ backlog = 0 /\ phase = "queued"
     /\ phase' = "scan"
-    /\ UNCHANGED <<tick, backlog, fullAt>>
+    /\ UNCHANGED <<tick, backlog, fullAt, until>>
 
 Finish ==
     /\ phase = "scan"
-    /\ phase' = IF DeadlineWins /\ tick >= Deadline THEN "branch" ELSE "full"
+    /\ phase' = IF DeadlineWins /\ tick >= until THEN "branch" ELSE "full"
     /\ fullAt' = tick
-    /\ UNCHANGED <<tick, backlog>>
+    /\ UNCHANGED <<tick, backlog, until>>
 
 Tick ==
-    /\ tick < Deadline
+    /\ tick < until
     /\ tick' = tick + 1
-    /\ UNCHANGED <<phase, backlog, fullAt>>
+    /\ UNCHANGED <<phase, backlog, fullAt, until>>
 
 Expire ==
-    /\ DeadlineWins /\ tick = Deadline /\ phase \in {"queued", "scan"}
+    /\ DeadlineWins /\ tick = until /\ phase \in {"queued", "scan"}
     /\ phase' = "branch"
-    /\ UNCHANGED <<tick, backlog, fullAt>>
+    /\ UNCHANGED <<tick, backlog, fullAt, until>>
 
 Next == Drain \/ Dispatch \/ Finish \/ Tick \/ Expire
 Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(Expire)
-TightBudgetReturns == (tick = Deadline) ~> (phase \in {"full", "branch"})
+TightBudgetReturns == (tick = until) ~> (phase \in {"full", "branch"})
+\* No full reply arrives after the client's own deadline.
 NoLateFullReply == phase = "full" => fullAt < Deadline
 ====

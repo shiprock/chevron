@@ -496,6 +496,9 @@ _chevron_precmd() {
         duration_ms=$(( (_chevron_cmd_end - _chevron_cmd_start) * 1000 ))
         duration_ms=${duration_ms%.*}
     fi
+    # Preexec ran: this prompt follows a command, whose effects the
+    # daemon's cached Git counts may not include yet.
+    local cmd_ran=${+_chevron_cmd_start}
     unset _chevron_cmd_start
     # Command lifecycle finish event (chevron-1yn). Mirror of cmd-start
     # in preexec: only emitted when preexec stashed an id (i.e.
@@ -540,7 +543,7 @@ _chevron_precmd() {
     # user could plant the bytes. It is retired; CHEVRON_ASYNC no longer
     # changes this path. Live events still refresh through the background
     # render path below.
-    chevron_output="$(chevron prompt 20 $exit_status $duration_ms $job_count)"
+    chevron_output="$(CHEVRON_CMD_RAN=$cmd_ran chevron prompt 20 $exit_status $duration_ms $job_count)"
     _chevron_make_prompt "${chevron_output%%$'\n'*}"
     PROMPT="$REPLY"
     # Transient stub for accept-line. Rendered neutrally (no green/red)
@@ -992,11 +995,16 @@ _chevron_precmd() {
     local exit_status=$?
     # OSC 133 D: previous command finished with $exit_status.
     [[ "${CHEVRON_OSC133:-1}" != "0" ]] && printf '\e]133;D;%d\a' $exit_status
-    local duration_ms=0
-    if [[ -n "${_chevron_cmd_start-}" ]]; then
-        local _chevron_now=${_chevron_cmd_end:-${EPOCHREALTIME-}}
-        _chevron_now=${_chevron_now/[.,]/}
-        duration_ms=$(( (_chevron_now - _chevron_cmd_start) / 1000 ))
+    local duration_ms=0 cmd_ran=0
+    # Set, if empty before bash 5: this prompt follows a command, whose
+    # effects the daemon's cached Git counts may not include yet.
+    if [[ -n "${_chevron_cmd_start+x}" ]]; then
+        cmd_ran=1
+        if [[ -n "$_chevron_cmd_start" ]]; then
+            local _chevron_now=${_chevron_cmd_end:-${EPOCHREALTIME-}}
+            _chevron_now=${_chevron_now/[.,]/}
+            duration_ms=$(( (_chevron_now - _chevron_cmd_start) / 1000 ))
+        fi
         unset _chevron_cmd_start _chevron_cmd_end
     fi
     # Command lifecycle finish event (chevron-1yn). Bash counterpart of
@@ -1035,7 +1043,7 @@ _chevron_precmd() {
         job_count=$(( ${#_chevron_jobs} + 1 ))
     fi
     local chevron_output
-    chevron_output="$(CHEVRON_SHELL=bash chevron prompt 20 "$exit_status" "$duration_ms" "$job_count")"
+    chevron_output="$(CHEVRON_SHELL=bash CHEVRON_CMD_RAN=$cmd_ran chevron prompt 20 "$exit_status" "$duration_ms" "$job_count")"
     # Wrap PS1 in OSC 133 A/B markers when enabled. The `\[…\]` brackets
     # tell bash's prompt-width tracker that the escape bytes are
     # zero-width; without them, line editing miscounts columns.
@@ -1193,7 +1201,7 @@ function fish_prompt
     set -l duration_ms $_chevron_duration
     test -z "$duration_ms"; and set duration_ms 0
     set -l job_count (count (jobs -p 2>/dev/null))
-    set -l chevron_output (CHEVRON_SHELL=fish command chevron prompt 20 $exit_status $duration_ms $job_count)
+    set -l chevron_output (CHEVRON_SHELL=fish CHEVRON_CMD_RAN="$_chevron_after_cmd" command chevron prompt 20 $exit_status $duration_ms $job_count)
     set -l lines (string split \n -- $chevron_output)
     _chevron_mark A
     echo -n "$lines[1] "
@@ -1210,8 +1218,10 @@ function _chevron_new_prompt --on-event fish_prompt
     if set -q _chevron_cmd_ran
         set -e _chevron_cmd_ran
         set -g _chevron_duration $CMD_DURATION
+        set -g _chevron_after_cmd 1
     else
         set -g _chevron_duration 0
+        set -g _chevron_after_cmd 0
     end
 end
 
@@ -2236,7 +2246,7 @@ mod tests {
         let precmd = body_of(&out, "_chevron_precmd() {");
         assert!(
             precmd.contains(
-                "chevron_output=\"$(chevron prompt 20 $exit_status $duration_ms $job_count)\""
+                "chevron_output=\"$(CHEVRON_CMD_RAN=$cmd_ran chevron prompt 20 $exit_status $duration_ms $job_count)\""
             ),
             "precmd must render synchronously every cycle"
         );

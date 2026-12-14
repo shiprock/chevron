@@ -163,13 +163,15 @@ fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus>
 #[cfg(not(test))]
 pub(super) fn prompt_status(
     cwd: &Path,
+    wait: Duration,
+    after_command: bool,
 ) -> (Option<RepoStatus>, crate::segments::git::PromptFreshness) {
     use crate::segments::git::PromptFreshness;
 
-    let response_timeout = timeout_override_ms().map_or(
-        super::PROMPT_COLD_WAIT + QUERY_TIMEOUT,
-        Duration::from_millis,
-    );
+    // The daemon answers within `wait`; leave room for the exchange so the
+    // client never gives up first. A test override can only widen it.
+    let response_timeout = (wait + QUERY_TIMEOUT)
+        .max(timeout_override_ms().map_or(Duration::ZERO, Duration::from_millis));
     let deadline = Instant::now().checked_add(response_timeout);
     let mut first_branch = None;
     let conn = if let Ok(conn) = connect() {
@@ -186,7 +188,11 @@ pub(super) fn prompt_status(
         };
         conn
     };
-    let request = proto::Request::PromptStatus(cwd.to_path_buf());
+    let request = proto::Request::PromptStatusWait {
+        path: cwd.to_path_buf(),
+        wait,
+        after_command,
+    };
     match request_response(&conn, &request, query_timeout(), response_timeout, deadline) {
         Some(proto::Response::Status(status)) => (status, PromptFreshness::Current),
         // Older daemons still answer STALE; cached counts render as-is.
@@ -238,9 +244,19 @@ fn request_response(
         encoded.insert_str(opcode.len(), "_DURABLE");
     }
     reader.get_mut().read_timeout = Some(response_timeout);
-    let response = exchange(&mut reader, &encoded)?;
-    if let (proto::Request::PromptStatus(cwd), proto::Response::Err(reason)) = (request, &response)
-        && reason == "malformed request"
+    let mut response = exchange(&mut reader, &encoded)?;
+    let rejected = |response: &proto::Response| matches!(response, proto::Response::Err(reason) if reason == "malformed request");
+    if let proto::Request::PromptStatusWait { path, .. } = request
+        && rejected(&response)
+    {
+        // Daemons before PROMPT_STATUS_WAIT accept PROMPT_STATUS on the
+        // established connection, with their own wait.
+        let legacy = proto::encode_request(&proto::Request::PromptStatus(path.clone()));
+        response = exchange(&mut reader, &legacy)?;
+    }
+    if let proto::Request::PromptStatus(cwd) | proto::Request::PromptStatusWait { path: cwd, .. } =
+        request
+        && rejected(&response)
     {
         // Older daemons accept STATUS on the established connection.
         // Keep the time already spent on startup and the first exchange.

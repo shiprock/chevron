@@ -47,9 +47,27 @@ use std::path::Path;
 
 use crate::segments::git::{PromptFreshness, RepoStatus};
 
-/// Maximum time a cold prompt request waits for the background Git scan.
+/// How long a legacy `PROMPT_STATUS` request may wait for a Git scan. Older
+/// clients stop reading shortly after it.
 #[cfg(feature = "daemon")]
-const PROMPT_COLD_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+const LEGACY_PROMPT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// Default limit on how long a prompt waits for current Git counts. Past
+/// it the prompt shows the branch and counts arrive with the next render.
+pub(crate) const DEFAULT_PROMPT_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// Upper bound on a configured prompt wait. Beyond about a second the
+/// prompt should not block at all.
+pub(crate) const MAX_PROMPT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The prompt's Git wait: `CHEVRON_GIT_WAIT_MS`, then
+/// `[segment.git].timeout_ms`, then [`DEFAULT_PROMPT_WAIT`]. `0` never waits.
+pub(crate) fn prompt_wait(config: &crate::config::Config) -> std::time::Duration {
+    std::env::var("CHEVRON_GIT_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.trim().parse::<u64>().ok())
+        .or_else(|| config.segment.get("git").and_then(|git| git.timeout_ms))
+        .map_or(DEFAULT_PROMPT_WAIT, std::time::Duration::from_millis)
+        .min(MAX_PROMPT_WAIT)
+}
 #[cfg(feature = "daemon")]
 const INITIAL_CWD_ENV: &str = "CHEVRON_DAEMON_INITIAL_CWD";
 
@@ -103,13 +121,48 @@ pub fn status_for_cwd(cwd: &Path) -> Option<RepoStatus> {
     Some(RepoStatus::compute(&mut repo))
 }
 
-/// Resolve the branch and the freshness of any counts for an interactive prompt.
-pub(crate) fn prompt_status_for_cwd(cwd: &Path) -> (Option<RepoStatus>, PromptFreshness) {
+/// Resolve the branch and the freshness of any counts for an interactive
+/// prompt, waiting at most `wait` for current counts. `after_command` says
+/// the shell ran a command since its last prompt.
+pub(crate) fn prompt_status_for_cwd(
+    cwd: &Path,
+    wait: std::time::Duration,
+    after_command: bool,
+) -> (Option<RepoStatus>, PromptFreshness) {
     #[cfg(all(feature = "daemon", not(test)))]
     if std::env::var_os("CHEVRON_NO_DAEMON").is_none() {
         // PromptContext normally supplies the physical CWD. The daemon
         // resolves the worktree before looking up the snapshot.
-        return client::prompt_status(cwd);
+        return client::prompt_status(cwd, wait, after_command);
     }
+    let _ = (wait, after_command);
     (status_for_cwd(cwd), PromptFreshness::Current)
+}
+
+#[cfg(test)]
+mod prompt_wait_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    #[serial_test::serial]
+    fn prompt_wait_prefers_env_then_config_and_stays_bounded() {
+        let mut config = crate::config::Config::default();
+        // SAFETY: serialized with other environment tests.
+        unsafe { std::env::remove_var("CHEVRON_GIT_WAIT_MS") };
+        assert_eq!(prompt_wait(&config), DEFAULT_PROMPT_WAIT);
+        config.segment.insert(
+            "git".into(),
+            crate::config::SegmentConfig {
+                timeout_ms: Some(150),
+                ..Default::default()
+            },
+        );
+        assert_eq!(prompt_wait(&config), Duration::from_millis(150));
+        unsafe { std::env::set_var("CHEVRON_GIT_WAIT_MS", "0") };
+        assert_eq!(prompt_wait(&config), Duration::ZERO);
+        unsafe { std::env::set_var("CHEVRON_GIT_WAIT_MS", "60000") };
+        assert_eq!(prompt_wait(&config), MAX_PROMPT_WAIT);
+        unsafe { std::env::remove_var("CHEVRON_GIT_WAIT_MS") };
+    }
 }

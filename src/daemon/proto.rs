@@ -15,6 +15,7 @@
 //!   HELLO <version>
 //!   STATUS <path>
 //!   PROMPT_STATUS <path>
+//!   PROMPT_STATUS_WAIT <path> wait_ms=<u64> [after_cmd=<0|1>]
 //!   CMD_START id=<ulid> session=<ulid> host=<host> cwd=<path> started_at=<ms> cmd=<cmd>
 //!   CMD_END id=<ulid> finished_at=<ms> duration_ms=<u64> exit=<i32>
 //!   CMD_START_DURABLE and CMD_END_DURABLE (same fields)
@@ -43,6 +44,11 @@
 //! can briefly wait for its background scan. `RECENT` and `STALE` carry the
 //! same fields as `OK` and indicate a cached result undergoing refresh.
 //! `BRANCH` carries the current branch with counts pending.
+//! `PROMPT_STATUS_WAIT` lets the client set how long the daemon may wait
+//! for a current scan, and whether a command ran since the last prompt;
+//! after a command a missed scan answers `BRANCH` rather than `RECENT`.
+//! Older daemons reject the opcode, and clients fall back to
+//! `PROMPT_STATUS`.
 //! `PENDING` is accepted from older daemons. `STATUS` retains
 //! its synchronous behavior for older clients and standalone queries.
 //! Updated clients use the durable history opcodes so an older daemon
@@ -96,6 +102,7 @@ use std::io::{self, BufRead, Read};
 
 use crate::segments::git::{OpState, RepoStatus};
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub(crate) const REQUEST_LIMIT: u64 = 8 * 1024;
 // Replies may include escaped paths, branch names and status metadata.
@@ -228,6 +235,11 @@ pub enum Request {
     Hello(u32),
     Status(PathBuf),
     PromptStatus(PathBuf),
+    PromptStatusWait {
+        path: PathBuf,
+        wait: Duration,
+        after_command: bool,
+    },
     CmdStart(CmdStartEvent),
     CmdEnd(CmdEndEvent),
     Subscribe(SubscribeSpec),
@@ -298,6 +310,16 @@ pub fn encode_request(req: &Request) -> String {
         Request::PromptStatus(p) => {
             format!("PROMPT_STATUS {}", percent_encode(&p.to_string_lossy()))
         }
+        Request::PromptStatusWait {
+            path,
+            wait,
+            after_command,
+        } => format!(
+            "PROMPT_STATUS_WAIT {} wait_ms={} after_cmd={}",
+            percent_encode(&path.to_string_lossy()),
+            wait.as_millis(),
+            u8::from(*after_command)
+        ),
         Request::CmdStart(e) => encode_cmd_start(e),
         Request::CmdEnd(e) => encode_cmd_end(e),
         Request::Subscribe(s) => encode_subscribe(s),
@@ -505,6 +527,7 @@ pub fn decode_request(line: &str) -> Result<Request, ProtoError> {
                 Ok(Request::PromptStatus(path))
             }
         }
+        "PROMPT_STATUS_WAIT" => decode_prompt_status_wait(rest),
         "CMD_START" | "CMD_START_DURABLE" => decode_cmd_start(rest).map(Request::CmdStart),
         "CMD_END" | "CMD_END_DURABLE" => decode_cmd_end(rest).map(Request::CmdEnd),
         "SUBSCRIBE" => decode_subscribe(rest).map(Request::Subscribe),
@@ -523,6 +546,32 @@ pub fn decode_request(line: &str) -> Result<Request, ProtoError> {
         }
         other => Err(ProtoError::UnknownOpcode(other.to_string())),
     }
+}
+
+fn decode_prompt_status_wait(rest: &str) -> Result<Request, ProtoError> {
+    let mut tokens = rest.split_ascii_whitespace();
+    let path = tokens
+        .next()
+        .ok_or(ProtoError::Malformed("PROMPT_STATUS_WAIT requires a path"))?;
+    let path = PathBuf::from(percent_decode(path)?);
+    let mut wait = None;
+    let mut after_command = false;
+    for tok in tokens {
+        let (k, v) = tok
+            .split_once('=')
+            .ok_or(ProtoError::Malformed("PROMPT_STATUS_WAIT kv missing '='"))?;
+        match k {
+            "wait_ms" => wait = Some(Duration::from_millis(parse_u64(v)?)),
+            "after_cmd" => after_command = v == "1",
+            // Forward-compat: ignore unknown keys.
+            _ => {}
+        }
+    }
+    Ok(Request::PromptStatusWait {
+        path,
+        wait: wait.ok_or(ProtoError::Malformed("PROMPT_STATUS_WAIT missing wait_ms"))?,
+        after_command,
+    })
 }
 
 fn decode_cmd_start(rest: &str) -> Result<CmdStartEvent, ProtoError> {
@@ -1028,6 +1077,32 @@ mod tests {
         let line = encode_request(&req);
         assert_eq!(line, "STATUS /Users/mim/My%20Project");
         assert_eq!(decode_request(&line).unwrap(), req);
+    }
+
+    #[test]
+    fn encode_decode_prompt_status_wait_request() {
+        let req = Request::PromptStatusWait {
+            path: PathBuf::from("/tmp/my repo"),
+            wait: Duration::from_millis(300),
+            after_command: true,
+        };
+        let line = encode_request(&req);
+        assert_eq!(
+            line,
+            "PROMPT_STATUS_WAIT /tmp/my%20repo wait_ms=300 after_cmd=1"
+        );
+        assert_eq!(decode_request(&line).unwrap(), req);
+        // A request without the flag, or with unknown keys, is not after a command.
+        assert_eq!(
+            decode_request("PROMPT_STATUS_WAIT /r wait_ms=0 future=1").unwrap(),
+            Request::PromptStatusWait {
+                path: PathBuf::from("/r"),
+                wait: Duration::ZERO,
+                after_command: false,
+            }
+        );
+        assert!(decode_request("PROMPT_STATUS_WAIT /r").is_err());
+        assert!(decode_request("PROMPT_STATUS_WAIT").is_err());
     }
 
     #[test]

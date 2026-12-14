@@ -4402,6 +4402,30 @@ fn live_event_during_ps2_continuation_is_harmless() {
         });
 }
 
+/// With live redraw off, only the foreground render can show a command's
+/// edits. The prompt after each command must show the new untracked count,
+/// not the daemon's snapshot from before the command.
+#[test]
+#[ignore = "daemon-backed live-loop e2e; run by the live-e2e CI job"]
+#[cfg(feature = "daemon")]
+fn prompt_after_a_command_shows_its_edits_without_live_redraw() {
+    // A generous wait keeps a loaded runner from falling back to the branch.
+    let fx = LiveFixture::spawn_with(
+        "export CHEVRON_LIVE=0\nexport CHEVRON_HISTORY=0\nexport CHEVRON_GIT_WAIT_MS=1000\n",
+    );
+    let mut repo = git2::Repository::open(&fx.home).unwrap();
+    let previous = chevron::segments::git::RepoStatus::compute(&mut repo).untracked;
+    for edit in 1..=5 {
+        fx.term.run(&format!("echo x > created-{edit}"));
+        let expected = format!(" {}+ ", previous + edit);
+        assert!(
+            fx.screen_has(&expected),
+            "edit {edit}: missing {expected:?}\n{}",
+            fx.term.dump()
+        );
+    }
+}
+
 #[test]
 #[cfg(feature = "daemon")]
 fn live_prompt_redraws_new_nested_worktree_edits() {
