@@ -92,8 +92,16 @@ fn run_inner(opts: &Options) -> Result<(), String> {
         location::resolve(opts)?
     } else {
         let source = cache::location_key(opts.location_cmd.as_deref());
+        // A city costs a request to a third party, so it is looked up only
+        // when asked for and shown, and like the location itself at most
+        // once per TTL.
         let (loc, resolved) = auto_location(cached.locations.get(&source), now, ttl, || {
-            location::resolve(opts)
+            let loc = location::resolve(opts)?;
+            Ok(if opts.reverse_geocode && opts.show_city {
+                location::with_city(loc)
+            } else {
+                loc
+            })
         })?;
         if resolved && let Some(path) = &cache_path {
             // Best-effort: remember it for the next invocations.
@@ -246,6 +254,12 @@ fn merge_options(cli: &Options, toml_cfg: &WeatherConfig) -> Options {
         out.use_nerd_font = v;
         out.use_nerd_font_was_defaulted = false;
     }
+    if out.reverse_geocode_was_defaulted
+        && let Some(v) = toml_cfg.reverse_geocode
+    {
+        out.reverse_geocode = v;
+        out.reverse_geocode_was_defaulted = false;
+    }
 
     out
 }
@@ -358,8 +372,10 @@ mod tests {
             lat: Some(1.0),
             lon: Some(2.0),
             location_cmd: Some("cmd".into()),
+            reverse_geocode: Some(true),
         };
         let merged = merge_options(&cli, &cfg);
+        assert!(merged.reverse_geocode);
         assert_eq!(merged.provider, "openweather");
         assert_eq!(merged.units, "metric");
         assert_eq!(merged.cache_ttl_min, 30);

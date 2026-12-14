@@ -114,6 +114,8 @@ pub struct WeatherConfig {
     pub lon: Option<f64>,
     /// Shell command that prints `"lat|lon"` on stdout.
     pub location_cmd: Option<String>,
+    /// Name a location without a city through Nominatim. Default: false.
+    pub reverse_geocode: Option<bool>,
 }
 
 /// `[health]` TOML section. All fields optional; missing fields use compiled defaults.

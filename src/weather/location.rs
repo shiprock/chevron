@@ -9,7 +9,10 @@
 //!
 //! IP geolocation also returns a best-effort city + country that we stash in
 //! [`Location`] so the formatter can show `"Tacoma, US"` for Open-Meteo
-//! (which doesn't include geocoding in its response).
+//! (which doesn't include geocoding in its response). A location without a
+//! city, from a command or from an IP lookup that knows only the country, can
+//! be named by [`with_city`] through OpenStreetMap's Nominatim, when the user
+//! opts in (`--reverse-geocode`).
 
 use std::time::Duration;
 
@@ -18,6 +21,12 @@ use super::Options;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_LOCATION_BYTES: usize = 4096;
 const LOCATION_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Nominatim's usage policy asks for an identifying User-Agent.
+const USER_AGENT: &str = concat!(
+    "chevron/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/shiprock/chevron)"
+);
 
 #[derive(Debug, Clone)]
 pub struct Location {
@@ -112,6 +121,75 @@ fn ip_geolocate() -> Result<Location, String> {
     })
 }
 
+/// Fill in a missing city (and country) by reverse geocoding the
+/// coordinates. A failed lookup leaves the location as it was. Callers run
+/// this only when the location itself is resolved, which the location cache
+/// limits to once per TTL, within Nominatim's one-request-a-second policy.
+/// Only coordinates rounded to two decimals (about 1 km) leave the machine:
+/// enough to name a town, not to place a house.
+pub fn with_city(mut loc: Location) -> Location {
+    if loc.city.is_some() {
+        return loc;
+    }
+    match reverse_geocode(round_2dp(loc.lat), round_2dp(loc.lon)) {
+        Ok((city, country)) => {
+            loc.city = city;
+            loc.country = loc.country.or(country);
+        }
+        Err(e) => super::debug(&format!("reverse geocode: {e}")),
+    }
+    loc
+}
+
+fn round_2dp(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn reverse_geocode(lat: f64, lon: f64) -> Result<(Option<String>, Option<String>), String> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(HTTP_TIMEOUT))
+        .user_agent(USER_AGENT)
+        .build()
+        .new_agent();
+
+    // zoom=14 (neighbourhood) returns every settlement level in the address;
+    // the city level (10) leaves out unincorporated towns, naming only the
+    // county.
+    let body: serde_json::Value = agent
+        .get("https://nominatim.openstreetmap.org/reverse")
+        .query("format", "jsonv2")
+        .query("lat", lat.to_string())
+        .query("lon", lon.to_string())
+        .query("zoom", "14")
+        .call()
+        .map_err(|e| format!("nominatim http: {e}"))?
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("nominatim json: {e}"))?;
+
+    Ok(parse_reverse(&body))
+}
+
+/// The place name and ISO country code from a Nominatim reverse response.
+/// The settlement's name is under whichever key fits its size.
+fn parse_reverse(body: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let Some(address) = body.get("address") else {
+        return (None, None);
+    };
+    let text = |k: &str| {
+        address
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let city = ["city", "town", "village", "hamlet", "municipality"]
+        .iter()
+        .find_map(|k| text(k));
+    let country = text("country_code").map(|c| c.to_ascii_uppercase());
+    (city, country)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +215,49 @@ mod tests {
     #[test]
     fn location_command_deadline_includes_inherited_stdout() {
         assert_eq!(run_location_cmd("sleep 3 & printf '1|2'"), None);
+    }
+
+    #[test]
+    fn reverse_response_names_the_settlement() {
+        let body = serde_json::json!({
+            "address": {"town": "Bonney Lake", "county": "Pierce County", "country_code": "us"}
+        });
+        assert_eq!(
+            parse_reverse(&body),
+            (Some("Bonney Lake".into()), Some("US".into()))
+        );
+        let body = serde_json::json!({
+            "address": {"village": "Wilkeson", "city": "Tacoma", "country_code": "us"}
+        });
+        assert_eq!(parse_reverse(&body).0.as_deref(), Some("Tacoma"));
+    }
+
+    #[test]
+    fn reverse_response_without_a_place() {
+        assert_eq!(
+            parse_reverse(&serde_json::json!({"error": "Unable to geocode"})),
+            (None, None)
+        );
+        let body = serde_json::json!({"address": {"county": "Pierce County", "city": "", "country_code": "us"}});
+        assert_eq!(parse_reverse(&body), (None, Some("US".into())));
+    }
+
+    #[test]
+    fn coordinates_are_rounded_to_about_a_kilometre() {
+        assert!((round_2dp(47.134_021) - 47.13).abs() < 1e-9);
+        assert!((round_2dp(-122.168_014) - -122.17).abs() < 1e-9);
+    }
+
+    #[test]
+    fn with_city_keeps_a_known_city_without_a_lookup() {
+        let loc = with_city(Location {
+            lat: 0.0,
+            lon: 0.0,
+            city: Some("Tacoma".into()),
+            country: Some("US".into()),
+        });
+        assert_eq!(loc.city.as_deref(), Some("Tacoma"));
+        assert_eq!(loc.country.as_deref(), Some("US"));
     }
 
     #[test]

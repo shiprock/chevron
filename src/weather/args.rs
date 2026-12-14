@@ -40,6 +40,11 @@ pub struct Options {
 
     pub use_nerd_font: bool,
     pub use_nerd_font_was_defaulted: bool,
+
+    /// Name a location without a city through Nominatim. Off by default:
+    /// it sends the (rounded) coordinates to a third party.
+    pub reverse_geocode: bool,
+    pub reverse_geocode_was_defaulted: bool,
 }
 
 impl Default for Options {
@@ -61,6 +66,8 @@ impl Default for Options {
             show_icon_was_defaulted: true,
             use_nerd_font: false,
             use_nerd_font_was_defaulted: true,
+            reverse_geocode: false,
+            reverse_geocode_was_defaulted: true,
         }
     }
 }
@@ -140,6 +147,14 @@ pub fn parse(argv: &[String]) -> Result<Options, String> {
                 opts.use_nerd_font = false;
                 opts.use_nerd_font_was_defaulted = false;
             }
+            "--reverse-geocode" => {
+                opts.reverse_geocode = true;
+                opts.reverse_geocode_was_defaulted = false;
+            }
+            "--no-reverse-geocode" => {
+                opts.reverse_geocode = false;
+                opts.reverse_geocode_was_defaulted = false;
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
         i += 1;
@@ -186,7 +201,21 @@ fn apply_env(opts: &mut Options) -> Result<(), String> {
     {
         opts.location_cmd = Some(v);
     }
+    if let Ok(v) = std::env::var("CHEVRON_WEATHER_REVERSE_GEOCODE")
+        && !v.is_empty()
+    {
+        opts.reverse_geocode = parse_bool(&v, "CHEVRON_WEATHER_REVERSE_GEOCODE")?;
+        opts.reverse_geocode_was_defaulted = false;
+    }
     Ok(())
+}
+
+fn parse_bool(s: &str, ctx: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("{ctx}: not a boolean: {s}")),
+    }
 }
 
 fn take_value(argv: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -242,6 +271,9 @@ FORMAT:
         --no-show-city         Hide \"City, CC\" prefix (default: show)
         --no-show-icon         Hide weather icon (default: show)
         --use-nerd-font        Use Nerd Font glyphs for icons
+        --reverse-geocode      Name a location that has no city from its
+                               coordinates, rounded to about 1 km, through
+                               OpenStreetMap's Nominatim (default: off)
 
 MISC:
     -h, --help                 Show this help
@@ -249,7 +281,8 @@ MISC:
 ENVIRONMENT:
     CHEVRON_WEATHER_LAT, CHEVRON_WEATHER_LON, CHEVRON_WEATHER_API_KEY,
     CHEVRON_WEATHER_PROVIDER, CHEVRON_WEATHER_UNITS, CHEVRON_WEATHER_CACHE_TTL,
-    CHEVRON_WEATHER_LOCATION_CMD, CHEVRON_WEATHER_DEBUG=1 (log errors to stderr)
+    CHEVRON_WEATHER_LOCATION_CMD, CHEVRON_WEATHER_REVERSE_GEOCODE=1,
+    CHEVRON_WEATHER_DEBUG=1 (log errors to stderr)
 
 NOTES:
     Designed for tmux status-right. Always exits 0 and prints an empty
@@ -272,6 +305,7 @@ mod tests {
             "CHEVRON_WEATHER_UNITS",
             "CHEVRON_WEATHER_CACHE_TTL",
             "CHEVRON_WEATHER_LOCATION_CMD",
+            "CHEVRON_WEATHER_REVERSE_GEOCODE",
         ] {
             // SAFETY: test-only env mutation, guarded by serial_test in callers
             unsafe { std::env::remove_var(k) };
@@ -289,8 +323,26 @@ mod tests {
         assert!(opts.show_city);
         assert!(opts.show_icon);
         assert!(!opts.use_nerd_font);
+        assert!(!opts.reverse_geocode);
         assert!(opts.lat.is_none());
         assert!(opts.lon.is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn reverse_geocode_from_flag_and_env() {
+        clear_env();
+        let flag = |a: &str| parse(&[a.to_string()]).unwrap().reverse_geocode;
+        assert!(flag("--reverse-geocode"));
+        assert!(!flag("--no-reverse-geocode"));
+
+        // SAFETY: test-only env mutation, serialized
+        unsafe { std::env::set_var("CHEVRON_WEATHER_REVERSE_GEOCODE", "1") };
+        assert!(parse(&[]).unwrap().reverse_geocode);
+        assert!(!flag("--no-reverse-geocode"));
+        unsafe { std::env::set_var("CHEVRON_WEATHER_REVERSE_GEOCODE", "maybe") };
+        assert!(parse(&[]).is_err());
+        clear_env();
     }
 
     #[test]

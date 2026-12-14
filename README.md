@@ -197,7 +197,7 @@ set -g status-right '#(chevron weather --units imperial) | %H:%M'
 set -g status-right '#(chevron weather --units imperial) | %H:%M'
 ```
 
-Zero-config (no API key, no lat/lon): uses [Open-Meteo](https://open-meteo.com/) and [ifconfig.co](https://ifconfig.co) for IP geolocation. Both are free and require no signup.
+Zero-config (no API key, no lat/lon): uses [Open-Meteo](https://open-meteo.com/) and [ifconfig.co](https://ifconfig.co) for IP geolocation. Both are free and require no signup. A location from `--location-cmd`, or from an IP lookup that knows only the country, has no city name. With `--reverse-geocode` (off by default) chevron looks the city up through OpenStreetMap's [Nominatim](https://nominatim.org/), sending the coordinates rounded to two decimals (about 1 km), at most once per cache TTL and only while the city is shown.
 
 ### Flags
 
@@ -213,6 +213,7 @@ Zero-config (no API key, no lat/lon): uses [Open-Meteo](https://open-meteo.com/)
 | `--no-show-city` | Hide `City, CC` prefix | (shown) |
 | `--no-show-icon` | Hide weather icon | (shown) |
 | `--use-nerd-font` | Use Nerd Font glyphs instead of Unicode | off |
+| `--reverse-geocode` | Name a city-less location through Nominatim, from coordinates rounded to about 1 km | off |
 | `-h`, `--help` | Show help | — |
 
 ### Environment variables
@@ -223,6 +224,7 @@ All optional, and lower precedence than CLI flags:
 - `CHEVRON_WEATHER_LOCATION_CMD` — location command (same contract as `--location-cmd`)
 - `CHEVRON_WEATHER_PROVIDER`, `CHEVRON_WEATHER_API_KEY`
 - `CHEVRON_WEATHER_UNITS`, `CHEVRON_WEATHER_CACHE_TTL`
+- `CHEVRON_WEATHER_REVERSE_GEOCODE=1` — same as `--reverse-geocode`
 - `CHEVRON_WEATHER_DEBUG=1` — log errors to stderr (otherwise fully silent)
 
 ### TOML configuration
@@ -237,6 +239,7 @@ cache_ttl = 15
 show_city = true
 show_icon = true
 use_nerd_font = true
+reverse_geocode = false     # name the city through Nominatim
 # api_key = "..."           # for openweather
 # lat = 47.13                # optional pinned location
 # lon = -122.16
