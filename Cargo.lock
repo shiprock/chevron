@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "chevron"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "alacritty_terminal",
  "assert_cmd",
