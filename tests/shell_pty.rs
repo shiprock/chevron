@@ -4105,13 +4105,24 @@ fn live_subscription_filters_before_waking_and_follows_cd() {
         assert!(Instant::now() < deadline, "peer did not subscribe");
         std::thread::sleep(Duration::from_millis(30));
     }
-    // Drain prior matching events before measuring foreign traffic.
+    // Drain prior matching events before measuring foreign traffic. A
+    // prompt that missed its scan is repainted when the scan lands, which
+    // on a loaded runner can be well after the command.
     peer.send_line("print READY > $HOME/ready");
     peer.wait_for("peer command", |s| {
         lines(s).iter().any(|l| l.contains("print READY"))
     });
-    std::thread::sleep(Duration::from_millis(200));
-    let before = callback_count(&callbacks);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut before = callback_count(&callbacks);
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = callback_count(&callbacks);
+        if now == before {
+            break;
+        }
+        before = now;
+        assert!(Instant::now() < deadline, "peer callbacks never settled");
+    }
     let all_before = callback_count(&all_callbacks);
     for _ in 0..30 {
         fx.fire_cmd_event(&other);

@@ -260,6 +260,13 @@ pub enum StateMsg {
         stamp: MetadataStamp,
         reply: Sender<Option<RepoStatus>>,
     },
+    /// A prompt that waited for a scan was shown without counts.
+    PromptFellBack {
+        workdir: PathBuf,
+        /// When the caller asked; a scan started since then has the counts
+        /// the prompt lacked.
+        asked: Instant,
+    },
     GetPromptStatus {
         workdir: PathBuf,
         git_dir: PathBuf,
@@ -544,9 +551,6 @@ impl State {
             status = Response::Refreshing(None);
         }
         let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
-        if status == Response::Refreshing(None) {
-            self.owed_redraws.insert(workdir.clone());
-        }
         let wait_until = refresh
             .then(|| {
                 let limit = deadline.saturating_duration_since(requested);
@@ -554,6 +558,12 @@ impl State {
             })
             .flatten()
             .map(|budget| requested + budget);
+        // A prompt shown without counts is repainted by the next install.
+        // One that waits reports a miss itself (`PromptFellBack`), so a scan
+        // that answers it in time does not repaint every live shell.
+        if status == Response::Refreshing(None) && wait_until.is_none() {
+            self.owed_redraws.insert(workdir.clone());
+        }
         // Dropping `snapshot_ready` releases the listener at once.
         let snapshot_ready = wait_until.map(|deadline| ColdWaiter {
             deadline,
@@ -570,6 +580,23 @@ impl State {
                 },
                 snapshot_ready,
             );
+        }
+    }
+
+    /// Repaint a prompt that fell back to the branch without counts: now if a
+    /// scan started since its request already installed, otherwise with the
+    /// next install.
+    fn prompt_fell_back(&mut self, workdir: PathBuf, asked: Instant) {
+        if !self.watches.contains_key(&workdir) {
+            return;
+        }
+        let installed = self.cache.get(&workdir).is_some_and(|entry| {
+            entry.computed_at >= asked && !self.was_invalidated(&workdir, entry)
+        });
+        if installed {
+            self.broadcast_git_paced(workdir, Instant::now());
+        } else {
+            self.owed_redraws.insert(workdir);
         }
     }
 
@@ -1376,6 +1403,7 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
                 state.query_status(&workdir, &git_dir, ttl, &reply);
             }
             msg @ StateMsg::GetPromptStatus { .. } => state.request_prompt_status(msg, ttl),
+            StateMsg::PromptFellBack { workdir, asked } => state.prompt_fell_back(workdir, asked),
             StateMsg::PromptRefreshDone {
                 workdir,
                 git_dir,
@@ -2153,7 +2181,8 @@ mod tests {
 
     /// After a command, a cached snapshot may predate the command's effects:
     /// even one within the TTL is rescanned, and a missed scan falls back to
-    /// the branch without counts, which the next install repaints.
+    /// the branch without counts. A prompt that waits owes no repaint until
+    /// it reports the miss; one that cannot wait owes it at once.
     #[test]
     fn after_a_command_the_prompt_never_falls_back_to_cached_counts() {
         let mut state = State::new(None, open_memory_db().unwrap());
@@ -2188,7 +2217,54 @@ mod tests {
         let (after, wait) = ask(&mut state, true);
         assert_eq!(after, Response::Refreshing(None));
         assert!(wait.is_some(), "the prompt did not wait for the rescan");
+        assert!(!state.owed_redraws.contains(&workdir));
+        // History that rules out waiting leaves the prompt countless at once.
+        for _ in 0..SCAN_HISTORY_LEN {
+            state
+                .scan_history
+                .entry(workdir.clone())
+                .or_default()
+                .record(&git_dir, Duration::from_secs(1));
+        }
+        let (hopeless, wait) = ask(&mut state, true);
+        assert_eq!(hopeless, Response::Refreshing(None));
+        assert_eq!(wait, None);
         assert!(state.owed_redraws.contains(&workdir));
+    }
+
+    /// A prompt that waited and fell back is repainted by the next install,
+    /// or at once when a scan started after its request already installed.
+    #[test]
+    fn a_fallback_reported_after_its_scan_installed_repaints_at_once() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = PathBuf::from("/repo");
+        let git_dir = workdir.join(".git");
+        let (sender, sub_rx) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_CAP);
+        state.add_subscriber(Subscriber {
+            sender,
+            cwd_filter: None,
+            shell_cwd: None,
+        });
+        let asked = Instant::now();
+        state.observe_git_dir(&git_dir, &workdir, asked);
+        state.prompt_fell_back(workdir.clone(), asked);
+        assert!(state.owed_redraws.remove(&workdir));
+        assert!(sub_rx.try_recv().is_err());
+
+        assert!(state.insert(&workdir, &git_dir, fixture("main"), Instant::now()));
+        while sub_rx.try_recv().is_ok() {}
+        state.last_broadcast.clear();
+        state.pending_broadcasts.clear();
+        state.prompt_fell_back(workdir.clone(), asked);
+        assert!(!state.owed_redraws.contains(&workdir));
+        assert!(
+            sub_rx.try_recv().is_ok(),
+            "the countless prompt was not repainted"
+        );
+
+        // An unwatched worktree owes nothing.
+        state.prompt_fell_back(PathBuf::from("/gone"), asked);
+        assert!(state.owed_redraws.is_empty());
     }
 
     /// The prompt after a command that edited files shows the new counts, or

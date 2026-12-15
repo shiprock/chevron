@@ -42,6 +42,7 @@ RedrawDelivery KeepRetrying PROPERTY FinalVersionEventuallyPaints
 LiveCache IdleSample PROPERTY FinalEditEventuallyPaints
 LiveCache GuardWatchGeneration INVARIANT OldWatchCallbackIgnored
 LiveCache.countless OwedRedraw PROPERTY CountlessPaintRepaints
+LiveCache.countless ReportSeesInstall PROPERTY CountlessPaintRepaints
 RepositoryIdentity ValidateScan INVARIANT NoMixedScan
 RepositoryIdentity MatchLookup INVARIANT NoWrongLookup
 PromptDeadline DeadlineWins PROPERTY TightBudgetReturns

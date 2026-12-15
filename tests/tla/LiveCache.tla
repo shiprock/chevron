@@ -1,16 +1,19 @@
 ---- MODULE LiveCache ----
 EXTENDS Integers
-CONSTANTS IdleSample, LastVersion, GuardWatchGeneration, OwedRedraw
+CONSTANTS IdleSample, LastVersion, GuardWatchGeneration, OwedRedraw,
+          ReportSeesInstall
 \* Worktree watch callbacks leave the snapshot servable. `invalid` marks a
 \* snapshot that a Git metadata change outdated, such as another tool
 \* rewriting the index without changing the counts. The daemon never serves
-\* it, so a prompt sampled then paints the branch without counts (-1) and
-\* `owed` records that the next installed scan must repaint it.
+\* it, so a prompt sampled then paints the branch without counts (-1). A
+\* prompt that waited for a scan reports the miss after painting
+\* (`report`); the report sets `owed` so the next installed scan repaints
+\* it, or hints at once if a scan installed after the sample.
 VARIABLES version, cached, fresh, scanning, mailbox, render, painted,
           watch, callback, lastEditDuringGap, acceptedOldCallback, invalid, owed,
-          metaChanges
+          report, metaChanges
 watchVars == <<watch, callback, lastEditDuringGap, acceptedOldCallback>>
-metaVars == <<invalid, owed, metaChanges>>
+metaVars == <<invalid, owed, report, metaChanges>>
 vars == <<version, cached, fresh, scanning, mailbox, render, painted, watchVars,
           metaVars>>
 
@@ -19,7 +22,7 @@ Init ==
     /\ scanning = -1 /\ mailbox = FALSE /\ render = FALSE
     /\ watch = "old" /\ callback = "none"
     /\ lastEditDuringGap = FALSE /\ acceptedOldCallback = FALSE
-    /\ invalid = FALSE /\ owed = FALSE /\ metaChanges = 0
+    /\ invalid = FALSE /\ owed = FALSE /\ report = FALSE /\ metaChanges = 0
 
 Edit ==
     /\ version < LastVersion
@@ -62,7 +65,7 @@ MetadataChange ==
     /\ metaChanges < 2
     /\ metaChanges' = metaChanges + 1
     /\ invalid' = TRUE /\ fresh' = FALSE /\ mailbox' = TRUE
-    /\ UNCHANGED <<version, cached, scanning, render, painted, owed>>
+    /\ UNCHANGED <<version, cached, scanning, render, painted, owed, report>>
     /\ UNCHANGED watchVars
 
 Expire ==
@@ -89,10 +92,21 @@ ReadHint ==
 Sample ==
     /\ render
     /\ painted' = IF invalid THEN -1 ELSE cached
-    /\ owed' = (owed \/ invalid)
+    /\ report' = (report \/ invalid)
     /\ scanning' = IF ~fresh /\ scanning = -1 THEN version ELSE scanning
     /\ render' = FALSE
-    /\ UNCHANGED <<version, cached, fresh, mailbox, invalid, metaChanges>>
+    /\ UNCHANGED <<version, cached, fresh, mailbox, invalid, owed, metaChanges>>
+    /\ UNCHANGED watchVars
+
+\* The countless paint reaches the daemon, possibly after the scan it waited
+\* for installed. `~invalid` means a scan installed since the sample.
+ReportFallback ==
+    /\ report /\ report' = FALSE
+    /\ IF ReportSeesInstall /\ ~invalid
+          THEN mailbox' = TRUE /\ owed' = owed
+          ELSE owed' = TRUE /\ mailbox' = mailbox
+    /\ UNCHANGED <<version, cached, fresh, scanning, render, painted, invalid,
+                   metaChanges>>
     /\ UNCHANGED watchVars
 
 Finish ==
@@ -101,16 +115,16 @@ Finish ==
     \* Hint only for changed counts or a prompt painted without counts.
     /\ mailbox' = (mailbox \/ scanning # cached \/ (OwedRedraw /\ owed))
     /\ owed' = (owed /\ ~OwedRedraw)
-    /\ UNCHANGED <<version, render, painted, metaChanges>>
+    /\ UNCHANGED <<version, render, painted, report, metaChanges>>
     /\ UNCHANGED watchVars
 
 Next ==
     \/ Edit \/ DropWatch \/ RegisterWatch \/ DeliverCallback \/ MetadataChange
-    \/ Expire \/ Heartbeat \/ ReadHint \/ Sample \/ Finish
+    \/ Expire \/ Heartbeat \/ ReadHint \/ Sample \/ ReportFallback \/ Finish
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Expire) /\ WF_vars(Heartbeat) /\ WF_vars(ReadHint)
-    /\ WF_vars(Sample) /\ WF_vars(Finish)
+    /\ WF_vars(Sample) /\ WF_vars(ReportFallback) /\ WF_vars(Finish)
     /\ WF_vars(RegisterWatch) /\ WF_vars(DeliverCallback)
 
 FinalEditEventuallyPaints == (version = LastVersion) ~> (painted = LastVersion)

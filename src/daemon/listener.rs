@@ -347,17 +347,24 @@ pub(super) fn handle_prompt_status(
     wait: Duration,
     after_command: bool,
 ) -> Response {
-    let deadline = Instant::now() + wait;
+    let asked = Instant::now();
+    let deadline = asked + wait;
     let Some((repo, workdir, git_dir)) = discover_worktree(cwd) else {
         return Response::Status(None);
     };
     let stamp = MetadataStamp::of(&repo);
     let branch = RepoStatus::branch_only(&repo);
+    // Report a countless answer after a wait so the next install repaints
+    // it. Without a wait the actor already counted it.
+    let fell_back = |workdir: PathBuf| {
+        let _ = state_tx.send(StateMsg::PromptFellBack { workdir, asked });
+        Response::Branch(branch.clone())
+    };
     let (reply, response) = mpsc::channel();
     let (snapshot_ready, snapshot) = mpsc::channel();
     if state_tx
         .send(StateMsg::GetPromptStatus {
-            workdir,
+            workdir: workdir.clone(),
             git_dir,
             branch: branch.branch.clone(),
             detached: branch.detached,
@@ -376,13 +383,13 @@ pub(super) fn handle_prompt_status(
         // Wait for a scan that started after this request, as long as the
         // worktree's scan history allows. An expired snapshot is only the
         // fallback if that scan misses.
-        let fallback = match status {
-            Response::Refreshing(None) => Response::Branch(branch.clone()),
-            Response::Recent(snapshot) => Response::Recent(snapshot),
+        let cached = match status {
+            Response::Refreshing(None) => None,
+            Response::Recent(snapshot) => Some(snapshot),
             status => return status,
         };
         let Some(until) = wait_until.map(|until| until.min(deadline)) else {
-            return fallback;
+            return cached.map_or(Response::Branch(branch.clone()), Response::Recent);
         };
         if let Ok(status) = snapshot.recv_timeout(until.saturating_duration_since(Instant::now()))
             && Instant::now() < until
@@ -391,9 +398,9 @@ pub(super) fn handle_prompt_status(
         {
             return Response::Status(Some(status));
         }
-        return fallback;
+        return cached.map_or_else(|| fell_back(workdir), Response::Recent);
     }
-    Response::Branch(branch)
+    fell_back(workdir)
 }
 
 /// Schedule the initial worktree scan without holding up daemon startup.
@@ -799,6 +806,7 @@ mod tests {
                 }
                 release_rx.recv().unwrap();
                 drop(snapshot_ready);
+                rx
             });
             let wait = if scan_ready {
                 Duration::from_secs(1)
@@ -808,12 +816,19 @@ mod tests {
             let requested_at = Instant::now();
             let result = handle_prompt_status(tmp.path(), &tx, wait, false);
             release_tx.send(()).unwrap();
-            actor.join().unwrap();
+            let rx = actor.join().unwrap();
+            // Only a prompt shown without counts after its wait owes a repaint.
+            let reports: Vec<_> = rx.try_iter().collect();
             if scan_ready {
                 assert_eq!(result, Response::Status(Some(full.clone())));
+                assert!(reports.is_empty());
             } else {
                 assert_eq!(result, Response::Branch(branch.clone()));
                 assert!(requested_at.elapsed() >= wait);
+                assert!(matches!(
+                    reports.as_slice(),
+                    [StateMsg::PromptFellBack { asked, .. }] if *asked <= requested_at + Duration::from_millis(50)
+                ));
             }
         }
     }
@@ -848,6 +863,7 @@ mod tests {
                 }
                 release_rx.recv().unwrap();
                 drop(snapshot_ready);
+                rx
             });
             let wait = if scan_ready {
                 Duration::from_secs(1)
@@ -857,7 +873,9 @@ mod tests {
             let requested_at = Instant::now();
             let result = handle_prompt_status(tmp.path(), &tx, wait, false);
             release_tx.send(()).unwrap();
-            actor.join().unwrap();
+            let rx = actor.join().unwrap();
+            // A fallback with counts owes no repaint.
+            assert_eq!(rx.try_iter().count(), 0);
             if scan_ready {
                 assert_eq!(result, Response::Status(Some(new.clone())));
             } else {

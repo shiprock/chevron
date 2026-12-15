@@ -217,11 +217,23 @@ fn timed_out_processes_are_reaped_and_queued_scan_recovers_without_restart() {
                 ])
                 .arg(workdir.join("scanner.pid"))
                 .arg(crate::daemon::proto::encode_response(&status));
-            git_scan::supervise(command, Duration::from_millis(800))
+            // The deadline includes process startup. Leave a loaded build
+            // time to run the shell before the timeout kills it.
+            git_scan::supervise(command, Duration::from_secs(2))
         })),
     );
     for blocked in &blockers {
         warm_worktree(blocked, &workers.tx);
+    }
+    let started = Instant::now() + TEST_WAIT;
+    for blocked in &blockers {
+        while !blocked.join("scanner.pid").exists() {
+            assert!(
+                Instant::now() < started,
+                "scanner for {blocked:?} never started"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     let branch = handle_prompt_status(&quiet, &workers.tx, super::super::LEGACY_PROMPT_WAIT, false);
     assert_eq!(
