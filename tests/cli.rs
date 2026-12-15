@@ -1454,18 +1454,41 @@ fn daemon_sigterm_exits_even_when_its_socket_was_unlinked() {
 /// (one from a deleted checkout was found 35 days old).
 #[test]
 fn daemon_idle_exit_retires_an_unused_daemon() {
-    let daemon = DaemonGuard::start_with_env(&[("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "200")]);
-    let pid_path = daemon.socket_dir().join("chevrond.pid");
-
-    // Tick = timeout/4 = 50 ms; exit should land well inside 5 s.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if !pid_path.exists() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    let _serial = DAEMON_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = TempDir::new().unwrap();
+    let started = std::time::Instant::now();
+    // Watch the process rather than probing it: on a loaded runner a
+    // readiness request can arrive after the 200 ms timeout has already
+    // retired the daemon, which then looks like a daemon that never bound.
+    let mut daemon = KillOnDrop(
+        std::process::Command::cargo_bin("chevron")
+            .unwrap()
+            .args(["daemon", "serve"])
+            .env("CHEVRON_SOCKET_DIR", dir.path())
+            .env("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "200")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut status = None;
+    // Tick = timeout/4 = 50 ms; the deadline only bounds a broken daemon.
+    wait_until("the idle daemon to retire itself", 20, || {
+        status = daemon.0.try_wait().unwrap();
+        status.is_some()
+    });
+    assert!(status.unwrap().success(), "{status:?}");
+    // Exiting before the timeout would be a failed start, not an idle exit.
+    assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+    for file in ["chevrond.pid", "chevrond.sock"] {
+        assert!(
+            !dir.path().join(file).exists(),
+            "{file} outlived the daemon"
+        );
     }
-    panic!("idle daemon did not retire itself within 5s");
 }
 
 /// An attached subscriber means a live shell is waiting for events: the
