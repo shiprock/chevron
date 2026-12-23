@@ -54,6 +54,10 @@ enum Dsr {
     Delayed(Duration),
     /// Delay one numbered reply. All other queries get immediate replies.
     DelayedQuery(usize, Duration),
+    /// Leave one numbered query for the test to answer with `send`, so the
+    /// reply is ordered against other terminal events rather than timed.
+    /// All other queries get immediate replies.
+    HoldQuery(usize),
     /// Never respond, like a terminal that doesn't implement DSR.
     Silent,
     /// Deliver the response one byte at a time with a gap between
@@ -273,6 +277,11 @@ fn pump_output(
                         let due =
                             Instant::now() + if query_no == query { d } else { Duration::ZERO };
                         let _ = tx.send((due, resp));
+                    }
+                    Dsr::HoldQuery(query) => {
+                        if query_no != query {
+                            let _ = tx.send((Instant::now(), resp));
+                        }
                     }
                     Dsr::Fragmented(step) => {
                         let mut due = Instant::now();
@@ -1217,21 +1226,31 @@ fn resize_during_precmd_cursor_query_skips_rewrite() {
     }
     for (rows, cols) in [(ROWS, COLS), (ROWS, 60), (16, COLS)] {
         let t = Term::spawn_customized(
-            Dsr::AlternateDelayed(Duration::from_millis(180)),
+            // Each command queries in preexec and precmd: hold the second
+            // command's precmd reply until the resize is done.
+            Dsr::HoldQuery(4),
             ROWS,
             COLS,
             Render::Sync,
             |home, _| {
                 // Emit a cursor-neutral marker only when the query yields a
                 // usable reply, so a timeout cannot make this test pass.
+                // The held query gets a wider read budget, because a loaded
+                // machine can spend 300 ms before the resize. If the budget
+                // is no longer found, no marker is defined and the test fails.
                 std::fs::OpenOptions::new()
                     .append(true)
                     .open(home.join(".zshrc"))
                     .unwrap()
                     .write_all(
                         br#"
+[[ "$functions[_chevron_query_row]" == *'-t 0.3 '* ]] || return
+functions[_chevron_query_row]="${functions[_chevron_query_row]/-t 0.3 /-t \$_chevron_test_budget }"
 functions -c _chevron_query_row _chevron_test_query_row
+typeset -gi _chevron_test_precmds=0
 _chevron_query_row() {
+    local _chevron_test_budget=0.3
+    [[ "$1" == 30 ]] && (( ++_chevron_test_precmds == 2 )) && _chevron_test_budget=10
     _chevron_test_query_row "$@"
     if [[ "$1" == 30 && -n "$REPLY" ]]; then
         printf '\e]9;chevron-test-dsr-reply:%d:%d\a' "$COLUMNS" "$LINES"
@@ -1259,11 +1278,16 @@ _chevron_query_row() {
         t.wait_for_raw("precmd cursor query", |raw| {
             count_subslices(raw, DSR_QUERY) >= queries + 2
         });
+        // One row for `true`, two for the wrapped command.
+        t.wait_for("cursor below the wrapped command", |s| {
+            s.cursor_position() == (3, 0)
+        });
         let boundary = t.raw.lock().unwrap().len();
         let resized = (rows, cols) != (ROWS, COLS);
         if resized {
             t.resize(rows, cols);
         }
+        t.send("\x1b[4;1R");
         let reply = format!("\x1b]9;chevron-test-dsr-reply:{cols}:{rows}\x07");
         t.wait_for_raw("a valid cursor report under the current geometry", |raw| {
             find_subslice(&raw[boundary..], reply.as_bytes()).is_some()
