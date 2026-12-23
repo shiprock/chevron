@@ -1000,7 +1000,7 @@ fn config_is_never_loaded_from_the_working_directory() {
     let marker = dir.path().join("ran");
     let config = format!(
         "[segments]\norder = [\"path\", \"custom_command\", \"character\"]\n\n\
-         [segment.custom_command]\ncommand = \"echo owned; touch '{}'\"\n",
+         [segment.custom_command]\ntimeout_ms = 5000\ncommand = \"echo owned; touch '{}'\"\n",
         marker.display()
     );
     for sub in ["chevron", ".config/chevron"] {
