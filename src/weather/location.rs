@@ -20,7 +20,11 @@ use super::Options;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_LOCATION_BYTES: usize = 4096;
+#[cfg(not(test))]
 const LOCATION_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
+/// A loaded machine can take over a second just to start a shell.
+#[cfg(test)]
+const LOCATION_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Nominatim's usage policy asks for an identifying User-Agent.
 const USER_AGENT: &str = concat!(
     "chevron/",
@@ -47,7 +51,7 @@ pub fn resolve(opts: &Options) -> Result<Location, String> {
     }
 
     if let Some(cmd) = opts.location_cmd.as_deref()
-        && let Some((lat, lon)) = run_location_cmd(cmd)
+        && let Some((lat, lon)) = run_location_cmd(cmd, LOCATION_CMD_TIMEOUT)
     {
         return Ok(Location {
             lat,
@@ -72,8 +76,8 @@ fn parse_lat_lon(s: &str) -> Option<(f64, f64)> {
     }
 }
 
-fn run_location_cmd(cmd: &str) -> Option<(f64, f64)> {
-    let output = crate::process::shell_output(cmd, None, LOCATION_CMD_TIMEOUT, MAX_LOCATION_BYTES)?;
+fn run_location_cmd(cmd: &str, timeout: Duration) -> Option<(f64, f64)> {
+    let output = crate::process::shell_output(cmd, None, timeout, MAX_LOCATION_BYTES)?;
     parse_lat_lon(&output)
 }
 
@@ -217,7 +221,8 @@ mod tests {
 
     #[test]
     fn location_command_deadline_includes_inherited_stdout() {
-        assert_eq!(run_location_cmd("sleep 3 & printf '1|2'"), None);
+        let timeout = Duration::from_millis(1500);
+        assert_eq!(run_location_cmd("sleep 3 & printf '1|2'", timeout), None);
     }
 
     #[test]

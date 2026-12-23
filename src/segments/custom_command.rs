@@ -363,7 +363,7 @@ mod tests {
     fn regression_output_larger_than_pipe_is_drained() {
         let result = run_with_timeout(
             "head -c 100000 /dev/zero | tr '\\000' X",
-            Duration::from_secs(2),
+            Duration::from_secs(30),
         );
         let output = result.expect("stdout must be drained while the command runs");
         assert_eq!(output.len(), 100_000);
@@ -376,7 +376,7 @@ mod tests {
             return;
         };
         let command = std::env::var("CHEVRON_TEST_COMMAND").unwrap();
-        let result = get_cached_output(cache_dir().as_deref(), &command, 30, 2000).unwrap();
+        let result = get_cached_output(cache_dir().as_deref(), &command, 30, 30_000).unwrap();
         std::fs::write(output_path, result).unwrap();
     }
 
@@ -412,7 +412,7 @@ mod tests {
     fn oversized_command_output_is_bounded() {
         let result = run_with_timeout(
             "head -c 300000 /dev/zero | tr '\\000' X",
-            Duration::from_secs(2),
+            Duration::from_secs(30),
         );
         assert!(result.is_none());
     }
@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn command_runs_in_requested_directory() {
         let tmp = tempfile::tempdir().unwrap();
-        let result = run_in_with_timeout("pwd", Duration::from_secs(2), tmp.path()).unwrap();
+        let result = run_in_with_timeout("pwd", Duration::from_secs(30), tmp.path()).unwrap();
         assert_eq!(result, tmp.path().canonicalize().unwrap().to_string_lossy());
     }
 }

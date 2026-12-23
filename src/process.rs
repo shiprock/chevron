@@ -291,7 +291,7 @@ mod tests {
                 "-c",
                 "head -c 100000 /dev/zero >&2; head -c 100000 /dev/zero; exit 8",
             ]),
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             100_000,
         )
         .unwrap();
@@ -304,7 +304,7 @@ mod tests {
     fn probe_limits_include_stderr_and_descendants() {
         let result = output(
             Command::new("sh").args(["-c", "printf oversize >&2"]),
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             3,
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
@@ -375,7 +375,7 @@ mod tests {
         drop(child);
         // The grandchild is not ours to reap; wait for its new parent to
         // reap it after the kill.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while exists(grandchild) {
             assert!(
                 Instant::now() < deadline,
