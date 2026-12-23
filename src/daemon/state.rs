@@ -557,7 +557,16 @@ impl State {
                 self.wait_budget(&workdir, &git_dir, limit, requested)
             })
             .flatten()
-            .map(|budget| requested + budget);
+            // After a command there is no safe snapshot to fall back to.
+            // If the scan is expected to fit, give it the remaining time
+            // even when earlier scans finished much faster.
+            .map(|budget| {
+                if after_command {
+                    deadline
+                } else {
+                    requested + budget
+                }
+            });
         // A prompt shown without counts is repainted by the next install.
         // One that waits reports a miss itself (`PromptFellBack`), so a scan
         // that answers it in time does not repaint every live shell.
@@ -2190,6 +2199,13 @@ mod tests {
         let git_dir = workdir.join(".git");
         state.observe_git_dir(&git_dir, &workdir, Instant::now());
         assert!(state.insert(&workdir, &git_dir, fixture("main"), Instant::now()));
+        // A fast history permits a short wait when cached counts are safe.
+        state
+            .scan_history
+            .entry(workdir.clone())
+            .or_default()
+            .record(&git_dir, Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_millis(300);
         let ask = |state: &mut State, after_command| {
             let (reply, response) = mpsc::channel();
             let (tx, _rx) = mpsc::channel();
@@ -2203,7 +2219,7 @@ mod tests {
                     after_command,
                     reply,
                     snapshot_ready: mpsc::channel().0,
-                    deadline: Instant::now() + Duration::from_millis(300),
+                    deadline,
                     tx,
                 },
                 Duration::from_mins(1),
@@ -2216,7 +2232,7 @@ mod tests {
         assert!(!state.owed_redraws.contains(&workdir));
         let (after, wait) = ask(&mut state, true);
         assert_eq!(after, Response::Refreshing(None));
-        assert!(wait.is_some(), "the prompt did not wait for the rescan");
+        assert_eq!(wait, Some(deadline), "a command needs fresh counts");
         assert!(!state.owed_redraws.contains(&workdir));
         // History that rules out waiting leaves the prompt countless at once.
         for _ in 0..SCAN_HISTORY_LEN {

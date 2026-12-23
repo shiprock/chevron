@@ -154,7 +154,7 @@ pub fn try_query(cwd: &Path) -> Query {
 
 fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus> {
     let request = proto::Request::Status(cwd.to_path_buf());
-    match request_response(conn, &request, timeout, timeout, None)? {
+    match request_response(conn, &request, timeout, None)? {
         proto::Response::Status(status) => status,
         _ => None,
     }
@@ -168,11 +168,11 @@ pub(super) fn prompt_status(
 ) -> (Option<RepoStatus>, crate::segments::git::PromptFreshness) {
     use crate::segments::git::PromptFreshness;
 
-    // The daemon answers within `wait`; leave room for the exchange so the
-    // client never gives up first. A test override can only widen it.
-    let response_timeout = (wait + QUERY_TIMEOUT)
+    // Startup, HELLO and the reply share one deadline. A delayed greeting
+    // can still leave time for a full answer within the prompt's budget.
+    let timeout = (wait + QUERY_TIMEOUT)
         .max(timeout_override_ms().map_or(Duration::ZERO, Duration::from_millis));
-    let deadline = Instant::now().checked_add(response_timeout);
+    let deadline = Instant::now().checked_add(timeout);
     let mut first_branch = None;
     let conn = if let Ok(conn) = connect() {
         conn
@@ -193,7 +193,7 @@ pub(super) fn prompt_status(
         wait,
         after_command,
     };
-    match request_response(&conn, &request, query_timeout(), response_timeout, deadline) {
+    match request_response(&conn, &request, timeout, deadline) {
         Some(proto::Response::Status(status)) => (status, PromptFreshness::Current),
         // Older daemons still answer STALE; cached counts render as-is.
         Some(proto::Response::Recent(status) | proto::Response::Refreshing(Some(status))) => {
@@ -229,7 +229,6 @@ fn request_response(
     conn: &UnixStream,
     request: &proto::Request,
     timeout: Duration,
-    response_timeout: Duration,
     deadline: Option<Instant>,
 ) -> Option<proto::Response> {
     let mut reader = handshake(conn, timeout, deadline)?;
@@ -243,7 +242,6 @@ fn request_response(
     } {
         encoded.insert_str(opcode.len(), "_DURABLE");
     }
-    reader.get_mut().read_timeout = Some(response_timeout);
     let mut response = exchange(&mut reader, &encoded)?;
     let rejected = |response: &proto::Response| matches!(response, proto::Response::Err(reason) if reason == "malformed request");
     if let proto::Request::PromptStatusWait { path, .. } = request
@@ -355,13 +353,7 @@ impl Write for RequestSocket<'_> {
 pub(super) fn request_shutdown(conn: &UnixStream, deadline: Instant) -> bool {
     let timeout = Duration::from_secs(2);
     matches!(
-        request_response(
-            conn,
-            &proto::Request::Shutdown,
-            timeout,
-            timeout,
-            Some(deadline)
-        ),
+        request_response(conn, &proto::Request::Shutdown, timeout, Some(deadline)),
         Some(proto::Response::Ack)
     )
 }
@@ -391,7 +383,6 @@ pub fn try_version() -> Option<proto::DaemonVersion> {
     match request_response(
         &conn,
         &proto::Request::Version,
-        timeout,
         timeout,
         Some(Instant::now().checked_add(timeout)?),
     )? {
@@ -496,7 +487,7 @@ pub(crate) fn try_publish_event_with_timeout(req: &proto::Request, timeout: Dura
         return false;
     };
     matches!(
-        request_response(&conn, req, timeout, timeout, None),
+        request_response(&conn, req, timeout, None),
         Some(proto::Response::Ack)
     )
 }

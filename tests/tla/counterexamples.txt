@@ -48,6 +48,7 @@ RepositoryIdentity MatchLookup INVARIANT NoWrongLookup
 PromptDeadline DeadlineWins PROPERTY TightBudgetReturns
 PromptDeadline DeadlineWins INVARIANT NoLateFullReply
 PromptDeadline CapBudget INVARIANT NoLateFullReply
+PromptDeadline KeepCommandDeadline INVARIANT NoEarlyCommandFallback
 SpoolCapacity Serialized INVARIANT BoundedSpool
 WatchCoverage FanOut INVARIANT Routing
 WatchCoverage KeepShared INVARIANT WatchRetained

@@ -1745,6 +1745,27 @@ fn zero_daemon_timeout_override_does_not_disable_the_daemon() {
 }
 
 #[test]
+fn foreground_prompt_allows_a_slow_hello_within_the_git_wait() {
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    // Use the default socket timeout. A scheduling delay longer than the
+    // standalone query timeout still leaves time for the prompt response.
+    let stdout = scripted_foreground_prompt(0, |reader| {
+        assert_eq!(read_socket_line(reader), "HELLO 1\n");
+        std::thread::sleep(Duration::from_millis(50));
+        if reader.get_mut().write_all(b"HELLO 1\n").is_ok() {
+            assert!(read_socket_line(reader).starts_with("PROMPT_STATUS_WAIT "));
+            reader
+                .get_mut()
+                .write_all(daemon_prompt_reply().as_bytes())
+                .unwrap();
+        }
+    });
+    assert!(stdout.contains("daemon-reply"), "{stdout}");
+}
+
+#[test]
 fn foreground_prompt_enforces_deadline_on_fragmented_replies() {
     use chevron::daemon::proto::{self, Request, Response};
     use std::io::{BufRead as _, Write as _};
@@ -1924,6 +1945,7 @@ fn scripted_foreground_prompt(
         .current_dir(repo_dir.path())
         .env("CHEVRON_SOCKET_DIR", socket_dir.path())
         .env("CHEVRON_CONFIG", repo_dir.path().join("absent.toml"))
+        .env("CHEVRON_GIT_WAIT_MS", "300")
         .env("CHEVRON_DAEMON_TIMEOUT_MS", timeout_ms.to_string())
         .env_remove("CHEVRON_NO_DAEMON")
         .output()

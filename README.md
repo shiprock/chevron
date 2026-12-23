@@ -153,10 +153,12 @@ counts may be out of date, the prompt waits for a scan that starts after it
 asks, for as long as that scan can be expected to finish within the prompt's
 Git wait (300 ms by default). The daemon keeps the durations of each
 worktree's last eight scans and expects the second slowest, so one cold or
-loaded scan does not decide. It waits half again as long as that, at least
-100 ms and at most the Git wait. A worktree whose scans take longer than the
-Git wait is not waited for at all. Blue marks a branch whose counts are
-still unknown.
+loaded scan does not decide. If the scan is expected to fit, the prompt
+after a command gives it the full remaining Git wait and returns as soon as
+the counts arrive. Other prompts wait up to 1.5 times the estimate, with a
+100 ms minimum capped by the Git wait. When the scan is expected to take
+longer than the Git wait, the prompt returns immediately. Blue marks a
+branch whose counts are still unknown.
 
 ```toml
 [segment.git]
