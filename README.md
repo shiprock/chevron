@@ -352,4 +352,5 @@ and how each one was shown to fail on purpose.
 The [TLA+ verification suite](tests/tla/README.md) checks Git caching,
 daemon ownership, command history, and shell prompt behavior. The guide
 shows how to run selected models and inspect TLC action coverage. Proptest
-exercises the Rust cache transitions against a reference model.
+exercises the Rust cache transitions against a reference model,
+and feeds the daemon protocol generated messages, damaged lines and raw bytes.

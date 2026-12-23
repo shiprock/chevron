@@ -1709,3 +1709,6 @@ mod tests {
         assert_eq!(v.schema, "2");
     }
 }
+
+#[cfg(test)]
+mod property_tests;
