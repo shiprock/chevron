@@ -1,20 +1,24 @@
 ---- MODULE WatchCoverage ----
 EXTENDS FiniteSets, Naturals
-CONSTANTS FanOut, ShareExcludes, KeepShared, Replan, CompareListing, RespectBudget, Cap
+CONSTANTS FanOut, ShareExcludes, KeepShared, Replan, CompareListing, RespectBudget, Cap,
+          RetryDiscovery, IncludeTracked, WatchExcludes
 Trees == {"main", "linked"}
 VARIABLES owners, physical, active, child, planned, oversized, scope, sent,
-          starting, listed, notices
+          starting, listed, notices, discovery
 watchVars == <<starting, listed, notices>>
-vars == <<owners, physical, active, child, planned, oversized, scope, sent, watchVars>>
+vars == <<owners, physical, active, child, planned, oversized, scope, sent, watchVars, discovery>>
 
 Init ==
+    /\ discovery = "none"
     /\ owners = {} /\ physical = FALSE /\ active = {}
     /\ child = {} /\ planned = {} /\ oversized = {}
     /\ scope = {} /\ sent = {}
     /\ starting = {} /\ listed = {} /\ notices = {}
 
 \* Whether a listing taken now includes the new directory.
-Wanted(w) == w \in child \ oversized
+\* The main tree has a tracked descendant in an ignored child.
+\* The linked tree has an ordinary child. Both need coverage.
+Wanted(w) == w \in child \ oversized /\ (w # "main" \/ IncludeTracked)
 
 \* The watch starts later and covers only what this listing saw.
 List(w) ==
@@ -40,6 +44,7 @@ Detach(w) ==
 
 Enroll(w) ==
     /\ w \in owners \ active
+    /\ w # "main" \/ discovery # "initialized" \/ RetryDiscovery
     /\ ~RespectBudget \/ Cardinality(active) < Cap
     /\ active' = active \cup {w}
     /\ List(w)
@@ -81,7 +86,8 @@ Plan(w) ==
 SharedEdit(path) ==
     /\ physical /\ owners # {}
     /\ scope' = owners
-    /\ sent' = IF path = "info/exclude" /\ ~ShareExcludes THEN owners \ {"linked"}
+    /\ sent' = IF path = "core.excludesFile" /\ ~WatchExcludes THEN {}
+               ELSE IF path = "info/exclude" /\ ~ShareExcludes THEN owners \ {"linked"}
                ELSE IF FanOut THEN owners ELSE CHOOSE ws \in SUBSET owners : Cardinality(ws) = 1
     /\ UNCHANGED <<owners, physical, active, child, planned, oversized, watchVars>>
 
@@ -90,15 +96,34 @@ PrivateEdit(w) ==
     /\ scope' = {w} /\ sent' = {w}
     /\ UNCHANGED <<owners, physical, active, child, planned, oversized, watchVars>>
 
-Next ==
-    \/ \E path \in {"refs/heads/main", "info/exclude"} : SharedEdit(path)
+\* A subscription can predate the first successful prompt lookup.
+SubscribeOutside ==
+    /\ discovery = "none" /\ "main" \notin owners
+    /\ discovery' = "pending"
+    /\ UNCHANGED <<owners, physical, active, child, planned, oversized, scope, sent, watchVars>>
+
+PromptAfterInit ==
+    /\ discovery = "pending" /\ "main" \notin owners
+    /\ Attach("main")
+    /\ discovery' = "initialized"
+
+Normal ==
+    \/ \E path \in {"refs/heads/main", "info/exclude", "core.excludesFile"} : SharedEdit(path)
     \/ \E w \in Trees :
         Attach(w) \/ Detach(w) \/ Enroll(w) \/ StartWatch(w) \/ CreateDir(w)
         \/ GrowOverBudget(w) \/ Plan(w) \/ PrivateEdit(w)
 
+Next == SubscribeOutside \/ PromptAfterInit \/ (Normal /\ UNCHANGED discovery)
+
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ \A w \in Trees : WF_vars(StartWatch(w)) /\ WF_vars(Plan(w))
+    /\ \A w \in Trees :
+        /\ WF_vars(StartWatch(w) /\ UNCHANGED discovery)
+        /\ WF_vars(Plan(w) /\ UNCHANGED discovery)
+        /\ WF_vars(Enroll(w) /\ UNCHANGED discovery)
+SubscriptionRetained ==
+    (discovery = "initialized" /\ "main" \in owners /\ Cardinality(active) < Cap)
+        ~> ("main" \in active \/ "main" \notin owners \/ Cardinality(active) >= Cap)
 Routing == sent = scope
 WatchRetained == (owners # {}) => physical
 Bounded == Cardinality(active) <= Cap /\ planned \subseteq active \ oversized

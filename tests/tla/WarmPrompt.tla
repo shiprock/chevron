@@ -11,14 +11,15 @@
 EXTENDS Naturals
 
 CONSTANTS Deadline, Hopeless, WaitForScan, RequireRequestOrder, DropInvalidated,
-          CheckStamp, BranchAfterCommand, KeepCommandBarrier, RetryJoinedScan
+          CheckStamp, BranchAfterCommand, KeepCommandBarrier, RetryJoinedScan, StampUpstream,
+          StampExcludes
 VARIABLES change, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter, scanOutdated,
           phase, invalidAtRequest, fallback, outcome, shown
 vars == <<change, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter, scanOutdated,
           phase, invalidAtRequest, fallback, outcome, shown>>
 
 Init ==
-    /\ change \in {"metadata", "worktree"}
+    /\ change \in {"metadata", "includedUpstream", "externalExcludes", "worktree"}
     /\ cmdRan \in BOOLEAN /\ repeat = FALSE /\ refill = FALSE
     /\ clock = 0
     /\ repo = "old"
@@ -38,9 +39,14 @@ Command ==
     /\ UNCHANGED <<change, cmdRan, repeat, refill, clock, notified, scan, scanAfter, scanOutdated,
                    invalidAtRequest, fallback, outcome, shown>>
 
+Metadata == change # "worktree"
+StampChanged == change = "metadata"
+                \/ (change = "includedUpstream" /\ StampUpstream)
+                \/ (change = "externalExcludes" /\ StampExcludes)
+
 \* The watcher event outdates the cached snapshot and any running scan.
 Notify ==
-    /\ change = "metadata" /\ repo = "new" /\ ~notified
+    /\ Metadata /\ repo = "new" /\ ~notified
     /\ notified' = TRUE
     /\ scanOutdated' = (scan # "none")
     /\ UNCHANGED <<change, cmdRan, repeat, refill, clock, repo, scan, scanAfter, phase,
@@ -54,7 +60,7 @@ Notify ==
 \* it takes a usable snapshot at once.
 Request ==
     /\ phase = "request"
-    /\ LET stamped == CheckStamp /\ change = "metadata"
+    /\ LET stamped == CheckStamp /\ StampChanged
            invalid == notified \/ stamped
            usable == ~(invalid /\ DropInvalidated) /\ ~(cmdRan /\
                       (IF repeat THEN KeepCommandBarrier ELSE BranchAfterCommand))
@@ -133,7 +139,7 @@ ScanReplyIsCurrent == outcome = "scan" => shown = "new"
 NoKnownStaleCounts == outcome = "snapshot" => ~invalidAtRequest
 \* A Git metadata change never shows the counts from before it, even when
 \* the watcher reports it late.
-MetadataChangeNeverShowsOldCounts == change = "metadata" => shown # "old"
+MetadataChangeNeverShowsOldCounts == Metadata => shown # "old"
 \* A prompt after a command never shows counts from before it.
 NoStaleAfterCommand == cmdRan /\ ~repeat => shown # "old"
 NoStaleOnEnter == repeat => shown # "old"

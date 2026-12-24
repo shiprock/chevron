@@ -1,6 +1,7 @@
 ---- MODULE RepositoryIdentity ----
 EXTENDS Integers
-CONSTANTS ValidateScan, RejectUnreadable, MatchLookup, LastIdentity
+CONSTANTS ValidateScan, RejectUnreadable, MatchLookup, LastIdentity,
+          CountStructural, CountIntent, CheckDriver
 VARIABLES identity, started, cached, mixed, wrongReply, falseClean
 vars == <<identity, started, cached, mixed, wrongReply, falseClean>>
 
@@ -18,12 +19,24 @@ Start ==
     /\ started' = identity
     /\ UNCHANGED <<identity, cached, mixed, wrongReply, falseClean>>
 
-Finish(readable) ==
+\* A readable index can still yield a false clean answer. Empty intent
+\* entries have only the index-new flag. Filters may hide content deltas,
+\* but cannot explain a missing file or a change in its type.
+Cases == {"unreadable", "clean", "modified", "filteredDelete", "filteredType",
+          "emptyIntent", "modifiedIntent", "noDriver"}
+Modified(kind) ==
+    IF kind \in {"emptyIntent", "modifiedIntent"}
+    THEN CountIntent \/ kind = "modifiedIntent"
+    ELSE \/ kind = "modified"
+         \/ (CheckDriver /\ kind = "noDriver")
+         \/ (CountStructural /\ kind \in {"filteredDelete", "filteredType"})
+
+Finish(kind) ==
     /\ started # -1
     /\ started' = -1
-    /\ IF (started = identity \/ ~ValidateScan) /\ (readable \/ ~RejectUnreadable)
+    /\ IF (started = identity \/ ~ValidateScan) /\ (kind # "unreadable" \/ ~RejectUnreadable)
           THEN /\ cached' = started
-               /\ falseClean' = ~readable
+               /\ falseClean' = (kind # "clean" /\ ~Modified(kind))
                /\ mixed' = (started # identity)
           ELSE UNCHANGED <<cached, mixed, falseClean>>
     /\ UNCHANGED <<identity, wrongReply>>
@@ -33,7 +46,7 @@ Lookup ==
     /\ wrongReply' = (~MatchLookup /\ cached # identity)
     /\ UNCHANGED <<identity, started, cached, mixed, falseClean>>
 
-Next == Change \/ Start \/ Lookup \/ \E readable \in BOOLEAN : Finish(readable)
+Next == Change \/ Start \/ Lookup \/ \E kind \in Cases : Finish(kind)
 Spec == Init /\ [][Next]_vars
 NoFalseClean == ~falseClean
 NoMixedScan == ~mixed
