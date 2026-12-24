@@ -1,7 +1,7 @@
 ---- MODULE ForegroundPrompt ----
 EXTENDS Naturals
 
-CONSTANTS Budget, ShareHelloBudget, KeepFragmentDeadline, KeepLegacyDeadline
+CONSTANTS Budget, ShareHelloBudget, CheckHelloDeadline, KeepFragmentDeadline, KeepLegacyDeadline
 VARIABLES clock, cutoff, phase, fragments, outcome
 vars == <<clock, cutoff, phase, fragments, outcome>>
 
@@ -29,8 +29,15 @@ ReadFragment ==
     /\ cutoff' = IF KeepFragmentDeadline THEN cutoff ELSE clock + Budget
     /\ UNCHANGED <<clock, phase, outcome>>
 
-FinishHello ==
+\* The server may have written the greeting while the client was
+\* descheduled. Only a greeting processed in time permits a request.
+BufferHello ==
     /\ phase = "hello" /\ clock < cutoff
+    /\ phase' = "buffered"
+    /\ UNCHANGED <<clock, cutoff, fragments, outcome>>
+
+FinishHello ==
+    /\ phase = "buffered" /\ (~CheckHelloDeadline \/ clock < cutoff)
     /\ phase' = "prompt-wait" /\ fragments' = 0
     /\ UNCHANGED <<clock, cutoff, outcome>>
 
@@ -72,11 +79,12 @@ Expire ==
     /\ UNCHANGED <<clock, cutoff, fragments>>
 
 Next ==
-    \/ StartDaemon \/ Connect \/ ReadFragment \/ FinishHello \/ RejectHello
+    \/ StartDaemon \/ Connect \/ ReadFragment \/ BufferHello \/ FinishHello \/ RejectHello
     \/ UsePromptStatus \/ UseLegacyStatus \/ FinishStatus \/ Tick \/ Expire
 Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(Expire)
 
 \* A rejected greeting may fall back immediately. Silence may not.
+NoLateHello == clock >= Budget => ~ENABLED FinishHello
 NoEarlyHelloExpiry == phase = "hello" /\ clock < Budget => ~ENABLED Expire
 Completes == <> (phase = "done")
 ReplyFitsBudget == outcome \in {"full", "stale", "remote-branch"} => clock < Budget

@@ -105,3 +105,6 @@ WatchCoverage IncludeTracked PROPERTY NewDirEventuallyWatched
 WatchCoverage WatchExcludes INVARIANT Routing
 LiveCache.countless SignalCovered PROPERTY FinalEditEventuallyPaints
 RepositoryIdentity CheckDriver INVARIANT NoFalseClean
+RepositoryIdentity CheckWorktree INVARIANT NoFalseClean
+RepositoryIdentity CheckMode INVARIANT NoFalseClean
+ForegroundPrompt CheckHelloDeadline INVARIANT NoLateHello
