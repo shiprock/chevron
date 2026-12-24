@@ -206,11 +206,6 @@ fn status_counts(repo: &Repository) -> Option<(u32, u32, u32, u32)> {
     opts.show(StatusShow::IndexAndWorkdir);
     opts.include_untracked(true);
 
-    // Hoisting: only invoke libgit2's per-path attribute lookup if the repo
-    // actually has a .gitattributes file. Skips one get_attr() call per
-    // modified file in the common case (no filter drivers).
-    let check_filter_attrs = repo_has_attrs(repo);
-
     // For example, libgit2 cannot read Git's split index.
     let statuses = repo.statuses(Some(&mut opts)).ok()?;
 
@@ -234,8 +229,7 @@ fn status_counts(repo: &Repository) -> Option<(u32, u32, u32, u32)> {
         if intent
             || s.is_wt_deleted()
             || s.is_wt_typechange()
-            || (s.is_wt_modified()
-                && !(check_filter_attrs && has_filter_driver(repo, entry.path().ok())))
+            || (s.is_wt_modified() && !unchanged_filtered_checkout(repo, &entry))
         {
             modified += 1;
         }
@@ -305,38 +299,48 @@ fn stash_count(repo: &mut Repository) -> u32 {
     stashed
 }
 
-/// Cheap check: does this repo plausibly have any `.gitattributes` rules?
-/// Used to short-circuit per-file `has_filter_driver` calls in the common case
-/// where no filter drivers are configured.
-fn repo_has_attrs(repo: &Repository) -> bool {
-    let workdir_attrs = repo
-        .workdir()
-        .is_some_and(|w| w.join(".gitattributes").exists());
-    let info_attrs = repo.path().join("info").join("attributes").exists();
-    workdir_attrs || info_attrs
-}
+/// Git records the smudged file's stat data alongside the clean blob.
+/// libgit2 can compare raw bytes again when the file and index timestamps
+/// coincide. Ignore that difference only for an unchanged checkout.
+/// Never run a configured filter from the prompt.
+fn unchanged_filtered_checkout(repo: &Repository, entry: &git2::StatusEntry<'_>) -> bool {
+    use std::os::unix::fs::MetadataExt;
 
-/// libgit2 compares raw contents without running Git's clean filters.
-/// A named attribute alone has no effect without a configured driver.
-fn has_filter_driver(repo: &Repository, path: Option<&str>) -> bool {
-    let Some(path) = path else { return false };
-    let Ok(attr) = repo.get_attr(
-        std::path::Path::new(path),
-        "filter",
-        AttrCheckFlags::default(),
-    ) else {
+    let Some(delta) = entry.index_to_workdir() else {
+        return false;
+    };
+    let file = delta.new_file();
+    if file.mode() != delta.old_file().mode() || file.size() != delta.old_file().size() {
+        return false;
+    }
+    let (Some(path), Some(root)) = (file.path(), repo.workdir()) else {
+        return false;
+    };
+    let Ok(attr) = repo.get_attr(path, "filter", AttrCheckFlags::default()) else {
         return false;
     };
     let git2::AttrValue::String(driver) = git2::AttrValue::from_string(attr) else {
         return false;
     };
-    repo.config().is_ok_and(|config| {
-        ["clean", "process"].iter().any(|command| {
-            config
-                .get_string(&format!("filter.{driver}.{command}"))
-                .is_ok_and(|v| !v.is_empty())
+    let Some(indexed) = repo.index().ok().and_then(|index| index.get_path(path, 0)) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(root.join(path)) else {
+        return false;
+    };
+    meta.is_file()
+        && meta.len() == u64::from(indexed.file_size)
+        && meta.mtime() == i64::from(indexed.mtime.seconds())
+        && meta.mtime_nsec() == i64::from(indexed.mtime.nanoseconds())
+        && meta.ctime() == i64::from(indexed.ctime.seconds())
+        && meta.ctime_nsec() == i64::from(indexed.ctime.nanoseconds())
+        && repo.config().is_ok_and(|config| {
+            ["clean", "process"].iter().any(|command| {
+                config
+                    .get_string(&format!("filter.{driver}.{command}"))
+                    .is_ok_and(|v| !v.is_empty())
+            })
         })
-    })
 }
 
 /// Pure renderer over a pre-computed `RepoStatus`. No I/O. `None` produces
@@ -604,52 +608,50 @@ mod tests {
         assert_eq!((deleted.modified, changed_type.modified), (1, 1));
     }
 
-    #[test]
-    fn filtered_file_not_counted_as_modified() {
+    fn filtered_checkout() -> (TempDir, git2::Repository) {
         let tmp = TempDir::new().unwrap();
         let repo = init_repo(tmp.path());
-
-        repo.config()
-            .unwrap()
-            .set_str("filter.crypt.clean", "encrypt")
-            .unwrap();
-        fs::write(
-            tmp.path().join(".gitattributes"),
-            "secret.md filter=crypt diff=crypt\n",
-        )
-        .unwrap();
-        fs::write(tmp.path().join("secret.md"), "plaintext").unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_bool("core.filemode", true).unwrap();
+        config.set_str("filter.demo.clean", "cat").unwrap();
+        config.set_str("filter.demo.smudge", "cat").unwrap();
+        fs::write(tmp.path().join(".gitattributes"), "sample filter=demo\n").unwrap();
+        fs::write(tmp.path().join("sample"), "original").unwrap();
         let mut index = repo.index().unwrap();
         index
             .add_path(std::path::Path::new(".gitattributes"))
             .unwrap();
-        index.add_path(std::path::Path::new("secret.md")).unwrap();
+        index.add_path(std::path::Path::new("sample")).unwrap();
         index.write().unwrap();
-        let tree_id = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let head = repo.head().unwrap().peel_to_commit().unwrap();
-        let sig = repo.signature().unwrap();
-        repo.commit(
-            Some("HEAD"),
-            &sig,
-            &sig,
-            "add filtered file",
-            &tree,
-            &[&head],
-        )
-        .unwrap();
+        {
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            let head = repo.head().unwrap().peel_to_commit().unwrap();
+            let sig = repo.signature().unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[&head])
+                .unwrap();
+        }
+        (tmp, repo)
+    }
 
-        fs::write(tmp.path().join("secret.md"), "decrypted plaintext").unwrap();
+    #[test]
+    fn filtered_same_size_edit_is_modified() {
+        let (tmp, mut repo) = filtered_checkout();
+        let file = tmp.path().join("sample");
+        fs::write(&file, "replaced").unwrap();
+        // Make this distinct even on filesystems with coarse timestamps.
+        fs::File::open(file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))
+            .unwrap();
+        assert_eq!(RepoStatus::try_compute(&mut repo).unwrap().modified, 1);
+    }
 
-        let out = render(tmp.path());
-        assert!(
-            !out.contains('\u{270E}'),
-            "filtered file should not show as modified: {out}"
-        );
-        assert!(
-            out.contains(bg(148)),
-            "repo should appear clean (green): {out}"
-        );
+    #[test]
+    fn filtered_executable_change_is_modified() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, mut repo) = filtered_checkout();
+        fs::set_permissions(tmp.path().join("sample"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(RepoStatus::try_compute(&mut repo).unwrap().modified, 1);
     }
 
     #[test]

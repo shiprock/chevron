@@ -170,6 +170,11 @@ Blue means the branch is known but counts are unavailable. This can happen
 while a scan is running or when libgit2 cannot read the index, for example
 with Git's split index. A failed scan never marks the worktree clean.
 
+Chevron does not execute Git filter commands. A smudged file can differ
+from its stored blob and still count as clean when its mode and metadata
+match Git's index. After a metadata-only change, Chevron may conservatively
+report a modification until Git refreshes the index.
+
 ```toml
 [segment.git]
 timeout_ms = 300   # longest wait for current counts; 0 never waits, at most 1000

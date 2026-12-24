@@ -269,6 +269,8 @@ fn zero_git_wait_serves_cached_counts_but_never_after_a_command() {
 
 #[test]
 fn regression_git_porcelain_matches_inline_and_daemon_counts() {
+    use std::os::unix::fs::PermissionsExt;
+
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     init_repo(root);
@@ -283,7 +285,7 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
         assert!(result.status.success(), "git {args:?}: {result:?}");
         String::from_utf8(result.stdout).unwrap()
     };
-    std::fs::write(root.join(".gitattributes"), "sample filter=unconfigured\n").unwrap();
+    std::fs::write(root.join(".gitattributes"), "sample filter=demo\n").unwrap();
     let sample = root.join("sample");
     std::fs::write(&sample, "original").unwrap();
     git(&["add", "."]);
@@ -295,16 +297,21 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
             expected
         );
         for mut command in [cmd(), daemon.cmd()] {
-            command
+            let result = command
                 .current_dir(root)
                 .env("CHEVRON_CONFIG", root.join("absent.toml"))
                 .env("CHEVRON_CMD_RAN", "1")
                 .env("CHEVRON_GIT_WAIT_MS", "1000")
                 .arg("prompt")
                 .assert()
-                .success()
-                .stdout(predicate::str::contains("1✎"))
-                .stdout(predicate::str::contains("1✔").not());
+                .success();
+            if expected.is_empty() {
+                result.stdout(predicate::str::contains("\x1b[48;5;148m"));
+            } else {
+                result
+                    .stdout(predicate::str::contains("1✎"))
+                    .stdout(predicate::str::contains("1✔").not());
+            }
         }
     };
     std::fs::write(&sample, "changed contents").unwrap();
@@ -313,6 +320,36 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
     check(" D sample\n");
     std::os::unix::fs::symlink("other", &sample).unwrap();
     check(" T sample\n");
+    git(&["restore", "sample"]);
+    git(&["config", "core.filemode", "true"]);
+    git(&["config", "filter.demo.clean", "cat"]);
+    git(&["config", "filter.demo.smudge", "cat"]);
+    std::fs::write(&sample, "replaced").unwrap();
+    check(" M sample\n");
+    git(&["restore", "sample"]);
+    std::fs::set_permissions(&sample, std::fs::Permissions::from_mode(0o755)).unwrap();
+    check(" M sample\n");
+    git(&["restore", "sample"]);
+
+    // Git records the checkout's metadata alongside a different blob.
+    git(&["config", "filter.demo.clean", "sed s/^visible:/stored:/"]);
+    git(&["config", "filter.demo.smudge", "sed s/^stored:/visible:/"]);
+    std::fs::write(&sample, "visible:one\n").unwrap();
+    git(&["add", "sample"]);
+    git(&["commit", "-qm", "filtered"]);
+    std::fs::remove_file(&sample).unwrap();
+    git(&["checkout", "--", "sample"]);
+    assert_eq!(git(&["show", ":sample"]), "stored:one\n");
+    assert_eq!(std::fs::read_to_string(&sample).unwrap(), "visible:one\n");
+    // An index as old as the file forces libgit2 to compare the raw
+    // checkout again, even though Git recorded its current stat data.
+    std::fs::File::open(root.join(".git/index"))
+        .unwrap()
+        .set_modified(sample.metadata().unwrap().modified().unwrap())
+        .unwrap();
+    check("");
+    std::fs::write(&sample, "visible:two\n").unwrap();
+    check(" M sample\n");
     git(&["restore", "sample"]);
     std::fs::write(root.join("empty"), "").unwrap();
     git(&["add", "-N", "empty"]);
@@ -1872,18 +1909,26 @@ fn foreground_prompt_allows_a_slow_hello_within_the_git_wait() {
     use std::io::Write as _;
     use std::time::Duration;
 
-    // Use the default socket timeout. A scheduling delay longer than the
-    // standalone query timeout still leaves time for the prompt response.
-    let stdout = scripted_foreground_prompt(0, |reader| {
+    // Leave scheduling slack for a loaded runner without overriding the
+    // 10 ms standalone timeout. Using that timeout for HELLO must still fail.
+    let stdout = scripted_foreground_prompt(1000, 0, |reader| {
+        let accepted = std::time::Instant::now();
         assert_eq!(read_socket_line(reader), "HELLO 1\n");
+        let hello = accepted.elapsed();
         std::thread::sleep(Duration::from_millis(50));
-        if reader.get_mut().write_all(b"HELLO 1\n").is_ok() {
-            assert!(read_socket_line(reader).starts_with("PROMPT_STATUS_WAIT "));
-            reader
-                .get_mut()
-                .write_all(daemon_prompt_reply().as_bytes())
-                .unwrap();
-        }
+        eprintln!(
+            "HELLO received at {hello:?}, answering at {:?} after accept",
+            accepted.elapsed()
+        );
+        reader.get_mut().write_all(b"HELLO 1\n").unwrap();
+        let request = read_socket_line(reader);
+        assert!(request.starts_with("PROMPT_STATUS_WAIT "), "{request}");
+        assert!(request.contains("wait_ms=1000"), "{request}");
+        reader
+            .get_mut()
+            .write_all(daemon_prompt_reply().as_bytes())
+            .unwrap();
+        eprintln!("status sent at {:?} after accept", accepted.elapsed());
     });
     assert!(stdout.contains("daemon-reply"), "{stdout}");
 }
@@ -1896,7 +1941,7 @@ fn foreground_prompt_enforces_deadline_on_fragmented_replies() {
 
     for fragment_hello in [false, true] {
         for delay in [Duration::ZERO, Duration::from_millis(120)] {
-            let stdout = scripted_foreground_prompt(300, move |reader| {
+            let stdout = scripted_foreground_prompt(300, 300, move |reader| {
                 assert!(matches!(
                     proto::decode_request(&read_socket_line(reader)),
                     Ok(Request::Hello(_))
@@ -1954,7 +1999,7 @@ fn foreground_prompt_legacy_status_shares_the_original_deadline() {
     // twice on the same connection.
     const BUDGET_MS: u64 = 1500;
     for old_peer_delay in [Duration::ZERO, Duration::from_millis(500)] {
-        let stdout = scripted_foreground_prompt(BUDGET_MS, move |reader| {
+        let stdout = scripted_foreground_prompt(300, BUDGET_MS, move |reader| {
             assert!(matches!(
                 proto::decode_request(&read_socket_line(reader)),
                 Ok(Request::Hello(_))
@@ -2000,7 +2045,7 @@ fn foreground_prompt_falls_back_to_prompt_status_on_an_older_daemon() {
     use chevron::daemon::proto::{self, Request, Response};
     use std::io::Write as _;
 
-    let stdout = scripted_foreground_prompt(1500, |reader| {
+    let stdout = scripted_foreground_prompt(300, 1500, |reader| {
         assert!(matches!(
             proto::decode_request(&read_socket_line(reader)),
             Ok(Request::Hello(_))
@@ -2022,6 +2067,7 @@ fn foreground_prompt_falls_back_to_prompt_status_on_an_older_daemon() {
 }
 
 fn scripted_foreground_prompt(
+    git_wait_ms: u64,
     timeout_ms: u64,
     serve: impl FnOnce(&mut std::io::BufReader<std::os::unix::net::UnixStream>) + Send + 'static,
 ) -> String {
@@ -2045,6 +2091,7 @@ fn scripted_foreground_prompt(
     .unwrap();
     let listener = UnixListener::bind(socket_dir.path().join("chevrond.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
+    let start = std::time::Instant::now();
     let server = std::thread::spawn(move || {
         let mut conn = None;
         wait_until("the foreground prompt to connect", 3, || {
@@ -2057,6 +2104,10 @@ fn scripted_foreground_prompt(
                 Err(err) => panic!("scripted daemon accept failed: {err}"),
             }
         });
+        eprintln!(
+            "accepted after {:?} from launch, git_wait_ms={git_wait_ms}, timeout_ms={timeout_ms}",
+            start.elapsed()
+        );
         let conn = conn.unwrap();
         conn.set_nonblocking(false).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -2068,11 +2119,12 @@ fn scripted_foreground_prompt(
         .current_dir(repo_dir.path())
         .env("CHEVRON_SOCKET_DIR", socket_dir.path())
         .env("CHEVRON_CONFIG", repo_dir.path().join("absent.toml"))
-        .env("CHEVRON_GIT_WAIT_MS", "300")
+        .env("CHEVRON_GIT_WAIT_MS", git_wait_ms.to_string())
         .env("CHEVRON_DAEMON_TIMEOUT_MS", timeout_ms.to_string())
         .env_remove("CHEVRON_NO_DAEMON")
         .output()
         .unwrap();
+    eprintln!("prompt completed after {:?} from launch", start.elapsed());
     server.join().unwrap();
     assert!(out.status.success(), "{out:?}");
     String::from_utf8(out.stdout).unwrap()
