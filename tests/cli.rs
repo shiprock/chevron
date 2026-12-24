@@ -241,6 +241,77 @@ fn git_dirty_repo_shows_dirty_indicator() {
         .stdout(predicate::str::contains("+"));
 }
 
+#[test]
+fn zero_git_wait_serves_cached_counts_but_never_after_a_command() {
+    let tmp = TempDir::new().unwrap();
+    init_repo(tmp.path());
+    std::fs::write(tmp.path().join("untracked"), "x").unwrap();
+    let daemon = DaemonGuard::start();
+    let prompt = |ran| {
+        let out = daemon
+            .cmd()
+            .current_dir(tmp.path())
+            .env("CHEVRON_CONFIG", tmp.path().join("absent.toml"))
+            .env("CHEVRON_GIT_WAIT_MS", "0")
+            .env("CHEVRON_CMD_RAN", ran)
+            .arg("prompt")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(prompt("1").contains("\x1b[48;5;25m"));
+    wait_until("a zero-wait prompt to reuse the scan", 5, || {
+        prompt("0").contains("1+")
+    });
+    assert!(prompt("1").contains("\x1b[48;5;25m"));
+}
+
+#[test]
+fn split_index_never_paints_a_dirty_tree_clean() {
+    let tmp = TempDir::new().unwrap();
+    init_repo(tmp.path());
+    std::fs::write(tmp.path().join("untracked"), "x").unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(tmp.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(args)
+            .assert()
+            .success();
+    };
+    git(&["update-index", "--split-index"]);
+    let daemon = DaemonGuard::start();
+    for arg in ["git", "prompt"] {
+        for mut command in [cmd(), daemon.cmd()] {
+            command
+                .current_dir(tmp.path())
+                .env("CHEVRON_CONFIG", tmp.path().join("absent.toml"))
+                .env("CHEVRON_CMD_RAN", "1")
+                .env("CHEVRON_GIT_WAIT_MS", "1000")
+                .arg(arg)
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("\x1b[48;5;148m").not())
+                .stdout(
+                    predicate::str::contains("\x1b[48;5;25m").or(predicate::str::contains("1+")),
+                );
+        }
+    }
+    git(&["update-index", "--no-split-index"]);
+    daemon
+        .cmd()
+        .current_dir(tmp.path())
+        .arg("git")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1+"));
+}
+
 // ── nix-shell ────────────────────────────────────────────────────────────────
 
 #[test]

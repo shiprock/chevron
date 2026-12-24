@@ -18,7 +18,7 @@ use crate::segments::git::RepoStatus;
 /// reply latency is well under 1 ms; this is just a guard against a hung
 /// peer. Standalone queries fall back to inline compute on timeout.
 /// Interactive prompts can still show the branch on a delayed reply.
-const QUERY_TIMEOUT: Duration = Duration::from_millis(10);
+pub(super) const QUERY_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// Per-syscall timeout for fire-and-forget lifecycle events (`CMD_START`,
 /// `CMD_END`). Longer than `QUERY_TIMEOUT` because losing a history

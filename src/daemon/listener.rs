@@ -349,6 +349,14 @@ pub(super) fn handle_prompt_status(
 ) -> Response {
     let asked = Instant::now();
     let deadline = asked + wait;
+    // A zero scan wait still permits the cache lookup within the client's
+    // transport allowance. The actor gets the original (expired) deadline
+    // so it cannot register a scan waiter.
+    let lookup_deadline = if wait.is_zero() {
+        asked + super::client::QUERY_TIMEOUT
+    } else {
+        deadline
+    };
     let Some((repo, workdir, git_dir)) = discover_worktree(cwd) else {
         return Response::Status(None);
     };
@@ -377,8 +385,8 @@ pub(super) fn handle_prompt_status(
         })
         .is_ok()
         && let Ok((status, wait_until)) =
-            response.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        && Instant::now() < deadline
+            response.recv_timeout(lookup_deadline.saturating_duration_since(Instant::now()))
+        && Instant::now() < lookup_deadline
     {
         // Wait for a scan that started after this request, as long as the
         // worktree's scan history allows. An expired snapshot is only the

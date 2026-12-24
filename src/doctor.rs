@@ -639,11 +639,12 @@ fn self_test_section() -> Vec<Check> {
     let path_out = crate::segments::path::render_aware(&home, &pwd, None);
     // Diagnostics must not auto-start a daemon and thereby hide a missing
     // socket just reported by the health probe.
-    let status = git2::Repository::discover(".")
+    let repo = git2::Repository::discover(".")
         .ok()
-        .filter(|repo| !repo.is_bare())
-        .map(|mut repo| crate::segments::git::RepoStatus::compute(&mut repo));
-    let (git_out, _) = crate::segments::git::render_segment(status.as_ref(), Some(237));
+        .filter(|repo| !repo.is_bare());
+    let (status, freshness) = crate::segments::git::RepoStatus::for_render(repo);
+    let (git_out, _) =
+        crate::segments::git::render_prompt_segment(status.as_ref(), Some(237), freshness);
     let git_value = if git_out.is_empty() {
         "(not in a git repository)".to_string()
     } else {

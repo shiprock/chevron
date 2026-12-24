@@ -55,15 +55,15 @@ pub struct RepoStatus {
 impl RepoStatus {
     /// Discard a scan if HEAD changes between its initial and final samples.
     pub(crate) fn compute_stable(repo: &mut Repository) -> Option<Self> {
-        Self::scan_with_head_check(repo, Self::compute)
+        Self::scan_with_head_check(repo, Self::try_compute)
     }
 
     fn scan_with_head_check(
         repo: &mut Repository,
-        scan: impl FnOnce(&mut Repository) -> Self,
+        scan: impl FnOnce(&mut Repository) -> Option<Self>,
     ) -> Option<Self> {
         let before = head_identity(repo)?;
-        let status = scan(repo);
+        let status = scan(repo)?;
         (head_identity(repo)? == before).then_some(status)
     }
 
@@ -78,16 +78,22 @@ impl RepoStatus {
         }
     }
 
-    /// Single libgit2 pass collecting everything the git segment needs.
-    /// `&mut` is required because `stash_foreach` does.
+    /// Best-effort status, retaining just the branch if the index cannot
+    /// be read. Use `try_compute` when the distinction from clean matters.
     #[must_use]
     pub fn compute(repo: &mut Repository) -> Self {
+        Self::try_compute(repo).unwrap_or_else(|| Self::branch_only(repo))
+    }
+
+    /// A failed worktree scan must never be cached as a clean snapshot.
+    #[must_use]
+    pub fn try_compute(repo: &mut Repository) -> Option<Self> {
         let head = Self::branch_only(repo);
         let state = op_state(repo);
-        let (staged, modified, untracked, conflicted) = status_counts(repo);
+        let (staged, modified, untracked, conflicted) = status_counts(repo)?;
         let (ahead, behind) = ahead_behind(repo);
         let stashed = stash_count(repo);
-        Self {
+        Some(Self {
             state,
             staged,
             modified,
@@ -97,6 +103,16 @@ impl RepoStatus {
             behind,
             stashed,
             ..head
+        })
+    }
+
+    pub(crate) fn for_render(repo: Option<Repository>) -> (Option<Self>, PromptFreshness) {
+        let Some(mut repo) = repo else {
+            return (None, PromptFreshness::Current);
+        };
+        match Self::try_compute(&mut repo) {
+            Some(status) => (Some(status), PromptFreshness::Current),
+            None => (Some(Self::branch_only(&repo)), PromptFreshness::BranchOnly),
         }
     }
 
@@ -180,7 +196,7 @@ fn op_state(repo: &Repository) -> Option<OpState> {
     }
 }
 
-fn status_counts(repo: &Repository) -> (u32, u32, u32, u32) {
+fn status_counts(repo: &Repository) -> Option<(u32, u32, u32, u32)> {
     let mut staged = 0u32;
     let mut modified = 0u32;
     let mut untracked = 0u32;
@@ -195,9 +211,8 @@ fn status_counts(repo: &Repository) -> (u32, u32, u32, u32) {
     // modified file in the common case (no filter drivers).
     let check_filter_attrs = repo_has_attrs(repo);
 
-    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
-        return (0, 0, 0, 0);
-    };
+    // For example, libgit2 cannot read Git's split index.
+    let statuses = repo.statuses(Some(&mut opts)).ok()?;
 
     for entry in statuses.iter() {
         let s = entry.status();
@@ -226,7 +241,7 @@ fn status_counts(repo: &Repository) -> (u32, u32, u32, u32) {
         }
     }
 
-    (staged, modified, untracked, conflicted)
+    Some((staged, modified, untracked, conflicted))
 }
 
 fn is_intent_to_add(repo: &Repository, entry: &git2::StatusEntry<'_>) -> bool {
@@ -435,14 +450,12 @@ pub(crate) fn render_prompt_segment(
     (out, Some(236))
 }
 
-/// Top-level entry for the `chevron git` subcommand. Goes through
-/// [`crate::daemon::status_for_cwd`] so the daemon-cached fast path is used
-/// when available; falls back to inline `Repository::discover` +
-/// `RepoStatus::compute` otherwise.
+/// Use the daemon cache when available and preserve scan failures when
+/// computing inline so `chevron git` can show a branch without counts.
 #[must_use]
 pub fn render(discover_from: &std::path::Path) -> String {
-    let status = crate::daemon::status_for_cwd(discover_from);
-    let (out, _) = render_segment(status.as_ref(), Some(237));
+    let (status, freshness) = crate::daemon::status_for_render(discover_from);
+    let (out, _) = render_prompt_segment(status.as_ref(), Some(237), freshness);
     format!("{out}{RST}")
 }
 
@@ -462,7 +475,7 @@ mod tests {
         let mut repo = crate::segments::testutil::init_repo(tmp.path());
         assert!(RepoStatus::compute_stable(&mut repo).is_some());
         let status = RepoStatus::scan_with_head_check(&mut repo, |repo| {
-            let before = RepoStatus::compute(repo);
+            let before = RepoStatus::try_compute(repo);
             repo.set_head("refs/heads/different").unwrap();
             before
         });

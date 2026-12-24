@@ -41,6 +41,7 @@ SpoolProgress SkipFailed PROPERTY LaterCommandsFinish
 RedrawDelivery KeepRetrying PROPERTY FinalVersionEventuallyPaints
 LiveCache IdleSample PROPERTY FinalEditEventuallyPaints
 LiveCache GuardWatchGeneration INVARIANT OldWatchCallbackIgnored
+LiveCache.countless UseCachedCounts PROPERTY CountlessPaintRepaints
 LiveCache.countless OwedRedraw PROPERTY CountlessPaintRepaints
 LiveCache.countless ReportSeesInstall PROPERTY CountlessPaintRepaints
 RepositoryIdentity ValidateScan INVARIANT NoMixedScan
@@ -48,7 +49,7 @@ RepositoryIdentity MatchLookup INVARIANT NoWrongLookup
 PromptDeadline DeadlineWins PROPERTY TightBudgetReturns
 PromptDeadline DeadlineWins INVARIANT NoLateFullReply
 PromptDeadline CapBudget INVARIANT NoLateFullReply
-PromptDeadline KeepCommandDeadline INVARIANT NoEarlyCommandFallback
+PromptDeadline KeepScanDeadline INVARIANT NoEarlyBranchFallback
 SpoolCapacity Serialized INVARIANT BoundedSpool
 WatchCoverage FanOut INVARIANT Routing
 WatchCoverage KeepShared INVARIANT WatchRetained

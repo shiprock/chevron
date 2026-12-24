@@ -96,14 +96,20 @@ fn bound_next_read(
 /// is stable across symlinks and relative paths.
 #[must_use]
 pub fn status_for_cwd(cwd: &Path) -> Option<RepoStatus> {
-    let canon = cwd.canonicalize().ok()?;
+    status_for_render(cwd).0
+}
+
+pub(crate) fn status_for_render(cwd: &Path) -> (Option<RepoStatus>, PromptFreshness) {
+    let Ok(canon) = cwd.canonicalize() else {
+        return (None, PromptFreshness::Current);
+    };
     // Not in this crate's unit tests: they run in the developer's own
     // environment, where this would query — or spawn the test binary
     // as — the machine's real daemon.
     #[cfg(all(feature = "daemon", not(test)))]
     if std::env::var_os("CHEVRON_NO_DAEMON").is_none() {
         match client::try_query(&canon) {
-            client::Query::Status(s) => return Some(s),
+            client::Query::Status(s) => return (Some(s), PromptFreshness::Current),
             // A daemon is there; it just had nothing for this path.
             client::Query::Miss => {}
             // Inline-compute below to give the current prompt a result,
@@ -117,8 +123,7 @@ pub fn status_for_cwd(cwd: &Path) -> Option<RepoStatus> {
             }
         }
     }
-    let mut repo = git2::Repository::discover(&canon).ok()?;
-    Some(RepoStatus::compute(&mut repo))
+    RepoStatus::for_render(git2::Repository::discover(&canon).ok())
 }
 
 /// Resolve the branch and the freshness of any counts for an interactive
@@ -136,7 +141,7 @@ pub(crate) fn prompt_status_for_cwd(
         return client::prompt_status(cwd, wait, after_command);
     }
     let _ = (wait, after_command);
-    (status_for_cwd(cwd), PromptFreshness::Current)
+    status_for_render(cwd)
 }
 
 #[cfg(test)]

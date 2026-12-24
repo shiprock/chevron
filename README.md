@@ -153,12 +153,17 @@ counts may be out of date, the prompt waits for a scan that starts after it
 asks, for as long as that scan can be expected to finish within the prompt's
 Git wait (300 ms by default). The daemon keeps the durations of each
 worktree's last eight scans and expects the second slowest, so one cold or
-loaded scan does not decide. If the scan is expected to fit, the prompt
-after a command gives it the full remaining Git wait and returns as soon as
-the counts arrive. Other prompts wait up to 1.5 times the estimate, with a
-100 ms minimum capped by the Git wait. When the scan is expected to take
-longer than the Git wait, the prompt returns immediately. Blue marks a
-branch whose counts are still unknown.
+loaded scan does not decide. If the scan is expected to fit and there are
+no safe cached counts, the prompt gives it the full remaining Git wait and
+returns as soon as the counts arrive. This includes the first prompt after
+a command or a branch switch in another shell. With cached counts to fall
+back on, the prompt waits up to 1.5 times the estimate, with a 100 ms
+minimum capped by the Git wait. When the scan is expected to take longer
+than the Git wait, the prompt returns immediately.
+
+Blue means the branch is known but counts are unavailable. This can happen
+while a scan is running or when libgit2 cannot read the index, for example
+with Git's split index. A failed scan never marks the worktree clean.
 
 ```toml
 [segment.git]
@@ -166,7 +171,8 @@ timeout_ms = 300   # longest wait for current counts; 0 never waits, at most 100
 ```
 
 `CHEVRON_GIT_WAIT_MS` overrides the setting. The wait applies when the
-prompt starts the daemon too.
+prompt starts the daemon too. With a zero wait, the prompt can still use
+safe cached counts. It never waits for a scan.
 
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,

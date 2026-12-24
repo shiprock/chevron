@@ -1,7 +1,7 @@
 ---- MODULE LiveCache ----
 EXTENDS Integers
 CONSTANTS IdleSample, LastVersion, GuardWatchGeneration, OwedRedraw,
-          ReportSeesInstall
+          ReportSeesInstall, UseCachedCounts
 \* Worktree watch callbacks leave the snapshot servable. `invalid` marks a
 \* snapshot that a Git metadata change outdated, such as another tool
 \* rewriting the index without changing the counts. The daemon never serves
@@ -91,8 +91,9 @@ ReadHint ==
 
 Sample ==
     /\ render
-    /\ painted' = IF invalid THEN -1 ELSE cached
-    /\ report' = (report \/ invalid)
+    /\ LET miss == invalid \/ ~UseCachedCounts
+       IN /\ painted' = IF miss THEN -1 ELSE cached
+          /\ report' = (report \/ miss)
     /\ scanning' = IF ~fresh /\ scanning = -1 THEN version ELSE scanning
     /\ render' = FALSE
     /\ UNCHANGED <<version, cached, fresh, mailbox, invalid, owed, metaChanges>>

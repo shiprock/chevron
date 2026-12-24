@@ -714,7 +714,12 @@ fn git_summary(path: &str) -> String {
     let Ok(mut repo) = git2::Repository::discover(path) else {
         return String::new();
     };
-    let st = crate::segments::git::RepoStatus::compute(&mut repo);
+    let Some(st) = crate::segments::git::RepoStatus::try_compute(&mut repo) else {
+        return format!(
+            "{}?",
+            crate::segments::git::RepoStatus::branch_only(&repo).branch
+        );
+    };
     if st.is_dirty() {
         format!("{}*", st.branch)
     } else {

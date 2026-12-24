@@ -550,18 +550,18 @@ impl State {
         if after_command && matches!(status, Response::Recent(_)) {
             status = Response::Refreshing(None);
         }
-        let refresh = matches!(status, Response::Refreshing(_) | Response::Recent(_));
+        let needs_counts = status == Response::Refreshing(None);
+        let refresh = needs_counts || matches!(status, Response::Recent(_));
         let wait_until = refresh
             .then(|| {
                 let limit = deadline.saturating_duration_since(requested);
                 self.wait_budget(&workdir, &git_dir, limit, requested)
             })
             .flatten()
-            // After a command there is no safe snapshot to fall back to.
-            // If the scan is expected to fit, give it the remaining time
-            // even when earlier scans finished much faster.
+            // Only shorten the wait when there are counts to fall back to.
+            // A branch switch in another shell also rules out the snapshot.
             .map(|budget| {
-                if after_command {
+                if needs_counts {
                     deadline
                 } else {
                     requested + budget
@@ -570,7 +570,7 @@ impl State {
         // A prompt shown without counts is repainted by the next install.
         // One that waits reports a miss itself (`PromptFellBack`), so a scan
         // that answers it in time does not repaint every live shell.
-        if status == Response::Refreshing(None) && wait_until.is_none() {
+        if needs_counts && wait_until.is_none() {
             self.owed_redraws.insert(workdir.clone());
         }
         // Dropping `snapshot_ready` releases the listener at once.
@@ -2193,7 +2193,7 @@ mod tests {
     /// the branch without counts. A prompt that waits owes no repaint until
     /// it reports the miss; one that cannot wait owes it at once.
     #[test]
-    fn after_a_command_the_prompt_never_falls_back_to_cached_counts() {
+    fn a_prompt_without_safe_cached_counts_keeps_the_scan_deadline() {
         let mut state = State::new(None, open_memory_db().unwrap());
         let workdir = PathBuf::from("/repo");
         let git_dir = workdir.join(".git");
@@ -2206,14 +2206,14 @@ mod tests {
             .or_default()
             .record(&git_dir, Duration::from_millis(20));
         let deadline = Instant::now() + Duration::from_millis(300);
-        let ask = |state: &mut State, after_command| {
+        let ask = |state: &mut State, branch: &str, after_command| {
             let (reply, response) = mpsc::channel();
             let (tx, _rx) = mpsc::channel();
             state.request_prompt_status(
                 StateMsg::GetPromptStatus {
                     workdir: workdir.clone(),
                     git_dir: git_dir.clone(),
-                    branch: "main".into(),
+                    branch: branch.into(),
                     detached: false,
                     stamp: MetadataStamp::default(),
                     after_command,
@@ -2226,11 +2226,14 @@ mod tests {
             );
             response.try_recv().unwrap()
         };
-        let (fresh, wait) = ask(&mut state, false);
+        let (fresh, wait) = ask(&mut state, "main", false);
         assert_eq!(fresh, Response::Status(Some(fixture("main"))));
         assert_eq!(wait, None);
         assert!(!state.owed_redraws.contains(&workdir));
-        let (after, wait) = ask(&mut state, true);
+        let (switched, wait) = ask(&mut state, "other", false);
+        assert_eq!(switched, Response::Refreshing(None));
+        assert_eq!(wait, Some(deadline), "another shell changed branches");
+        let (after, wait) = ask(&mut state, "main", true);
         assert_eq!(after, Response::Refreshing(None));
         assert_eq!(wait, Some(deadline), "a command needs fresh counts");
         assert!(!state.owed_redraws.contains(&workdir));
@@ -2242,7 +2245,7 @@ mod tests {
                 .or_default()
                 .record(&git_dir, Duration::from_secs(1));
         }
-        let (hopeless, wait) = ask(&mut state, true);
+        let (hopeless, wait) = ask(&mut state, "main", true);
         assert_eq!(hopeless, Response::Refreshing(None));
         assert_eq!(wait, None);
         assert!(state.owed_redraws.contains(&workdir));
