@@ -146,7 +146,17 @@ impl ScanHistory {
 /// before the watcher reports it. Lock files that are created and deleted
 /// without an update, such as by another tool's `git status`, are not stamped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MetadataStamp(Vec<Option<(SystemTime, u64)>>);
+pub struct MetadataStamp {
+    files: Vec<Option<(SystemTime, u64)>>,
+    // Included config can select another upstream in the same directory.
+    upstream: Option<PathBuf>,
+    excludes: Option<PathBuf>,
+}
+
+pub(super) fn excludes_file(repo: &git2::Repository) -> Option<PathBuf> {
+    let path = repo.config().ok()?.get_path("core.excludesFile").ok()?;
+    Some(repo.workdir()?.join(path))
+}
 
 /// Files in a worktree's own Git directory that `RepoStatus` reads.
 const PRIVATE_METADATA: [&str; 9] = [
@@ -180,24 +190,33 @@ impl MetadataStamp {
             .map(|name| private.join(name))
             .chain(SHARED_METADATA.iter().map(|name| common.join(name)))
             .collect();
+        let mut upstream = None;
         if let Ok(head) = repo.find_reference("HEAD")
             && let Ok(Some(branch)) = head.symbolic_target()
         {
-            let upstream = repo.branch_upstream_name(branch).ok();
-            let upstream = upstream.as_ref().and_then(|buf| buf.as_str().ok());
-            for name in std::iter::once(branch).chain(upstream) {
-                paths.extend(Path::new(name).parent().map(|dir| common.join(dir)));
+            use std::os::unix::ffi::OsStrExt;
+            upstream = repo
+                .branch_upstream_name(branch)
+                .ok()
+                .map(|buf| PathBuf::from(std::ffi::OsStr::from_bytes(&buf)));
+            for name in std::iter::once(Path::new(branch)).chain(upstream.as_deref()) {
+                paths.extend(name.parent().map(|dir| common.join(dir)));
             }
         }
-        Self(
-            paths
-                .iter()
-                .map(|path| {
-                    let meta = std::fs::metadata(path).ok()?;
-                    Some((meta.modified().ok()?, meta.ino()))
-                })
-                .collect(),
-        )
+        let excludes = excludes_file(repo);
+        let files = paths
+            .iter()
+            .chain(&excludes)
+            .map(|path| {
+                let meta = std::fs::metadata(path).ok()?;
+                Some((meta.modified().ok()?, meta.ino()))
+            })
+            .collect();
+        Self {
+            files,
+            upstream,
+            excludes,
+        }
     }
 
     /// The stamp of the repository at `workdir`, or an empty stamp that
@@ -561,6 +580,15 @@ impl State {
             return;
         };
         let requested = Instant::now();
+        if let Some(watches) = &self.worktree_watches {
+            // A subscription may predate git init. Revisit the directory
+            // plan too if Git changed the index or the ignore configuration.
+            let replan = self
+                .cache
+                .get(&workdir)
+                .is_some_and(|entry| entry.stamp != stamp);
+            watches.observe(workdir.clone(), replan);
+        }
         self.observe_stamp(&workdir, &stamp, requested);
         if after_command && let Some(watch) = self.watches.get_mut(&workdir) {
             // A later Enter or live redraw must not revive the old counts.
@@ -1366,7 +1394,7 @@ impl GitWatch {
     }
 }
 
-/// Enumerate non-ignored directories without following symlinks. Include the
+/// Enumerate non-ignored directories and tracked ancestors without following symlinks. Include the
 /// root, and signal that the worktree exceeds the budget with `None`.
 #[must_use]
 pub fn worktree_watch_dirs(workdir: &Path, limit: usize) -> Option<Vec<PathBuf>> {
@@ -1385,6 +1413,7 @@ pub(super) fn worktree_watch_dirs_for_repo(
     let dotgit = std::ffi::OsStr::new(".git");
     let mut dirs = vec![workdir.to_path_buf()];
     let mut stack = vec![workdir.to_path_buf()];
+    let index = repo.index().ok();
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -1405,7 +1434,17 @@ pub(super) fn worktree_watch_dirs_for_repo(
                 continue;
             };
             if repo.is_path_ignored(rel).unwrap_or(false) {
-                continue;
+                // A force-added file still needs its ancestors watched.
+                // Search the sorted index instead of walking ignored output.
+                use std::os::unix::ffi::OsStrExt;
+                let mut prefix = rel.as_os_str().as_bytes().to_vec();
+                prefix.push(b'/');
+                if index
+                    .as_ref()
+                    .is_none_or(|idx| idx.find_prefix(prefix).is_err())
+                {
+                    continue;
+                }
             }
             dirs.push(path.clone());
             stack.push(path);
@@ -3862,6 +3901,68 @@ mod tests {
             !dirs.iter().any(|d| d.ends_with(".git")),
             ".git must be skipped: {names:?}"
         );
+    }
+
+    #[test]
+    fn regression_ignored_parents_of_tracked_files_are_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = crate::segments::testutil::init_repo(root);
+        std::fs::create_dir_all(root.join("build/source")).unwrap();
+        std::fs::create_dir_all(root.join("build/generated")).unwrap();
+        std::fs::write(root.join("build/source/keep"), "x").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("build/source/keep")).unwrap();
+        index.write().unwrap();
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        let dirs = worktree_watch_dirs(root, 3).unwrap();
+        assert!(dirs.contains(&root.join("build/source")));
+        assert!(!dirs.contains(&root.join("build/generated")));
+        assert!(worktree_watch_dirs(root, 2).is_none());
+    }
+
+    #[test]
+    fn regression_prompt_enrolls_a_subscription_that_predates_git_init() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().canonicalize().unwrap();
+        let root = parent.join("new");
+        std::fs::create_dir(&root).unwrap();
+        let control = parent.join("control");
+        crate::segments::testutil::init_repo(&control);
+        let (tx, rx) = mpsc::channel();
+        let watches = WorktreeWatches::spawn(tx).unwrap();
+        watches.add(1, root.clone());
+        // A second registration is a FIFO barrier for the first discovery.
+        watches.add(2, control.clone());
+        let wait = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(wait(), StateMsg::WorktreeChanged(path) if path == control));
+        let repo = crate::segments::testutil::init_repo(&root);
+        let mut state = State::new(None, open_memory_db().unwrap());
+        state.worktree_watches = Some(watches);
+        state.request_prompt_status(
+            StateMsg::GetPromptStatus {
+                workdir: root.clone(),
+                git_dir: repo.path().to_path_buf(),
+                branch: repo.head().unwrap().shorthand().unwrap().into(),
+                detached: false,
+                stamp: MetadataStamp::of(&repo),
+                after_command: true,
+                reply: mpsc::channel().0,
+                snapshot_ready: mpsc::channel().0,
+                deadline: Instant::now(),
+                tx: mpsc::channel().0,
+            },
+            TTL,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("worktree registration after git init");
+            if matches!(event, StateMsg::WorktreeChanged(path) if path == root) {
+                break;
+            }
+        }
     }
 
     #[test]

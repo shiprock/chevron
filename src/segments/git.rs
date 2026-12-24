@@ -220,10 +220,10 @@ fn status_counts(repo: &Repository) -> Option<(u32, u32, u32, u32)> {
             conflicted += 1;
             continue;
         }
-        // `git add -N` leaves a placeholder index entry that libgit2 reports
-        // as both index-new and workdir-modified. A commit would not include
-        // it, so count it as an unstaged change only, as Git does.
-        let is_staged = (s.is_index_new() && !is_intent_to_add(repo, &entry))
+        // Intent-to-add is always unstaged. An empty file matches the
+        // placeholder blob and has no separate worktree-modified flag.
+        let intent = s.is_index_new() && is_intent_to_add(repo, &entry);
+        let is_staged = (s.is_index_new() && !intent)
             || s.is_index_modified()
             || s.is_index_deleted()
             || s.is_index_renamed()
@@ -231,8 +231,11 @@ fn status_counts(repo: &Repository) -> Option<(u32, u32, u32, u32)> {
         if is_staged {
             staged += 1;
         }
-        if (s.is_wt_modified() || s.is_wt_deleted() || s.is_wt_typechange())
-            && !(check_filter_attrs && has_filter_attr(repo, entry.path().ok()))
+        if intent
+            || s.is_wt_deleted()
+            || s.is_wt_typechange()
+            || (s.is_wt_modified()
+                && !(check_filter_attrs && has_filter_driver(repo, entry.path().ok())))
         {
             modified += 1;
         }
@@ -303,7 +306,7 @@ fn stash_count(repo: &mut Repository) -> u32 {
 }
 
 /// Cheap check: does this repo plausibly have any `.gitattributes` rules?
-/// Used to short-circuit per-file `has_filter_attr` calls in the common case
+/// Used to short-circuit per-file `has_filter_driver` calls in the common case
 /// where no filter drivers are configured.
 fn repo_has_attrs(repo: &Repository) -> bool {
     let workdir_attrs = repo
@@ -313,17 +316,27 @@ fn repo_has_attrs(repo: &Repository) -> bool {
     workdir_attrs || info_attrs
 }
 
-/// Returns true if the file has a `filter` gitattribute set (e.g. `filter=crypt`).
-/// libgit2 does not run smudge/clean filters when comparing working tree content
-/// to the index, so filtered files can appear falsely modified.
-fn has_filter_attr(repo: &Repository, path: Option<&str>) -> bool {
+/// libgit2 compares raw contents without running Git's clean filters.
+/// A named attribute alone has no effect without a configured driver.
+fn has_filter_driver(repo: &Repository, path: Option<&str>) -> bool {
     let Some(path) = path else { return false };
-    repo.get_attr(
+    let Ok(attr) = repo.get_attr(
         std::path::Path::new(path),
         "filter",
         AttrCheckFlags::default(),
-    )
-    .is_ok_and(|v| v.is_some())
+    ) else {
+        return false;
+    };
+    let git2::AttrValue::String(driver) = git2::AttrValue::from_string(attr) else {
+        return false;
+    };
+    repo.config().is_ok_and(|config| {
+        ["clean", "process"].iter().any(|command| {
+            config
+                .get_string(&format!("filter.{driver}.{command}"))
+                .is_ok_and(|v| !v.is_empty())
+        })
+    })
 }
 
 /// Pure renderer over a pre-computed `RepoStatus`. No I/O. `None` produces
@@ -571,10 +584,35 @@ mod tests {
     }
 
     #[test]
+    fn regression_filtered_structural_changes_are_dirty() {
+        let tmp = TempDir::new().unwrap();
+        let mut repo = init_repo(tmp.path());
+        repo.config()
+            .unwrap()
+            .set_str("filter.demo.clean", "cat")
+            .unwrap();
+        fs::write(tmp.path().join(".gitattributes"), "sample filter=demo\n").unwrap();
+        let file = tmp.path().join("sample");
+        fs::write(&file, "data").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("sample")).unwrap();
+        index.write().unwrap();
+        fs::remove_file(&file).unwrap();
+        let deleted = RepoStatus::compute(&mut repo);
+        std::os::unix::fs::symlink("other", file).unwrap();
+        let changed_type = RepoStatus::compute(&mut repo);
+        assert_eq!((deleted.modified, changed_type.modified), (1, 1));
+    }
+
+    #[test]
     fn filtered_file_not_counted_as_modified() {
         let tmp = TempDir::new().unwrap();
         let repo = init_repo(tmp.path());
 
+        repo.config()
+            .unwrap()
+            .set_str("filter.crypt.clean", "encrypt")
+            .unwrap();
         fs::write(
             tmp.path().join(".gitattributes"),
             "secret.md filter=crypt diff=crypt\n",
@@ -750,9 +788,18 @@ mod tests {
 
     #[test]
     fn compute_counts_intent_to_add_as_modified_not_staged() {
+        assert_intent_unstaged("content");
+    }
+
+    #[test]
+    fn regression_empty_intent_is_unstaged() {
+        assert_intent_unstaged("");
+    }
+
+    fn assert_intent_unstaged(contents: &str) {
         let tmp = TempDir::new().unwrap();
         let mut repo = init_repo(tmp.path());
-        fs::write(tmp.path().join("new.txt"), "content").unwrap();
+        fs::write(tmp.path().join("new.txt"), contents).unwrap();
 
         // Equivalent of `git add -N new.txt`: an index entry for the empty
         // blob carrying the intent-to-add flag.

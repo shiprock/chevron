@@ -133,7 +133,10 @@ a teammate's push arrives — without you pressing Enter. A background
 redraws the prompt in place; it reconnects on its own if the daemon
 restarts. Live subscriptions watch working-tree edits as well as Git
 metadata. The daemon watches up to eight live worktrees, with at most 128
-non-ignored directories each. Larger worktrees get a root-only watch. The
+directories each. The plan includes ancestors of tracked files even in
+ignored directories. A configured `core.excludesFile` uses an additional
+directory slot when its parent is outside the plan and a slot is free.
+Larger worktrees get a root-only worktree watch. The
 one-minute idle heartbeat resamples edits that fall outside these watches.
 
 Live refresh is opt-in and needs the `daemon` feature, which ships in the
@@ -179,7 +182,9 @@ safe cached counts. It never waits for a scan.
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,
 packed refs, the stash, shared `info/exclude` rules, and the ref directories
-of the branch and its upstream) and compares them with the values recorded
+of the branch and its upstream). It also tracks the selected upstream
+and configured `core.excludesFile`, including settings from Git config
+includes. It compares these inputs with the values recorded
 when the cached scan started. A push, fetch, commit, checkout, stage or
 stash replaces one of them.
 A difference, or a watcher event, discards the cached counts, even before the

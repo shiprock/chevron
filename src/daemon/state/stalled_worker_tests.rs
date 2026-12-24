@@ -175,6 +175,58 @@ fn pending_fallback_cannot_outlive_an_observed_checkout() {
 }
 
 #[test]
+fn regression_included_upstream_change_invalidates_cached_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let (_, local) = crate::segments::testutil::one_ahead_of_upstream(&repo);
+    repo.reference("refs/remotes/origin/matching", local, true, "fetch")
+        .unwrap();
+    let head = repo.head().unwrap();
+    let branch = head.shorthand().unwrap();
+    let included = tmp.path().join("branch-config");
+    let select = |upstream: &str| {
+        std::fs::write(
+            &included,
+            format!("[branch \"{branch}\"]\nmerge = refs/heads/{upstream}\n"),
+        )
+        .unwrap();
+    };
+    select("matching");
+    let mut config = repo.config().unwrap();
+    config.remove(&format!("branch.{branch}.merge")).unwrap();
+    config
+        .set_str("include.path", included.to_str().unwrap())
+        .unwrap();
+    let workers = Workers::start(HashSet::new());
+    assert!(matches!(handle_status(&root, &workers.tx), Response::Status(Some(s)) if s.ahead == 0));
+    select(branch);
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    assert!(matches!(handle_status(&root, &workers.tx), Response::Status(Some(s)) if s.ahead == 1));
+}
+
+#[test]
+fn regression_external_excludes_invalidate_without_a_watcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let exclude = tmp.path().join("ignored");
+    std::fs::write(&exclude, "hidden\n").unwrap();
+    repo.config()
+        .unwrap()
+        .set_str("core.excludesFile", exclude.to_str().unwrap())
+        .unwrap();
+    std::fs::write(root.join("hidden"), "x").unwrap();
+    let workers = Workers::start(HashSet::new());
+    assert!(
+        matches!(handle_status(&root, &workers.tx), Response::Status(Some(s)) if s.untracked == 0)
+    );
+    std::fs::remove_file(&exclude).unwrap();
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    assert!(
+        matches!(handle_status(&root, &workers.tx), Response::Status(Some(s)) if s.untracked == 1)
+    );
+}
+
+#[test]
 fn linked_excludes_invalidate_with_or_without_a_watcher() {
     let tmp = tempfile::tempdir().unwrap();
     let (main, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "main");

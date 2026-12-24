@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Sender};
 use notify::event::Flag;
 use notify::{Event, EventKind, PathOp, RecommendedWatcher, Watcher};
 
-use super::state::{StateMsg, is_fs_change, worktree_watch_dirs_for_repo};
+use super::state::{StateMsg, excludes_file, is_fs_change, worktree_watch_dirs_for_repo};
 
 const MAX_LIVE_WORKTREES: usize = 8;
 const MAX_DIRS_PER_WORKTREE: usize = 128;
@@ -18,6 +18,7 @@ pub(super) struct WorktreeWatches(Sender<Message>);
 enum Message {
     Add(u64, PathBuf),
     Remove(u64),
+    Observe { root: PathBuf, replan: bool },
     Changed(PathBuf, u64, Event),
     Stop,
 }
@@ -25,6 +26,7 @@ enum Message {
 struct ActiveWatch {
     _watcher: RecommendedWatcher,
     dirs: HashSet<PathBuf>,
+    excludes: Option<PathBuf>,
     generation: u64,
 }
 
@@ -42,24 +44,45 @@ impl WorktreeWatches {
             .name("chevrond-worktree-watches".into())
             .spawn(move || {
                 let mut subscriptions = HashMap::new();
+                let mut pending = HashMap::new();
                 let mut worktrees = BTreeMap::<PathBuf, Worktree>::new();
                 let mut next_generation = 0u64;
 
                 while let Ok(message) = rx.recv() {
                     match message {
                         Message::Add(id, cwd) => {
-                            let Some((root, repo)) = discover(&cwd) else {
+                            if let Some((root, repo)) = discover(&cwd) {
+                                subscriptions.insert(id, root.clone());
+                                attach(&mut worktrees, root, repo);
+                            } else {
+                                pending.insert(id, cwd);
                                 continue;
-                            };
-                            subscriptions.insert(id, root.clone());
-                            let tree = worktrees.entry(root).or_insert(Worktree {
-                                repo,
-                                subscribers: 0,
-                                watch: None,
+                            }
+                        }
+                        Message::Observe { root, replan } => {
+                            if replan
+                                && let Some(tree) = worktrees.get_mut(&root)
+                                && tree.watch.is_some()
+                            {
+                                next_generation = next_generation.wrapping_add(1);
+                                configure(&root, tree, &events, next_generation);
+                            }
+                            if pending.is_empty() {
+                                continue;
+                            }
+                            pending.retain(|&id, cwd| {
+                                if cwd.starts_with(&root)
+                                    && let Some((found, repo)) = discover(cwd)
+                                {
+                                    subscriptions.insert(id, found.clone());
+                                    attach(&mut worktrees, found, repo);
+                                    return false;
+                                }
+                                true
                             });
-                            tree.subscribers += 1;
                         }
                         Message::Remove(id) => {
+                            pending.remove(&id);
                             let Some(root) = subscriptions.remove(&id) else {
                                 continue;
                             };
@@ -119,6 +142,10 @@ impl WorktreeWatches {
         let _ = self.0.send(Message::Add(id, cwd));
     }
 
+    pub(super) fn observe(&self, root: PathBuf, replan: bool) {
+        let _ = self.0.send(Message::Observe { root, replan });
+    }
+
     pub(super) fn remove(&self, id: u64) {
         let _ = self.0.send(Message::Remove(id));
     }
@@ -128,6 +155,15 @@ impl Drop for WorktreeWatches {
     fn drop(&mut self) {
         let _ = self.0.send(Message::Stop);
     }
+}
+
+fn attach(worktrees: &mut BTreeMap<PathBuf, Worktree>, root: PathBuf, repo: git2::Repository) {
+    let tree = worktrees.entry(root).or_insert(Worktree {
+        repo,
+        subscribers: 0,
+        watch: None,
+    });
+    tree.subscribers += 1;
 }
 
 fn discover(cwd: &Path) -> Option<(PathBuf, git2::Repository)> {
@@ -140,8 +176,16 @@ fn discover(cwd: &Path) -> Option<(PathBuf, git2::Repository)> {
 
 fn configure(root: &Path, tree: &mut Worktree, events: &Sender<Message>, generation: u64) {
     let dirs = list_dirs(root, tree);
-    if tree.watch.as_ref().is_none_or(|watch| watch.dirs != dirs) {
-        replace_watch(root, tree, &dirs, events, generation);
+    // Keep the filename intact across atomic replacements. Filesystem
+    // notifications use the physical spelling of the parent directory.
+    let excludes = excludes_file(&tree.repo)
+        .and_then(|path| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)));
+    if tree
+        .watch
+        .as_ref()
+        .is_none_or(|watch| watch.dirs != dirs || watch.excludes != excludes)
+    {
+        replace_watch(root, tree, &dirs, excludes, events, generation);
     }
 }
 
@@ -159,20 +203,23 @@ fn replace_watch(
     root: &Path,
     tree: &mut Worktree,
     dirs: &HashSet<PathBuf>,
+    excludes: Option<PathBuf>,
     events: &Sender<Message>,
     generation: u64,
 ) {
     // Drop the previous set before starting another so reconfiguration
     // cannot temporarily exceed the directory budget.
     tree.watch = None;
-    tree.watch = open_watch(root, dirs.clone(), events, generation).or_else(|| {
-        open_watch(
-            root,
-            HashSet::from([root.to_path_buf()]),
-            events,
-            generation,
-        )
-    });
+    tree.watch =
+        open_watch(root, dirs.clone(), excludes.clone(), events, generation).or_else(|| {
+            open_watch(
+                root,
+                HashSet::from([root.to_path_buf()]),
+                excludes,
+                events,
+                generation,
+            )
+        });
     // A directory created or removed between the listing and the start of the
     // watch raises no event, so compare again now that the watch is running.
     // Queue the repair instead of looping so that constant directory churn in
@@ -186,6 +233,7 @@ fn replace_watch(
 fn open_watch(
     root: &Path,
     dirs: HashSet<PathBuf>,
+    excludes: Option<PathBuf>,
     events: &Sender<Message>,
     generation: u64,
 ) -> Option<ActiveWatch> {
@@ -201,7 +249,16 @@ fn open_watch(
     .ok()?;
     let paths = dirs.iter().map(PathOp::watch_non_recursive).collect();
     watcher.update_paths(paths).ok()?;
+    // Watch the parent so renaming a replacement into place keeps working.
+    // Failure to watch external rules must not drop the worktree watches.
+    if let Some(parent) = excludes.as_deref().and_then(Path::parent)
+        && !dirs.contains(parent)
+        && dirs.len() < MAX_DIRS_PER_WORKTREE
+    {
+        let _ = watcher.watch(parent, notify::RecursiveMode::NonRecursive);
+    }
     Some(ActiveWatch {
+        excludes,
         _watcher: watcher,
         dirs,
         generation,
@@ -215,6 +272,9 @@ fn classify(root: &Path, tree: &Worktree, watch: &ActiveWatch, event: &Event) ->
     let mut changed = false;
     let mut topology = false;
     for path in &event.paths {
+        if watch.excludes.as_ref() == Some(path) {
+            return (true, true);
+        }
         let Ok(relative) = path.strip_prefix(root) else {
             continue;
         };
@@ -296,7 +356,7 @@ mod tests {
 
         let listed = list_dirs(root, &mut tree);
         change();
-        replace_watch(root, &mut tree, &listed, &events, 1);
+        replace_watch(root, &mut tree, &listed, None, &events, 1);
 
         let (generation, event) = rescan().expect("the stale listing went unnoticed");
         let watch = tree.watch.as_ref().unwrap();

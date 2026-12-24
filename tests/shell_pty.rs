@@ -4463,6 +4463,63 @@ fn prompt_after_a_command_shows_its_edits_without_live_redraw() {
 
 #[test]
 #[cfg(feature = "daemon")]
+fn regression_live_external_ignore_and_tracked_descendant() {
+    let fx = LiveFixture::spawn_mode("export CHEVRON_HISTORY=0\n", true);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("work");
+    let rules = tmp.path().join("ignore");
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    git_in(&dir, &["init", "-q", "-b", "base"]);
+    std::fs::write(&rules, "hidden\n").unwrap();
+    git_in(
+        &dir,
+        &["config", "core.excludesFile", rules.to_str().unwrap()],
+    );
+    std::fs::write(dir.join("hidden"), "ignored").unwrap();
+    std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+    std::fs::write(dir.join("build/keep"), "original").unwrap();
+    git_in(&dir, &["add", "-f", "build/keep", ".gitignore"]);
+    git_in(
+        &dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let (term, _) = fx.peer(&dir, "cwd");
+    // Verify a root edit and its reversal before testing narrower watches.
+    std::fs::write(dir.join("new"), "new").unwrap();
+    term.wait_for("root edit", |s| last_nonempty(s).contains(" 1+ "));
+    std::fs::remove_file(dir.join("new")).unwrap();
+    term.wait_for("root edit reversed", |s| {
+        last_nonempty(s).contains("base") && !last_nonempty(s).contains(" 1+ ")
+    });
+    term.wait_settled(state::BROADCAST_MIN_INTERVAL * 5);
+    std::fs::write(&rules, "other\n").unwrap();
+    term.wait_for("external ignore edit", |s| {
+        last_nonempty(s).contains(" 1+ ")
+    });
+    term.wait_settled(state::BROADCAST_MIN_INTERVAL * 5);
+    let replacement = tmp.path().join("replacement");
+    std::fs::write(&replacement, "hidden\n").unwrap();
+    std::fs::rename(replacement, &rules).unwrap();
+    term.wait_for("atomic ignore replacement", |s| {
+        last_nonempty(s).contains("base") && !last_nonempty(s).contains(" 1+ ")
+    });
+    term.wait_settled(state::BROADCAST_MIN_INTERVAL * 5);
+    std::fs::write(dir.join("build/keep"), "edited").unwrap();
+    term.wait_for("tracked edit inside ignored directory", |s| {
+        last_nonempty(s).contains(" 1✎ ")
+    });
+}
+
+#[test]
+#[cfg(feature = "daemon")]
 fn live_prompt_redraws_new_nested_worktree_edits() {
     let fx = LiveFixture::spawn_mode("export CHEVRON_HISTORY=0\n", true);
     let mut repo = git2::Repository::open(&fx.home).unwrap();

@@ -268,6 +268,58 @@ fn zero_git_wait_serves_cached_counts_but_never_after_a_command() {
 }
 
 #[test]
+fn regression_git_porcelain_matches_inline_and_daemon_counts() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    init_repo(root);
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "git {args:?}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    std::fs::write(root.join(".gitattributes"), "sample filter=unconfigured\n").unwrap();
+    let sample = root.join("sample");
+    std::fs::write(&sample, "original").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    let daemon = DaemonGuard::start();
+    let check = |expected: &str| {
+        assert_eq!(
+            git(&["--no-optional-locks", "status", "--porcelain"]),
+            expected
+        );
+        for mut command in [cmd(), daemon.cmd()] {
+            command
+                .current_dir(root)
+                .env("CHEVRON_CONFIG", root.join("absent.toml"))
+                .env("CHEVRON_CMD_RAN", "1")
+                .env("CHEVRON_GIT_WAIT_MS", "1000")
+                .arg("prompt")
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("1✎"))
+                .stdout(predicate::str::contains("1✔").not());
+        }
+    };
+    std::fs::write(&sample, "changed contents").unwrap();
+    check(" M sample\n");
+    std::fs::remove_file(&sample).unwrap();
+    check(" D sample\n");
+    std::os::unix::fs::symlink("other", &sample).unwrap();
+    check(" T sample\n");
+    git(&["restore", "sample"]);
+    std::fs::write(root.join("empty"), "").unwrap();
+    git(&["add", "-N", "empty"]);
+    check(" A empty\n");
+}
+
+#[test]
 fn split_index_never_paints_a_dirty_tree_clean() {
     let tmp = TempDir::new().unwrap();
     init_repo(tmp.path());
