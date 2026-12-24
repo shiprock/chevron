@@ -161,7 +161,13 @@ const PRIVATE_METADATA: [&str; 9] = [
     "sequencer",
 ];
 /// Files in the shared Git directory that `RepoStatus` reads.
-const SHARED_METADATA: [&str; 4] = ["config", "packed-refs", "refs/stash", "logs/refs/stash"];
+const SHARED_METADATA: [&str; 5] = [
+    "config",
+    "packed-refs",
+    "refs/stash",
+    "logs/refs/stash",
+    "info/exclude",
+];
 
 impl MetadataStamp {
     pub(super) fn of(repo: &git2::Repository) -> Self {
@@ -251,6 +257,13 @@ pub struct Subscriber {
     pub shell_cwd: Option<PathBuf>,
 }
 
+/// The watch owns the only strong reference. A waiting listener can
+/// detect an invalidation without a second trip through the actor queue.
+pub struct PromptWait {
+    pub deadline: Instant,
+    pub generation: std::sync::Weak<()>,
+}
+
 pub enum StateMsg {
     /// Look up a fresh entry. `reply` receives `Some(status)` only when the
     /// entry exists and is within `ttl`; `None` for miss or stale.
@@ -278,7 +291,7 @@ pub enum StateMsg {
         after_command: bool,
         /// The answer, and until when the caller may wait on
         /// `snapshot_ready` for a scan that started after the request.
-        reply: Sender<(Response, Option<Instant>)>,
+        reply: Sender<(Response, Option<PromptWait>)>,
         snapshot_ready: Sender<RepoStatus>,
         /// The latest the caller accepts an answer.
         deadline: Instant,
@@ -371,9 +384,8 @@ struct State {
     /// `workdir → last FS-event invalidation`. A status whose compute
     /// started before this is already outdated when it arrives.
     last_invalidated: HashMap<PathBuf, Instant>,
-    /// `workdir → last Git metadata change`, from the Git directory watch or
-    /// a stamp mismatch. A snapshot older than this is never served, while a
-    /// snapshot older than a working-tree edit stays servable.
+    /// A metadata change rules out fallback counts even before the
+    /// watcher fires. Working-tree watch events alone permit a fallback.
     last_metadata_change: HashMap<PathBuf, Instant>,
     // Standalone scans are untracked. An eviction forgets the victim's
     // invalidation history, so conservatively reject older standalone
@@ -476,10 +488,15 @@ impl State {
             .is_some_and(|at| *at >= entry.computed_at)
     }
 
-    fn metadata_changed(&self, workdir: &Path, entry: &CacheEntry) -> bool {
+    fn snapshot_invalidated(&self, workdir: &Path, entry: &CacheEntry) -> bool {
         self.last_metadata_change
             .get(workdir)
             .is_some_and(|at| *at >= entry.computed_at)
+            || self
+                .watches
+                .get(workdir)
+                .and_then(|watch| watch.last_command)
+                .is_some_and(|at| at >= entry.computed_at)
     }
 
     fn prompt_status(
@@ -515,7 +532,7 @@ impl State {
         // wrong, such as ahead counts after a push, and is never served. A
         // working-tree edit leaves it servable until the refresh repaints.
         match entry.filter(|entry| {
-            entry.is_fresh(now, MAX_STALE_AGE) && !self.metadata_changed(workdir, entry)
+            entry.is_fresh(now, MAX_STALE_AGE) && !self.snapshot_invalidated(workdir, entry)
         }) {
             Some(entry) => Response::Recent(entry.status.clone()),
             None => Response::Refreshing(None),
@@ -545,11 +562,15 @@ impl State {
         };
         let requested = Instant::now();
         self.observe_stamp(&workdir, &stamp, requested);
-        let ttl = if after_command { Duration::ZERO } else { ttl };
-        let mut status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
-        if after_command && matches!(status, Response::Recent(_)) {
-            status = Response::Refreshing(None);
+        if after_command && let Some(watch) = self.watches.get_mut(&workdir) {
+            // A later Enter or live redraw must not revive the old counts.
+            // Reject older in-flight scans too, without broadcasting on
+            // every command when the new counts are identical.
+            watch.last_command = Some(requested);
+            watch.generation = Arc::new(());
+            self.last_invalidated.insert(workdir.clone(), requested);
         }
+        let status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
         let needs_counts = status == Response::Refreshing(None);
         let refresh = needs_counts || matches!(status, Response::Recent(_));
         let wait_until = refresh
@@ -579,7 +600,14 @@ impl State {
             requested,
             reply: snapshot_ready,
         });
-        let _ = reply.send((status, wait_until));
+        let wait = wait_until.map(|deadline| {
+            self.observe_git_dir(&git_dir, &workdir, requested);
+            PromptWait {
+                deadline,
+                generation: Arc::downgrade(&self.watches[&workdir].generation),
+            }
+        });
+        let _ = reply.send((status, wait));
         if refresh {
             self.queue_refresh(
                 GitRefresh {
@@ -647,7 +675,7 @@ impl State {
     fn observe_stamp(&mut self, workdir: &Path, stamp: &MetadataStamp, now: Instant) {
         if let Some(entry) = self.cache.get(workdir)
             && entry.stamp != *stamp
-            && !self.metadata_changed(workdir, entry)
+            && !self.snapshot_invalidated(workdir, entry)
         {
             self.invalidate_worktree(workdir.to_path_buf(), now);
         }
@@ -787,8 +815,8 @@ impl State {
         pending
     }
 
-    /// Finish a worker's scan and queue another for callers it could not
-    /// satisfy. Their deadlines bound the retries.
+    /// Retry for callers still within their deadlines and commands that
+    /// joined a running scan before it finished.
     fn complete_refresh(
         &mut self,
         workdir: PathBuf,
@@ -799,16 +827,23 @@ impl State {
         tx: Sender<StateMsg>,
     ) {
         let waiters = self.finish_refresh(workdir.clone(), &git_dir, computed_at, stamp, status);
-        if !waiters.is_empty() {
+        // A zero-wait command can join a scan that predates it. No
+        // waiter survives to request the replacement in that case.
+        let predates_command = self.watches.get(&workdir).is_some_and(|watch| {
+            watch.git_dir == git_dir && watch.last_command.is_some_and(|at| at >= computed_at)
+        });
+        if !waiters.is_empty() || predates_command {
             let refresh = GitRefresh {
                 workdir: workdir.clone(),
                 git_dir,
                 tx,
             };
             self.queue_refresh(refresh, None);
-            let queued = self.refresh_waiters.entry(workdir).or_default();
-            queued.extend(waiters);
-            queued.truncate(MAX_COLD_WAITERS);
+            if let Entry::Occupied(entry) = self.refresh_waiters.entry(workdir) {
+                let queued = entry.into_mut();
+                queued.extend(waiters);
+                queued.truncate(MAX_COLD_WAITERS);
+            }
         }
         self.start_refreshes();
     }
@@ -949,7 +984,8 @@ impl State {
     /// Record a Git metadata change: older scans cannot install and older
     /// snapshots are no longer served.
     fn invalidate_worktree(&mut self, workdir: PathBuf, now: Instant) {
-        if self.watches.contains_key(&workdir) {
+        if let Some(watch) = self.watches.get_mut(&workdir) {
+            watch.generation = Arc::new(());
             self.last_metadata_change.insert(workdir.clone(), now);
             self.worktree_edited(workdir, now);
         }
@@ -1284,6 +1320,8 @@ fn subscriber_matches(sub: &Subscriber, payload: &EventPayload) -> bool {
 struct GitWatch {
     git_dir: PathBuf,
     common_dir: PathBuf,
+    generation: Arc<()>,
+    last_command: Option<Instant>,
 }
 
 impl GitWatch {
@@ -1300,6 +1338,8 @@ impl GitWatch {
         Self {
             git_dir: git_dir.to_path_buf(),
             common_dir,
+            generation: Arc::new(()),
+            last_command: None,
         }
     }
 
@@ -1320,7 +1360,7 @@ impl GitWatch {
                     || relative.starts_with("info/grafts")
                     || matches!(
                         relative.to_str(),
-                        Some("packed-refs" | "config" | "shallow")
+                        Some("packed-refs" | "config" | "shallow" | "info/exclude")
                     ))
         })
     }
@@ -2224,7 +2264,8 @@ mod tests {
                 },
                 Duration::from_mins(1),
             );
-            response.try_recv().unwrap()
+            let (status, wait) = response.try_recv().unwrap();
+            (status, wait.map(|wait| wait.deadline))
         };
         let (fresh, wait) = ask(&mut state, "main", false);
         assert_eq!(fresh, Response::Status(Some(fixture("main"))));

@@ -59,8 +59,10 @@ timeout_ms = 100
 ```
 
 Commands run in the prompt's working directory. Cached output is scoped to the
-command and directory; use `cache_secs = 0` when changes in environment variables
-must be reflected immediately. The timeout includes output collection. Failed,
+command, directory and configured lifetime. Overlapping commands can finish
+in either order. Only the latest reservation can update the cache.
+Use `cache_secs = 0` when changes in environment variables must be reflected
+immediately. The timeout includes output collection. Failed,
 timed-out, or oversized commands (more than 256 KiB of stdout) are omitted.
 Line breaks in segment text are displayed as `\n` or `\r` so they cannot split
 the prompt or its optional tmux title.
@@ -176,21 +178,24 @@ safe cached counts. It never waits for a scan.
 
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,
-packed refs, the stash, and the ref directories of the branch and its
-upstream) and compares them with the values recorded when the cached scan
-started. A push, fetch, commit, checkout, stage or stash replaces one of them.
+packed refs, the stash, shared `info/exclude` rules, and the ref directories
+of the branch and its upstream) and compares them with the values recorded
+when the cached scan started. A push, fetch, commit, checkout, stage or
+stash replaces one of them.
 A difference, or a watcher event, discards the cached counts, even before the
 filesystem watcher reports the change.
 
-The prompt that follows a command never shows cached counts either, since the
-command may have edited files: it shows counts from a scan that started after
-the command, or the branch without counts if that scan misses the wait. The
-shell marks such a render with `CHEVRON_CMD_RAN=1`. After an empty Enter, a
-snapshot up to 100 ms old is current enough, and an older one is the fallback
-when the scan misses the wait, so edits made by other programs can show one
-prompt late. With live refresh on, the prompt repaints when the counts
-arrive; otherwise they appear on the following prompt. Standalone Git queries
-still wait for a full result.
+The shell sets `CHEVRON_CMD_RAN=1` after a command. Chevron then requires
+counts from a scan started after that command. If the scan misses its
+deadline, the prompt shows the branch without counts. Pressing Enter again
+or receiving a live redraw cannot bring back pre-command counts. A branch
+switch observed during the wait also cancels the old fallback.
+
+After an empty Enter, a valid snapshot up to 100 ms old is current enough,
+and an older valid one is the fallback when the scan misses the wait. Edits
+made by other programs can show one prompt late. With live refresh on, the
+prompt repaints when counts arrive. Otherwise they appear on the following
+prompt. Standalone Git queries still wait for a full result.
 
 The redraw reuses the async render path, so it is safe across PS2
 continuations and transient-prompt collapse. Distro builds without the

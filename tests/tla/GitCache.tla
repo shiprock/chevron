@@ -2,7 +2,7 @@
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
 CONSTANTS Worktrees, Clients, TimeLimit, EpochLimit, Workers,
-          FreshAge, StaleAge, WaitAge, NoValue, EvictionLimit
+          FreshAge, StaleAge, WaitAge, NoValue, EvictionLimit, RecheckFallback
 Heads == {"main", "topic"}
 
 VARIABLES now, head, epoch, cache, newest, queue, workers, standalone,
@@ -47,7 +47,9 @@ Reply(waiter, kind, result) ==
      requestEpoch |-> waiter.requestEpoch, observed |-> epoch[waiter.worktree],
      kind |-> kind, result |-> result]
 Fallback(waiter) ==
-    IF waiter.fallback = NoValue THEN Reply(waiter, "branch", NoValue)
+    IF waiter.fallback = NoValue
+       \/ (RecheckFallback /\ epoch[waiter.worktree] # waiter.requestEpoch)
+    THEN Reply(waiter, "branch", NoValue)
     ELSE Reply(waiter, "cached", waiter.fallback)
 
 \* An invalidated snapshot is known to be outdated and is never shown.
@@ -231,7 +233,7 @@ ReplySafety ==
                      reply.result.epoch = reply.observed
                      /\ reply.sent - reply.result.started < FreshAge
                  ELSE
-                     /\ reply.result.epoch = reply.requestEpoch
+                     /\ reply.result.epoch = reply.observed
                      /\ reply.requested - reply.result.started < StaleAge
 
 WaitersHaveWork ==

@@ -1,6 +1,6 @@
 ---- MODULE WatchCoverage ----
 EXTENDS FiniteSets, Naturals
-CONSTANTS FanOut, KeepShared, Replan, CompareListing, RespectBudget, Cap
+CONSTANTS FanOut, ShareExcludes, KeepShared, Replan, CompareListing, RespectBudget, Cap
 Trees == {"main", "linked"}
 VARIABLES owners, physical, active, child, planned, oversized, scope, sent,
           starting, listed, notices
@@ -78,10 +78,11 @@ Plan(w) ==
        ELSE planned' = planned \ {w} /\ List(w)
     /\ UNCHANGED <<owners, physical, active, child, oversized, scope, sent>>
 
-SharedEdit ==
+SharedEdit(path) ==
     /\ physical /\ owners # {}
     /\ scope' = owners
-    /\ sent' = IF FanOut THEN owners ELSE CHOOSE ws \in SUBSET owners : Cardinality(ws) = 1
+    /\ sent' = IF path = "info/exclude" /\ ~ShareExcludes THEN owners \ {"linked"}
+               ELSE IF FanOut THEN owners ELSE CHOOSE ws \in SUBSET owners : Cardinality(ws) = 1
     /\ UNCHANGED <<owners, physical, active, child, planned, oversized, watchVars>>
 
 PrivateEdit(w) ==
@@ -90,7 +91,7 @@ PrivateEdit(w) ==
     /\ UNCHANGED <<owners, physical, active, child, planned, oversized, watchVars>>
 
 Next ==
-    \/ SharedEdit
+    \/ \E path \in {"refs/heads/main", "info/exclude"} : SharedEdit(path)
     \/ \E w \in Trees :
         Attach(w) \/ Detach(w) \/ Enroll(w) \/ StartWatch(w) \/ CreateDir(w)
         \/ GrowOverBudget(w) \/ Plan(w) \/ PrivateEdit(w)

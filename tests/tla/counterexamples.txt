@@ -85,3 +85,14 @@ WarmPrompt.slow CheckStamp INVARIANT MetadataChangeNeverShowsOldCounts
 WarmPrompt.slow DropInvalidated INVARIANT MetadataChangeNeverShowsOldCounts
 WarmPrompt BranchAfterCommand INVARIANT NoStaleAfterCommand
 WarmPrompt.slow BranchAfterCommand INVARIANT NoStaleAfterCommand
+GitCache.branch-cycle RecheckFallback INVARIANT ReplySafety
+PromptDeadline AdmitFittingScan INVARIANT ScanAdmission
+ForegroundPrompt ShareHelloBudget INVARIANT NoEarlyHelloExpiry
+WarmPrompt KeepCommandBarrier INVARIANT NoStaleOnEnter
+WarmPrompt.slow KeepCommandBarrier INVARIANT NoStaleOnEnter
+WatchCoverage ShareExcludes INVARIANT Routing
+RepositoryIdentity RejectUnreadable INVARIANT NoFalseClean
+CommandCache CheckOwner INVARIANT NoSupersededWrite
+CommandCache EntryLifetime INVARIANT KeepUnexpired
+WarmPrompt.slow RetryJoinedScan PROPERTY JoinedScanReplaced
+LiveCache.countless UseCachedCounts PROPERTY IdleSettles

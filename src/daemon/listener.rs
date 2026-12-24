@@ -364,9 +364,9 @@ pub(super) fn handle_prompt_status(
     let branch = RepoStatus::branch_only(&repo);
     // Report a countless answer after a wait so the next install repaints
     // it. Without a wait the actor already counted it.
-    let fell_back = |workdir: PathBuf| {
+    let fell_back = |workdir: PathBuf, branch: RepoStatus| {
         let _ = state_tx.send(StateMsg::PromptFellBack { workdir, asked });
-        Response::Branch(branch.clone())
+        Response::Branch(branch)
     };
     let (reply, response) = mpsc::channel();
     let (snapshot_ready, snapshot) = mpsc::channel();
@@ -396,9 +396,10 @@ pub(super) fn handle_prompt_status(
             Response::Recent(snapshot) => Some(snapshot),
             status => return status,
         };
-        let Some(until) = wait_until.map(|until| until.min(deadline)) else {
-            return cached.map_or(Response::Branch(branch.clone()), Response::Recent);
+        let Some(wait) = wait_until else {
+            return cached.map_or(Response::Branch(branch), Response::Recent);
         };
+        let until = wait.deadline.min(deadline);
         if let Ok(status) = snapshot.recv_timeout(until.saturating_duration_since(Instant::now()))
             && Instant::now() < until
             && status.branch == branch.branch
@@ -406,9 +407,14 @@ pub(super) fn handle_prompt_status(
         {
             return Response::Status(Some(status));
         }
-        return cached.map_or_else(|| fell_back(workdir), Response::Recent);
+        // The fallback may have been revoked during the wait, even if
+        // the scan failed. Read the current HEAD before showing a branch.
+        if wait.generation.strong_count() == 0 {
+            return fell_back(workdir, RepoStatus::branch_only(&repo));
+        }
+        return cached.map_or_else(|| fell_back(workdir, branch), Response::Recent);
     }
-    fell_back(workdir)
+    fell_back(workdir, branch)
 }
 
 /// Schedule the initial worktree scan without holding up daemon startup.
@@ -808,7 +814,12 @@ mod tests {
                 else {
                     panic!("expected a prompt request");
                 };
-                let _ = reply.send((Response::Refreshing(None), Some(deadline)));
+                let generation = Arc::new(());
+                let wait = state::PromptWait {
+                    deadline,
+                    generation: Arc::downgrade(&generation),
+                };
+                let _ = reply.send((Response::Refreshing(None), Some(wait)));
                 if scan_ready {
                     let _ = snapshot_ready.send(completed);
                 }
@@ -865,7 +876,12 @@ mod tests {
                 else {
                     panic!("expected a prompt request");
                 };
-                let _ = reply.send((Response::Recent(served), Some(deadline)));
+                let generation = Arc::new(());
+                let wait = state::PromptWait {
+                    deadline,
+                    generation: Arc::downgrade(&generation),
+                };
+                let _ = reply.send((Response::Recent(served), Some(wait)));
                 if scan_ready {
                     let _ = snapshot_ready.send(completed);
                 }

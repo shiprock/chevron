@@ -16,7 +16,7 @@ configuration in `GitCache.cfg`.
 | `NoRegression` | A later completion cannot install a snapshot older than the last installed snapshot. |
 | `NoInvalidatedInstall` | A scan begun before an observed invalidation cannot install a snapshot. |
 | `NoObsoleteInstall` | A standalone scan begun before an eviction cannot reinstall observations whose invalidation record was discarded. |
-| `ReplySafety` | Counts belong to the requested worktree and branch. Fresh replies respect TTL and the observed invalidation. A full reply after waiting fits its deadline and comes from a scan begun after the request. A snapshot served immediately or as a fallback was not invalidated when the prompt asked. |
+| `ReplySafety` | Counts belong to the requested worktree and branch. Fresh replies respect TTL and the observed invalidation. A full reply after waiting fits its deadline and comes from a scan begun after the request. A cached reply is valid at reply time, even when a checkout occurs during the wait. |
 | `WaitersHaveWork` | Each pending prompt is backed by a queued or active refresh, and shutdown releases all pending prompts. |
 
 The normal model covers two worktrees, two shells, pools of one and two
@@ -40,6 +40,13 @@ delivery, sockets, and startup timing.
 | `Tick`, `Expire` | The listener uses a monotonic clock and returns the branch when its cold request reaches the deadline. |
 | `Shutdown` | The actor stops accepting work and drops pending refresh senders. |
 
+A waiting listener holds a weak reference to the worktree's current watch
+generation. A command, metadata invalidation, watch replacement or eviction
+revokes the fallback. Disabling `RecheckFallback` lets the listener return an
+old snapshot after an observed branch switch. The Rust regression pauses
+a scan, switches HEAD, records the change through another lookup and then
+releases the first listener.
+
 The mapping is a manual review of the [state actor](../../src/daemon/state.rs)
 and the [socket listener](../../src/daemon/listener.rs). The model assumes
 that a scan captures branch identity when it starts and that watcher events
@@ -47,6 +54,18 @@ affect freshness when the actor observes them. The Rust test checks a separate
 reference implementation of those snapshot rules. Git's filesystem reads,
 the watcher, and the socket and thread scheduling remain integration-test
 responsibilities.
+
+## Custom command cache
+
+`CommandCache.tla` models two misses for one key and a cleanup triggered
+by a shorter-lived command. Replacing the empty reservation file under the
+directory lock advances `owner`. The command runs outside the lock. Only
+the writer whose open file still matches the path can publish. Disabling
+`CheckOwner` lets an older command replace the newer result. Disabling
+`EntryLifetime` removes a valid entry using the other command's lifetime.
+The Rust tests coordinate two real commands with a marker and trigger
+cleanup of an aged entry with a second, shorter lifetime. The model assumes successful filesystem
+operations and abstracts a miss that skips caching on lock contention.
 
 ## Cache progress
 
@@ -386,6 +405,8 @@ original transport budget, and that expiration leaves the local branch
 available. `PromptDeadline.tla` covers the daemon's separate wait after a
 request reaches the actor.
 
+Disabling `ShareHelloBudget` allows silence during HELLO to time out before
+the transport deadline. An explicit rejection may still return immediately.
 Disabling `KeepFragmentDeadline` lets partial replies extend the budget.
 Disabling `KeepLegacyDeadline` starts a new budget after the old daemon
 rejects a newer request. The [client](../../src/daemon/client.rs) reapplies
@@ -400,10 +421,10 @@ return promptly. It abstracts process startup, OS scheduling, and rendering.
 
 | Model | What it checks | Rust correspondence |
 |---|---|---|
-| `LiveCache.tla` | After the final edit, expiration, repeated sampling, and successful refresh eventually paint the new version. An edit can occur without a watcher hint and a render can sample before a scan completes. Watch callbacks for working-tree edits leave the snapshot servable. Disabling `UseCachedCounts` reproduces a zero-wait prompt that discards every cached answer and never repaints with counts. A render that samples a snapshot a Git metadata change invalidated paints no counts, and `LiveCache.countless.cfg` checks that it is repainted without the idle heartbeat; disabling `OwedRedraw` leaves it countless. A prompt that waited reports the miss after painting, possibly after its scan installed; disabling `ReportSeesInstall`, which hints at once in that case, also leaves it countless. | The live subscriber forwards the daemon's idle heartbeat to Zsh. A prompt sample beyond the TTL queues a refresh. A completion broadcasts a second hint when its counts changed or a prompt was answered without counts since the last install. A prompt answered by the scan it waited for owes no hint. The PTY regression uses the production heartbeat and creates an untracked file with the watcher disabled. |
-| `RepositoryIdentity.tla` | A visible identity change during a scan causes rejection, and a cache lookup rejects a mismatched identity. | Daemon scans compare symbolic HEAD and its resolved target before and after computing. Standalone `STATUS` cache hits now check the discovered Git directory and branch. The regressions change HEAD between samples and change the expected Git directory at the same worktree path. |
-| `WarmPrompt.tla` | After a Git metadata change such as `git push`, a prompt whose cached counts predate it never shows those counts, even if the watcher reports the change late. A prompt after a command never shows counts from before it. Otherwise a worktree that waits shows counts from a scan begun after the request and uses the old snapshot only at its deadline. `WarmPrompt.slow.cfg` covers `Hopeless` worktrees, whose scan history rules out waiting, so they answer at once. Disabling `CheckStamp`, `DropInvalidated`, `RequireRequestOrder`, `WaitForScan`, or `BranchAfterCommand` shows outdated counts. | Each prompt and standalone query sends a stamp of the Git metadata files and ref directories its counts derive from. The actor records a mismatch with the cached scan's stamp as one invalidation, treats an invalidated snapshot as a cold miss, and waits for a scan that started after the request whenever the worktree's scan history expects one within the prompt's limit. After a command it skips the TTL and falls back to the branch instead of the snapshot. It rescans when a completion predates a waiting request or loses to an invalidation. The regressions push a ref with and without the watcher, in fast and slow worktrees, and edit files before prompts that follow a command. |
-| `PromptDeadline.tla` | A caller still in the actor queue or waiting for a worker can fall back at its deadline. Full replies fit the caller's budget. Without safe cached counts, a scan expected to fit keeps its entire budget. Disabling `KeepScanDeadline` allows early fallback, and disabling `CapBudget` allows a late reply. | The listener caps scan completion at the requested deadline. With a zero scan wait it allows just the cache lookup within the transport timeout. Regressions cover a queued request that outlasts the deadline, a command, and a branch switch from another shell. |
+| `LiveCache.tla` | After the final edit, expiration, repeated sampling, and successful refresh eventually paint the new version. An edit can occur without a watcher hint and a render can sample before a scan completes. Watch callbacks for working-tree edits leave the snapshot servable. Disabling `UseCachedCounts` reproduces a zero-wait prompt that discards every cached answer and never repaints with counts. With the heartbeat disabled, `IdleSettles` also requires redraws to stop once edits cease. A render that samples a snapshot a Git metadata change invalidated paints no counts, and `LiveCache.countless.cfg` checks that it is repainted without the idle heartbeat; disabling `OwedRedraw` leaves it countless. A prompt that waited reports the miss after painting, possibly after its scan installed; disabling `ReportSeesInstall`, which hints at once in that case, also leaves it countless. | The live subscriber forwards the daemon's idle heartbeat to Zsh. A prompt sample beyond the TTL queues a refresh. A completion broadcasts a second hint when its counts changed or a prompt was answered without counts since the last install. A prompt answered by the scan it waited for owes no hint. The PTY regression uses the production heartbeat and creates an untracked file with the watcher disabled. |
+| `RepositoryIdentity.tla` | A visible identity change during a scan causes rejection, and a cache lookup rejects a mismatched identity. `NoFalseClean` forbids installing an unreadable scan as clean. | Daemon scans compare symbolic HEAD and its resolved target before and after computing. The split-index CLI regression checks daemon and inline rendering when libgit2 fails. Standalone `STATUS` cache hits check the discovered Git directory and branch. The regressions change HEAD between samples and change the expected Git directory at the same worktree path. |
+| `WarmPrompt.tla` | After a Git metadata change such as `git push`, a prompt whose cached counts predate it never shows those counts, even if the watcher reports the change late. A prompt after a command and the next empty Enter never show pre-command counts. `JoinedScanReplaced` requires a newer scan when the command joined an older one, even without a waiter. Otherwise a worktree that waits shows counts from a scan begun after the request and uses the old snapshot only at its deadline. `WarmPrompt.slow.cfg` covers `Hopeless` worktrees, whose scan history rules out waiting, so they answer at once. Disabling `CheckStamp`, `DropInvalidated`, `RequireRequestOrder`, `WaitForScan`, or `BranchAfterCommand` shows outdated counts. | Each prompt and standalone query sends a stamp of the Git metadata files and ref directories its counts derive from. The actor records a mismatch with the cached scan's stamp as one invalidation, treats an invalidated snapshot as a cold miss, and waits for a scan that started after the request whenever the worktree's scan history expects one within the prompt's limit. The actor rejects pre-command snapshots across requests, including results from a worker already running. The model abstracts dispatch of its replacement as an immediate start. It rescans when a completion predates a waiting request or loses to an invalidation. The regressions push a ref with and without the watcher, in fast and slow worktrees, and edit files before prompts that follow a command. |
+| `PromptDeadline.tla` | A caller still in the actor queue or waiting for a worker can fall back at its deadline. Full replies fit the caller's budget. Without safe cached counts, a scan expected to fit keeps its entire budget. `ScanAdmission` compares the wait decision with an independent prediction that the scan fits. Disabling `AdmitFittingScan` skips every scan. Disabling `KeepScanDeadline` shortens a positive wait and disabling `CapBudget` allows a late reply. | The listener caps scan completion at the requested deadline. With a zero scan wait it allows just the cache lookup within the transport timeout. Regressions cover a queued request that outlasts the deadline, a command, and a branch switch from another shell. |
 | `SpoolCapacity.tla` | Two writers near a two-entry cap can publish at most the remaining capacity, with replay freeing slots concurrently. | Writers hold a filesystem lock from the count through rename. Replay removes entries independently. The Rust regression races eight writers for one slot at the full-size cap. |
 
 The idle fallback uses the existing one-minute heartbeat. Freshness still
@@ -502,7 +523,7 @@ process restarts with the same state directory and reservation-aware writers.
 
 `WatchCoverage.tla` explores two worktrees sharing Git metadata, one
 live-worktree watch slot, a newly created directory, and a directory budget
-overflow. TLC checks that shared refs reach both registered worktrees,
+overflow. TLC checks that shared refs and edits to `info/exclude` reach both registered worktrees,
 private changes reach only their owner, and evicting one worktree preserves
 the shared watch for the other. A new directory is eventually enrolled
 if the root remains active and within budget. Listing the directories and
@@ -511,6 +532,10 @@ raises no event, so the daemon lists again once the watch is running and
 queues a rescan if the result differs. The counterexample run independently
 disables fan-out, shared-watch retention, the watch cap, topology
 reconciliation, and that second listing.
+
+A linked-worktree regression also changes `info/exclude` with the watcher
+disabled to check the metadata stamp, then injects a watcher event with
+an unchanged stamp to check routing separately.
 
 In Rust, the cache actor owns recursive Git metadata watches and keeps a
 shared root until its last worktree is evicted. The live subscription's

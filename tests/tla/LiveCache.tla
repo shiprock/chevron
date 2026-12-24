@@ -133,6 +133,8 @@ OldWatchCallbackIgnored == ~acceptedOldCallback
 \* A prompt painted without counts is repainted with counts without waiting
 \* for the idle heartbeat.
 CountlessPaintRepaints == (painted = -1) ~> (painted # -1)
+\* With no heartbeat and finitely many edits, rendering eventually goes quiet.
+IdleSettles == <>[] (~mailbox /\ ~render)
 WatchGapRecovers ==
     (version = LastVersion /\ lastEditDuringGap /\ watch = "gap")
         ~> (watch = "new" /\ painted = LastVersion)

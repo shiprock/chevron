@@ -54,6 +54,17 @@ impl Workers {
             .expect("expected a blocked refresh worker")
     }
 
+    fn wait_for_cache(&self, workdir: &Path, git_dir: &Path) -> RepoStatus {
+        let deadline = Instant::now() + TEST_WAIT;
+        loop {
+            if let Some(status) = self.cached(workdir, git_dir) {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "no new snapshot installed");
+            std::thread::yield_now();
+        }
+    }
+
     fn cached(&self, workdir: &Path, git_dir: &Path) -> Option<RepoStatus> {
         let (reply, result) = mpsc::channel();
         self.tx
@@ -81,6 +92,110 @@ fn repo_at(root: &Path, name: &str) -> (PathBuf, git2::Repository) {
         workdir.clone(),
         crate::segments::testutil::init_repo(&workdir),
     )
+}
+
+#[test]
+fn enter_cannot_revive_counts_while_the_command_scan_is_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let workers = Workers::start(HashSet::from([root.clone()]));
+    assert!(matches!(
+        handle_status(&root, &workers.tx),
+        Response::Status(Some(_))
+    ));
+    std::fs::write(root.join("new"), "edit").unwrap();
+    let branch = Response::Branch(RepoStatus::branch_only(&repo));
+    assert_eq!(
+        handle_prompt_status(&root, &workers.tx, Duration::ZERO, true),
+        branch
+    );
+    let scan = workers.next_paused();
+    assert_eq!(
+        handle_prompt_status(&root, &workers.tx, Duration::ZERO, false),
+        branch
+    );
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    scan.release.send(()).unwrap();
+    assert_eq!(workers.wait_for_cache(&root, repo.path()).untracked, 1);
+}
+
+#[test]
+fn command_during_an_older_scan_still_warms_the_next_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let workers = Workers::start(HashSet::from([root.clone()]));
+    warm_worktree(&root, &workers.tx);
+    let old = workers.next_paused();
+    std::fs::write(root.join("new"), "edit").unwrap();
+    assert!(matches!(
+        handle_prompt_status(&root, &workers.tx, Duration::ZERO, true),
+        Response::Branch(_)
+    ));
+    old.release.send(()).unwrap();
+    // A zero-wait caller has no waiter to schedule a retry for it.
+    let fresh = workers.next_paused();
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    fresh.release.send(()).unwrap();
+    assert_eq!(workers.wait_for_cache(&root, repo.path()).untracked, 1);
+}
+
+#[test]
+fn pending_fallback_cannot_outlive_an_observed_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    repo.branch(
+        "other",
+        &repo.head().unwrap().peel_to_commit().unwrap(),
+        false,
+    )
+    .unwrap();
+    // A failed scan immediately releases a waiting listener to its fallback.
+    let workers = Workers::with_scan(HashSet::from([root.clone()]), Some(Arc::new(|_, _| None)));
+    assert!(matches!(
+        handle_status(&root, &workers.tx),
+        Response::Status(Some(_))
+    ));
+    workers
+        .tx
+        .send(StateMsg::WorktreeChanged(root.clone()))
+        .unwrap();
+    let caller = {
+        let tx = workers.tx.clone();
+        let path = root.clone();
+        std::thread::spawn(move || handle_prompt_status(&path, &tx, TEST_WAIT, false))
+    };
+    let scan = workers.next_paused();
+    repo.set_head("refs/heads/other").unwrap();
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    scan.release.send(()).unwrap();
+    assert_eq!(
+        caller.join().unwrap(),
+        Response::Branch(RepoStatus::branch_only(&repo))
+    );
+}
+
+#[test]
+fn linked_excludes_invalidate_with_or_without_a_watcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (main, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "main");
+    let linked = main.with_file_name("linked");
+    repo.worktree("linked", &linked, None).unwrap();
+    let linked_repo = git2::Repository::open(&linked).unwrap();
+    let exclude = repo.path().join("info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(linked.join("scratch"), "x").unwrap();
+    let workers = Workers::start(HashSet::new());
+    assert!(
+        matches!(handle_status(&linked, &workers.tx), Response::Status(Some(s)) if s.untracked == 1)
+    );
+    std::fs::write(&exclude, "scratch\n").unwrap();
+    assert_eq!(workers.cached(&linked, linked_repo.path()), None);
+    assert!(
+        matches!(handle_status(&linked, &workers.tx), Response::Status(Some(s)) if s.untracked == 0)
+    );
+    // Keep the stamp unchanged to check event routing independently.
+    workers.tx.send(StateMsg::FsEvent(vec![exclude])).unwrap();
+    assert_eq!(workers.cached(&linked, linked_repo.path()), None);
 }
 
 #[test]

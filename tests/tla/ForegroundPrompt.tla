@@ -1,7 +1,7 @@
 ---- MODULE ForegroundPrompt ----
 EXTENDS Naturals
 
-CONSTANTS Budget, KeepFragmentDeadline, KeepLegacyDeadline
+CONSTANTS Budget, ShareHelloBudget, KeepFragmentDeadline, KeepLegacyDeadline
 VARIABLES clock, cutoff, phase, fragments, outcome
 vars == <<clock, cutoff, phase, fragments, outcome>>
 
@@ -66,7 +66,8 @@ Tick ==
     /\ UNCHANGED <<cutoff, phase, fragments, outcome>>
 
 Expire ==
-    /\ phase # "done" /\ clock = cutoff
+    /\ phase # "done"
+    /\ clock = cutoff \/ (~ShareHelloBudget /\ phase = "hello" /\ clock = 1)
     /\ phase' = "done" /\ outcome' = "local-branch"
     /\ UNCHANGED <<clock, cutoff, fragments>>
 
@@ -75,6 +76,8 @@ Next ==
     \/ UsePromptStatus \/ UseLegacyStatus \/ FinishStatus \/ Tick \/ Expire
 Spec == Init /\ [][Next]_vars /\ WF_vars(Tick) /\ WF_vars(Expire)
 
+\* A rejected greeting may fall back immediately. Silence may not.
+NoEarlyHelloExpiry == phase = "hello" /\ clock < Budget => ~ENABLED Expire
 Completes == <> (phase = "done")
 ReplyFitsBudget == outcome \in {"full", "stale", "remote-branch"} => clock < Budget
 FallbackKeepsBranch == phase = "done" /\ clock >= Budget => outcome = "local-branch"
