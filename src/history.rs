@@ -816,7 +816,8 @@ fn format_human(row: &Row, color: bool, now_ms: i64) -> String {
     let rel = relative_time(now_ms - row.started_at);
     // For a reader, never for a program: control characters are always
     // spelled out (see `shown`).
-    let cwd = color::printable(&collapse_home(&row.cwd));
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let cwd = color::printable(&collapse_home(&row.cwd, &home.to_string_lossy()));
     let cmd_first_line = color::printable(row.cmd.lines().next().unwrap_or(""));
     let trailer = match row.exit_status {
         None => String::new(),
@@ -1029,17 +1030,15 @@ fn format_duration(ms: i64) -> String {
     }
 }
 
-fn collapse_home(path: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME") {
-        let home_str = home.to_string_lossy();
-        if !home_str.is_empty() && path.starts_with(home_str.as_ref()) {
-            let rest = &path[home_str.len()..];
-            if rest.is_empty() {
-                return "~".to_string();
-            }
-            if rest.starts_with('/') {
-                return format!("~{rest}");
-            }
+fn collapse_home(path: &str, home: &str) -> String {
+    if !home.is_empty()
+        && let Some(rest) = path.strip_prefix(home)
+    {
+        if rest.is_empty() {
+            return "~".to_string();
+        }
+        if rest.starts_with('/') {
+            return format!("~{rest}");
         }
     }
     path.to_string()
@@ -1795,11 +1794,12 @@ mod tests {
 
     #[test]
     fn collapse_home_replaces_prefix() {
-        // SAFETY: tests are #[serial] elsewhere; set_var in single test is fine.
-        unsafe { std::env::set_var("HOME", "/Users/mim") };
-        assert_eq!(collapse_home("/Users/mim/src/x"), "~/src/x");
-        assert_eq!(collapse_home("/Users/mim"), "~");
-        assert_eq!(collapse_home("/etc/hosts"), "/etc/hosts");
+        let home = "/Users/mim";
+        assert_eq!(collapse_home("/Users/mim/src/x", home), "~/src/x");
+        assert_eq!(collapse_home(home, home), "~");
+        assert_eq!(collapse_home("/Users/mimi", home), "/Users/mimi");
+        assert_eq!(collapse_home("/etc/hosts", home), "/etc/hosts");
+        assert_eq!(collapse_home("/etc/hosts", ""), "/etc/hosts");
     }
 
     // ── schema check ────────────────────────────────────────────────────
