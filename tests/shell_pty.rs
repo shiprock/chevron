@@ -1,6 +1,6 @@
-//! End-to-end PTY tests for the zsh integration (`chevron init zsh`).
+//! End-to-end PTY tests for the Zsh, Bash and fish integrations.
 //!
-//! Each test spawns a real interactive zsh inside a pseudo-terminal and
+//! Each test spawns a real interactive shell inside a pseudo-terminal and
 //! plays the terminal's role: everything the shell emits is fed into a
 //! vt100 screen model, and DSR cursor-position queries (`ESC [ 6 n`) are
 //! answered the way a physical terminal would — immediately, after a
@@ -97,10 +97,10 @@ enum Render {
     /// the post-precmd window (echo restored, ZLE not yet up) open so
     /// straggler-arrival races become deterministic.
     SyncDelayed(Duration),
-    /// `CHEVRON_ASYNC=1`: cached prompt plus background refresh.
+    /// Legacy `CHEVRON_ASYNC=1` must still render synchronously.
     Async,
     /// `CHEVRON_ASYNC=1` plus a PATH wrapper delaying every render —
-    /// the lever that makes refresh-vs-next-cycle races deterministic.
+    /// exercise rapid prompt cycles with the retired setting.
     AsyncDelayed(Duration),
 }
 
@@ -346,8 +346,7 @@ impl Term {
     }
 
     /// Spawn with `CHEVRON_ASYNC=1`. `render_delay` installs a PATH
-    /// wrapper that slows every `chevron prompt` render — the lever
-    /// that makes background-refresh-vs-next-cycle races deterministic.
+    /// wrapper that slows every `chevron prompt` render.
     fn spawn_zsh_async(dsr: Dsr, render_delay: Option<Duration>) -> Self {
         let render = match render_delay {
             Some(d) => Render::AsyncDelayed(d),
@@ -418,16 +417,6 @@ impl Term {
         .unwrap();
         customize(&home_path, &path_dirs);
 
-        let pty = native_pty_system();
-        let pair = pty
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-
         let mut cmd = CommandBuilder::new("zsh");
         cmd.arg("-i");
         cmd.cwd(&home_path);
@@ -463,6 +452,20 @@ impl Term {
         if matches!(mode, Render::Async | Render::AsyncDelayed(_)) {
             cmd.env("CHEVRON_ASYNC", "1");
         }
+
+        Self::start(cmd, home, rows, cols, dsr)
+    }
+
+    fn start(cmd: CommandBuilder, home: tempfile::TempDir, rows: u16, cols: u16, dsr: Dsr) -> Self {
+        let pty = native_pty_system();
+        let pair = pty
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
 
         let child = pair.slave.spawn_command(cmd).unwrap();
         // Close our copy of the slave so master reads EOF once zsh exits.
@@ -698,6 +701,109 @@ impl Drop for Term {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+// Exercise the actual line editor with the test-built binary. Keep all
+// startup files, history and cache paths inside this terminal's home.
+fn shell_acceptance(shell: &str, promptvars: bool) {
+    if std::process::Command::new(shell)
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        assert!(
+            std::env::var_os("CHEVRON_REQUIRE_SHELLS").is_none(),
+            "missing {shell}"
+        );
+        eprintln!("skipping PTY test: {shell} not available on PATH");
+        return;
+    }
+    let home = tempfile::TempDir::new().unwrap();
+    let dir = home.path().canonicalize().unwrap();
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_chevron"))
+        .parent()
+        .unwrap();
+    let mut cmd = CommandBuilder::new(shell);
+    cmd.env_clear();
+    cmd.cwd(&dir);
+    cmd.env("HOME", &dir);
+    cmd.env("XDG_RUNTIME_DIR", &dir);
+    cmd.env("XDG_CONFIG_HOME", dir.join("config"));
+    cmd.env("CHEVRON_STATE_DIR", dir.join("state"));
+    cmd.env("CHEVRON_SOCKET_DIR", dir.join("runtime"));
+    cmd.env("CHEVRON_NO_DAEMON", "1");
+    cmd.env("CHEVRON_HISTORY", "0");
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("LANG", "en_US.UTF-8");
+    cmd.env(
+        "PATH",
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+    );
+    if shell == "bash" {
+        // System-wide bashrc files can replace PATH before our rc runs.
+        cmd.env("CHEVRON_TEST_BIN", bin);
+        let rc = dir.join("bashrc");
+        let mode = if promptvars { "-s" } else { "-u" };
+        std::fs::write(
+            &rc,
+            format!("export PATH=\"$CHEVRON_TEST_BIN:$PATH\"\nshopt {mode} promptvars\neval \"$(chevron init bash)\"\n"),
+        )
+        .unwrap();
+        cmd.args(["--noprofile", "--rcfile"]);
+        cmd.arg(rc);
+        cmd.arg("-i");
+    } else {
+        cmd.args([
+            "--no-config",
+            "-i",
+            "-C",
+            "set -g fish_greeting; chevron init fish | source",
+        ]);
+    }
+    let term = Term::start(cmd, home, ROWS, COLS, Dsr::Immediate);
+    term.send("echo cancelled > cancelled");
+    term.wait_for("typed input", |s| last_nonempty(s).ends_with("> cancelled"));
+    term.send("\x03");
+    term.wait_for("full prompt after interrupt", |s| {
+        prompt_ready(s) && last_nonempty(s).ends_with(LIVE_PROMPT_MARK)
+    });
+    term.send("echo resize-");
+    term.wait_for("partial command", |s| last_nonempty(s).ends_with("resize-"));
+    term.resize(ROWS, COLS - 12);
+    term.send_line("ok");
+    term.wait_for("intact command and fresh prompt after resize", |s| {
+        lines(s).iter().any(|l| l == "resize-ok") && prompt_ready(s)
+    });
+    assert!(!dir.join("cancelled").exists(), "cancelled command ran");
+    if shell == "fish" {
+        term.send_line("echo 'open");
+        term.send("quote");
+        term.wait_for("incomplete input preserved", |s| {
+            last_nonempty(s).ends_with("quote")
+                && lines(s)
+                    .iter()
+                    .any(|l| l.contains(LIVE_PROMPT_MARK) && l.contains("'open"))
+        });
+        term.send_line("'");
+        term.wait_for("completed multiline command", |s| {
+            lines(s).windows(2).any(|pair| pair == ["open", "quote"]) && prompt_ready(s)
+        });
+    }
+}
+
+#[test]
+fn bash_shell_acceptance_with_promptvars() {
+    shell_acceptance("bash", true);
+}
+
+#[test]
+fn bash_shell_acceptance_without_promptvars() {
+    shell_acceptance("bash", false);
+}
+
+#[test]
+fn fish_shell_acceptance() {
+    shell_acceptance("fish", false);
 }
 
 const GREEN: vt100::Color = vt100::Color::Idx(2);
@@ -3046,7 +3152,14 @@ fn legacy_v1_block_paints_once_then_the_cache_is_retired() {
             .unwrap();
         },
     );
-    t.wait_settled(Duration::from_millis(200));
+    t.wait_for_raw("first shell editor", |raw| {
+        find_subslice(raw, b"\x1b[?2004h").is_some()
+    });
+    {
+        let raw = t.raw.lock().unwrap();
+        assert!(find_subslice(&raw, b"still run the retired instant-prompt block").is_some());
+        assert!(find_subslice(&raw, b"next release").is_none());
+    }
 
     assert_eq!(
         {
@@ -3062,7 +3175,7 @@ fn legacy_v1_block_paints_once_then_the_cache_is_retired() {
         ".zshrc output must be replayed at takeover\n{}",
         t.dump()
     );
-    t.send_line("ls /chevron-instant-probe");
+    t.run("ls /chevron-instant-probe");
     t.wait_for("stderr to reach the terminal after takeover", |s| {
         lines(s).iter().any(|l| l.starts_with("ls:"))
     });
@@ -3074,12 +3187,17 @@ fn legacy_v1_block_paints_once_then_the_cache_is_retired() {
     );
 
     // Second startup of the same install: the block finds no file.
+    let offset = t.raw.lock().unwrap().len();
     t.send_line("exec zsh -i");
+    t.wait_for_raw("second shell startup and editor", |raw| {
+        let new = &raw[offset..];
+        find_subslice(new, b"zshrc-noise")
+            .is_some_and(|pos| find_subslice(&new[pos..], b"\x1b[?2004h").is_some())
+    });
     t.send_line("echo second-shell-ready");
     t.wait_for("second shell", |s| {
         lines(s).iter().any(|l| l == "second-shell-ready")
     });
-    t.wait_settled(Duration::from_millis(200));
     assert_eq!(
         {
             let raw = t.raw.lock().unwrap();
@@ -3092,7 +3210,7 @@ fn legacy_v1_block_paints_once_then_the_cache_is_retired() {
 }
 
 /// A still-pasted v1 block is announced on every startup, even when it finds
-/// no cache file and paints nothing, so users remove it before support ends.
+/// no cache file and paints nothing, so users can find and remove it.
 /// `CHEVRON_NOTICE=0` silences the line, as for the other init notices.
 #[test]
 fn still_pasted_v1_block_prints_a_removal_notice() {

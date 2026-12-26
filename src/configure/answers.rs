@@ -102,14 +102,13 @@ pub enum ColorScheme {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// Five booleans matches the surface area of chevron's shell-init env vars
-// (OSC133/TRANSIENT/ASYNC/HISTORY/LIVE). Splitting them into a sub-struct
+// Four booleans match the surface area of chevron's shell-init env vars
+// (OSC133/TRANSIENT/HISTORY/LIVE). Splitting them into a sub-struct
 // just to dodge this lint adds indirection without clarity.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Features {
     pub osc133: bool,
     pub transient: bool,
-    pub async_render: bool,
     pub history: bool,
     pub live: bool,
     pub capture: CaptureMode,
@@ -122,7 +121,6 @@ impl Default for Features {
         Features {
             osc133: true,
             transient: true,
-            async_render: false,
             history: true,
             live: false,
             capture: CaptureMode::Off,
@@ -214,7 +212,6 @@ mod tests {
         assert_eq!(a.color_scheme, ColorScheme::Powerline);
         assert!(a.features.osc133);
         assert!(a.features.transient);
-        assert!(!a.features.async_render);
         assert!(a.features.history);
         assert!(!a.features.live);
         assert_eq!(a.features.capture, CaptureMode::Off);

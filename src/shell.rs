@@ -536,13 +536,8 @@ _chevron_precmd() {
     # already up discards itself instead of repainting stale content
     # (previous directory, previous exit status) over the live prompt.
     (( _chevron_async_gen++ ))
-    # Every cycle renders from current context. The former CHEVRON_ASYNC
-    # fast path installed the previous cycle's prompt from a shared cache
-    # file, so a new exit status or environment showed one cycle late,
-    # and on hosts without a private runtime directory another local
-    # user could plant the bytes. It is retired; CHEVRON_ASYNC no longer
-    # changes this path. Live events still refresh through the background
-    # render path below.
+    # Live events can refresh in the background. Always render the
+    # foreground prompt with the current command and environment.
     chevron_output="$(CHEVRON_CMD_RAN=$cmd_ran chevron prompt 20 $exit_status $duration_ms $job_count)"
     _chevron_make_prompt "${chevron_output%%$'\n'*}"
     PROMPT="$REPLY"
@@ -730,11 +725,9 @@ if [[ "${CHEVRON_HISTORY:-1}" != "0" && -z "${_chevron_session_id-}" ]]; then
 fi
 # The retired v1 instant-prompt block assigns this name every time it runs,
 # before .zshrc reaches this script, whether or not it painted anything.
-# Nothing else sets it. Support for that block (the takeover in precmd and
-# the cache cleanup in `chevron init`) ends in the next release, so tell the
-# user while it still works. Read-only: no cache is consulted.
+# When that block redirected startup output, use its saved stderr.
 if [[ -n "${_chevron_cache_file-}" && "${CHEVRON_NOTICE-}" != "0" ]]; then
-    print -ru2 -- "chevron: your zsh startup files still run the retired instant-prompt block (marker chevron-instant-prompt-v1). Delete it: the next release drops support for it. Run 'chevron doctor' to find it."
+    print -ru${_chevron_instant_orig_stderr:-2} -- "chevron: your zsh startup files still run the retired instant-prompt block (marker chevron-instant-prompt-v1). Run 'chevron doctor' to locate it and remove the entire block."
 fi
 # Live subscriber callback (chevron-1yn.3 Phase 3). Fires from zle
 # context when `chevron subscribe`'s background pipe becomes readable
@@ -1066,15 +1059,17 @@ _chevron_precmd() {
     if [[ -n "${TMUX-}" && -n "${TMUX_PANE-}" && "$chevron_output" == *$'\n'* ]]; then
         _chevron_set_tmux_title "${chevron_output#*$'\n'}"
     fi
-    # PS0: arm preexec and stamp the moment the line was accepted (an
-    # arithmetic side effect in the subscript of a never-set array
-    # expands to nothing), then OSC 133 C — command output is about to
-    # start. Bash prints PS0 to the terminal, never into the command's
-    # redirections. No stamp where there is no clock (bash before 5).
-    local _chevron_stamp=
-    [[ -n "${EPOCHREALTIME-}" ]] && _chevron_stamp=',_chevron_ps0_us=${EPOCHREALTIME/[.,]/}'
-    PS0=$_chevron_user_ps0'${_chevron_arm[$((_chevron_armed=1'$_chevron_stamp',0))]-}'
+    # Without promptvars Bash prints the arithmetic expression literally.
+    # Keep the user's PS0 and OSC marker, and let the late hook arm DEBUG.
+    if shopt -q promptvars; then
+        local _chevron_stamp=
+        [[ -n "${EPOCHREALTIME-}" ]] && _chevron_stamp=',_chevron_ps0_us=${EPOCHREALTIME/[.,]/}'
+        PS0=$_chevron_user_ps0'${_chevron_arm[$((_chevron_armed=1'$_chevron_stamp',0))]-}'
+    else
+        PS0=$_chevron_user_ps0
+    fi
     [[ "${CHEVRON_OSC133:-1}" != "0" ]] && PS0+='\e]133;C\a'
+    _chevron_installed_ps0=$PS0
 }
 # Where PS0 cannot arm preexec — bash before 4.4 has none, and without
 # promptvars its expansion never runs — the LAST statement of
@@ -1102,8 +1097,11 @@ _chevron_late_arm() {
 # (direnv, `history -a`) keep running after it. An array keeps its
 # other elements, and the hook joins element 0: bash before 5.1 runs
 # only that one.
-_chevron_user_ps0=${PS0-}
-_chevron_user_ps0=${_chevron_user_ps0%%'${_chevron_arm['*}
+# Re-sourcing must not fold our own OSC marker into the user's PS0.
+if [[ -z "${_chevron_installed_ps0+x}" || "${PS0-}" != "$_chevron_installed_ps0" ]]; then
+    _chevron_user_ps0=${PS0-}
+    _chevron_user_ps0=${_chevron_user_ps0%%'${_chevron_arm['*}
+fi
 if [[ "${PROMPT_COMMAND[*]-}" != *_chevron_precmd* ]]; then
     if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
         PROMPT_COMMAND[0]="_chevron_precmd${PROMPT_COMMAND[0]:+;${PROMPT_COMMAND[0]}}"
@@ -1350,7 +1348,6 @@ fn shell_preamble_posix(cfg: &ShellConfig) -> String {
         "CHEVRON_TRANSIENT_DURATION_MS",
         &cfg.transient_duration_ms.to_string(),
     );
-    write_posix_default(&mut out, "CHEVRON_ASYNC", bool_to_shell(cfg.async_render));
     write_posix_default(&mut out, "CHEVRON_HISTORY", bool_to_shell(cfg.history));
     write_posix_default(&mut out, "CHEVRON_LIVE", bool_to_shell(cfg.live));
     write_posix_default(&mut out, "CHEVRON_LIVE_SCOPE", "cwd");
@@ -1377,7 +1374,6 @@ fn shell_preamble_fish(cfg: &ShellConfig) -> String {
         "CHEVRON_TRANSIENT_DURATION_MS",
         &cfg.transient_duration_ms.to_string(),
     );
-    write_fish_default(&mut out, "CHEVRON_ASYNC", bool_to_shell(cfg.async_render));
     write_fish_default(&mut out, "CHEVRON_HISTORY", bool_to_shell(cfg.history));
     write_fish_default(&mut out, "CHEVRON_LIVE", bool_to_shell(cfg.live));
     write_fish_default(&mut out, "CHEVRON_LIVE_SCOPE", "cwd");
@@ -1404,6 +1400,21 @@ mod tests {
     // ── config-driven preamble ────────────────────────────────────────────
 
     #[test]
+    fn retired_async_render_does_not_affect_other_shell_defaults() {
+        let cfg: crate::config::Config =
+            toml::from_str("[shell]\nasync_render = true\nlive = true\nhistory = false").unwrap();
+        assert!(cfg.shell.live);
+        assert!(!cfg.shell.history);
+        for preamble in [
+            shell_preamble_posix(&cfg.shell),
+            shell_preamble_fish(&cfg.shell),
+        ] {
+            assert!(!preamble.contains("CHEVRON_ASYNC"), "{preamble}");
+            assert!(preamble.contains("CHEVRON_LIVE"));
+        }
+    }
+
+    #[test]
     fn posix_preamble_defaults_match_today() {
         let out = shell_preamble_posix(&ShellConfig::default());
         assert!(out.contains("export CHEVRON_OSC133=\"${CHEVRON_OSC133-1}\""));
@@ -1411,7 +1422,6 @@ mod tests {
         assert!(out.contains(
             "export CHEVRON_TRANSIENT_DURATION_MS=\"${CHEVRON_TRANSIENT_DURATION_MS-2000}\""
         ));
-        assert!(out.contains("export CHEVRON_ASYNC=\"${CHEVRON_ASYNC-0}\""));
         assert!(out.contains("export CHEVRON_HISTORY=\"${CHEVRON_HISTORY-1}\""));
         assert!(out.contains("export CHEVRON_LIVE=\"${CHEVRON_LIVE-0}\""));
         assert!(out.contains("export CHEVRON_LIVE_SCOPE=\"${CHEVRON_LIVE_SCOPE-cwd}\""));
@@ -1423,7 +1433,6 @@ mod tests {
             osc133: false,
             transient: false,
             transient_duration_ms: 500,
-            async_render: true,
             history: false,
             live: true,
         };
@@ -1433,7 +1442,6 @@ mod tests {
         assert!(out.contains(
             "export CHEVRON_TRANSIENT_DURATION_MS=\"${CHEVRON_TRANSIENT_DURATION_MS-500}\""
         ));
-        assert!(out.contains("export CHEVRON_ASYNC=\"${CHEVRON_ASYNC-1}\""));
         assert!(out.contains("export CHEVRON_HISTORY=\"${CHEVRON_HISTORY-0}\""));
         assert!(out.contains("export CHEVRON_LIVE=\"${CHEVRON_LIVE-1}\""));
     }

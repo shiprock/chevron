@@ -374,7 +374,7 @@ fn check_instant_prompt(home: &str, current_shell: &str) -> Check {
             format!("retired v1 block in {path}"),
             "remove the block marked chevron-instant-prompt-v1: it painted bytes from a shared \
              cache file that chevron no longer writes, and on multi-user hosts another user \
-             could choose those bytes; the next release drops support for it",
+             could choose those bytes",
         );
     }
     match (current_in, zshrc_has_chevron) {
@@ -433,17 +433,16 @@ fn check_legacy_prompt_cache() -> Check {
 
 /// Scan the user's rc files for `export CHEVRON_*` (or fish `set -gx`)
 /// lines that overlap with toggles now living in `[shell]`. Info-level —
-/// these still work (env > config), but the user can migrate to keep
-/// things in one place.
+/// distinguish retired settings from supported overrides.
 fn check_legacy_env_vars(home: &str) -> Check {
     const MIGRATED_VARS: &[&str] = &[
         "CHEVRON_OSC133",
         "CHEVRON_TRANSIENT",
         "CHEVRON_TRANSIENT_DURATION_MS",
-        "CHEVRON_ASYNC",
         "CHEVRON_HISTORY",
         "CHEVRON_LIVE",
     ];
+    const RETIRED: &[&str] = &["CHEVRON_ASYNC", "CHEVRON_CACHE_FILE"];
     let mut found: Vec<(String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let files = [ShellTarget::Zsh, ShellTarget::Bash, ShellTarget::Fish]
@@ -465,10 +464,12 @@ fn check_legacy_env_vars(home: &str) -> Check {
             } else {
                 None
             };
-            if let Some(name) = var_substring
-                && MIGRATED_VARS.contains(&name)
-            {
-                found.push((pretty.clone(), name.to_string()));
+            if let Some(name) = var_substring {
+                if RETIRED.contains(&name) {
+                    found.push((pretty.clone(), format!("{name} (ignored)")));
+                } else if MIGRATED_VARS.contains(&name) {
+                    found.push((pretty.clone(), name.to_string()));
+                }
             }
         }
     }
@@ -485,7 +486,7 @@ fn check_legacy_env_vars(home: &str) -> Check {
         "legacy_env",
         "legacy env",
         value,
-        "these still work (env > config), but can move to ~/.config/chevron/config.toml [shell]",
+        "Remove ignored exports. Other exports override [shell] in ~/.config/chevron/config.toml.",
     )
 }
 
@@ -1239,13 +1240,14 @@ mod tests {
         let home = tmp.path().to_string_lossy().into_owned();
         write_temp(
             &tmp.path().join(".zshrc"),
-            "export CHEVRON_TRANSIENT=0\nexport CHEVRON_ASYNC=1\n",
+            "export CHEVRON_TRANSIENT=0\nexport CHEVRON_ASYNC=1\nexport CHEVRON_CACHE_FILE=/tmp/old\n",
         );
         let c = check_legacy_env_vars(&home);
         assert_eq!(c.severity, Severity::Info);
-        assert!(c.value.contains("2 legacy"));
+        assert!(c.value.contains("3 legacy"));
         assert!(c.value.contains("CHEVRON_TRANSIENT"));
-        assert!(c.value.contains("CHEVRON_ASYNC"));
+        assert!(c.value.contains("CHEVRON_ASYNC (ignored)"));
+        assert!(c.value.contains("CHEVRON_CACHE_FILE (ignored)"));
         assert!(c.hint.is_some(), "migration hint must be present");
     }
 

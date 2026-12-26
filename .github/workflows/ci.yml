@@ -94,6 +94,8 @@ jobs:
   test:
     name: Test / ${{ matrix.os }}
     needs: check
+    env:
+      CHEVRON_REQUIRE_SHELLS: "1"
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -103,9 +105,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
-      - name: Install zsh (Linux)
+      - name: Install interactive shells (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh bash fish
+      - name: Install fish (macOS)
+        if: runner.os == 'macOS'
+        run: command -v fish || brew install fish
+      - name: Verify interactive shells
+        run: |
+          zsh --version
+          bash --version
+          fish --version
       # Run tests several times so parallel-test-isolation flakes are likelier
       # to surface in CI. A single run of a 20%-flake test passes 80% of the
       # time; 5 runs drop that to ~33%.

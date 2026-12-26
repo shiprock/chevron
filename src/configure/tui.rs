@@ -105,9 +105,6 @@ fn ask_features(current: Features) -> InquireResult<Features> {
     f.transient = Confirm::new("Enable transient prompt? (collapses to ❯ after Enter)")
         .with_default(f.transient)
         .prompt()?;
-    f.async_render = Confirm::new("Enable async render? (instant prompt; experimental in zsh)")
-        .with_default(f.async_render)
-        .prompt()?;
     f.history = Confirm::new("Record command history to chevrond? (powers history/search)")
         .with_default(f.history)
         .prompt()?;

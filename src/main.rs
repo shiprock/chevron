@@ -83,12 +83,14 @@ fn dispatch() -> i32 {
                     return 1;
                 }
             } else {
-                retire_legacy_prompt_cache();
                 // Read config so the init script's `[shell]` defaults are
                 // baked in. Env vars set before sourcing still win.
                 let cfg = chevron::config::Config::load();
                 match args.get(2).map(String::as_str) {
-                    Some("zsh") => chevron::cli_print!("{}", shell::init_zsh_with(&cfg.shell)),
+                    Some("zsh") => {
+                        retire_legacy_prompt_cache();
+                        chevron::cli_print!("{}", shell::init_zsh_with(&cfg.shell));
+                    }
                     Some("bash") => chevron::cli_print!("{}", shell::init_bash_with(&cfg.shell)),
                     Some("fish") => chevron::cli_print!("{}", shell::init_fish_with(&cfg.shell)),
                     _ => {
@@ -204,7 +206,7 @@ fn dispatch() -> i32 {
     0
 }
 
-/// Remove the retired v1 rendered-prompt cache on every shell start so a
+/// Remove the retired v1 rendered-prompt cache on Zsh startup so a
 /// still-pasted v1 instant-prompt block finds nothing to paint. Silent except
 /// for a parent directory the cleanup refuses to touch: on that host another
 /// user may control what that block paints, which is worth one line of stderr

@@ -745,6 +745,31 @@ fn bash_first_hidden_line_is_not_recorded_as_the_history_files_last_entry() {
 }
 
 #[test]
+fn bash_without_promptvars_keeps_ps0_literal_and_single_across_reinit() {
+    for (bash, version) in bashes() {
+        let (out, err, _) = bash_session(
+            &bash,
+            "shopt -u promptvars\nPS0='user-ps0>'",
+            "eval \"$REINIT\"\necho typed\nshopt -s promptvars\nexit\n",
+            &[("REINIT", &super::init_bash()), ("CHEVRON_OSC133", "1")],
+        );
+        let display = format!("{out}{err}");
+        assert!(!display.contains("_chevron_arm["), "{bash}: {display:?}");
+        let accepted = if version >= BASH_PS0 { 4 } else { 0 };
+        assert_eq!(
+            display.matches("user-ps0>").count(),
+            accepted,
+            "{bash}: {display:?}"
+        );
+        assert_eq!(
+            display.matches("\x1b]133;C\x07").count(),
+            accepted,
+            "{bash}: {display:?}"
+        );
+    }
+}
+
+#[test]
 fn bash_without_promptvars_skips_history_added_by_an_earlier_prompt_hook() {
     for (bash, _) in bashes() {
         let (_, _, log) = bash_session(

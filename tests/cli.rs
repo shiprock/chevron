@@ -629,6 +629,21 @@ fn init_zsh_with_runtime(runtime: &std::path::Path) -> Command {
 }
 
 #[test]
+fn only_zsh_init_touches_the_retired_zsh_cache() {
+    let runtime = TempDir::new().unwrap();
+    let dir = seed_legacy_dir(runtime.path(), 0o700);
+    for shell in ["bash", "fish"] {
+        cmd()
+            .args(["init", shell])
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .assert()
+            .success();
+        assert!(dir.join("last-prompt").exists(), "{shell}");
+        assert!(dir.join("last-prompt.tmp").exists(), "{shell}");
+    }
+}
+
+#[test]
 fn init_zsh_removes_legacy_prompt_cache_entries() {
     let runtime = TempDir::new().unwrap();
     let dir = seed_legacy_dir(runtime.path(), 0o700);

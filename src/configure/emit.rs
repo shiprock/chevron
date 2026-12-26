@@ -87,7 +87,6 @@ pub fn to_config_toml(answers: &AnswerSet) -> String {
     writeln!(out, "[shell]").ok();
     writeln!(out, "osc133 = {}", f.osc133).ok();
     writeln!(out, "transient = {}", f.transient).ok();
-    writeln!(out, "async_render = {}", f.async_render).ok();
     writeln!(out, "history = {}", f.history).ok();
     writeln!(out, "live = {}", f.live).ok();
 
@@ -220,7 +219,7 @@ mod tests {
         assert!(toml.contains("[shell]"));
         assert!(toml.contains("osc133 = true"));
         assert!(toml.contains("transient = true"));
-        assert!(toml.contains("async_render = false"));
+        assert!(!toml.contains("async_render"));
         assert!(toml.contains("history = true"));
         assert!(toml.contains("live = false"));
     }
@@ -336,7 +335,6 @@ mod tests {
         // Lean uses Features::default() which matches ShellConfig defaults.
         assert!(cfg.shell.osc133);
         assert!(cfg.shell.transient);
-        assert!(!cfg.shell.async_render);
         assert!(cfg.shell.history);
         assert!(!cfg.shell.live);
     }

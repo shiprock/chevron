@@ -1,6 +1,6 @@
 //! Retirement of the v1 rendered-prompt cache.
 //!
-//! Releases before this one wrote the rendered prompt to
+//! Releases before 0.8 wrote the rendered prompt to
 //! `${XDG_RUNTIME_DIR:-/tmp}/chevron-<uid>/last-prompt`, staged through a
 //! `last-prompt.tmp` sibling, and both the zsh init script and the pasted
 //! instant-prompt block read that file back into `PROMPT`. On hosts without

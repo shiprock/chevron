@@ -59,7 +59,7 @@ pub struct SegmentConfig {
 /// `[shell]` block — defaults for the env vars the init scripts read.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
-// Five booleans plus a numeric — matches the surface of init-time toggles.
+// Four booleans plus a numeric — matches the surface of init-time toggles.
 // Splitting them into sub-structs adds indirection without clarity.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ShellConfig {
@@ -70,8 +70,6 @@ pub struct ShellConfig {
     /// `CHEVRON_TRANSIENT_DURATION_MS` default. Threshold above which a
     /// dim "duration" tag is printed below command output.
     pub transient_duration_ms: u64,
-    /// `CHEVRON_ASYNC` default. Async prompt-render fast path (zsh only).
-    pub async_render: bool,
     /// `CHEVRON_HISTORY` default. Record command lifecycle to chevrond.
     pub history: bool,
     /// `CHEVRON_LIVE` default. Live prompt refresh on filesystem changes.
@@ -84,7 +82,6 @@ impl Default for ShellConfig {
             osc133: true,
             transient: true,
             transient_duration_ms: 2000,
-            async_render: false,
             history: true,
             live: false,
         }

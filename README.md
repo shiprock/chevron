@@ -8,6 +8,12 @@ Fast, powerline-styled terminal segments written in Rust (formerly published as 
 before replacing the binary. They cover stopping the old daemon, migrating
 history and removing the retired Zsh instant-prompt block.
 
+**Upgrading an existing shell setup?** Remove `CHEVRON_ASYNC`,
+`CHEVRON_CACHE_FILE` and `[shell].async_render`. These settings are ignored.
+Keep `eval "$(chevron init zsh)"` in Zsh and remove any pasted block marked
+`chevron-instant-prompt-v1`. Run `chevron doctor` to locate it. Live Zsh
+updates remain opt-in through `CHEVRON_LIVE=1` or `[shell] live = true`.
+
 ### With Cargo
 
 ```bash
@@ -187,8 +193,10 @@ safe cached counts. It never waits for a scan.
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,
 packed refs, the stash, shared `info/exclude` rules, and the ref directories
-of the branch and its upstream). It also tracks the selected upstream,
-the effective `core.filemode` setting and Git's global ignore file,
+of the branch and its upstream). It also checks the resolved commit IDs of
+HEAD and the upstream, so rewriting a loose ref in place invalidates old
+counts even when the directory timestamp stays the same. It tracks the
+selected upstream, the effective `core.filemode` setting and Git's global ignore file,
 including settings from Git config includes. An explicit `core.excludesFile`
 overrides `$XDG_CONFIG_HOME/git/ignore` (normally `~/.config/git/ignore`).
 Chevron compares these inputs with the values recorded
@@ -336,9 +344,13 @@ cargo build --release --locked
 python3 scripts/bench-prompt.py --json prompt-timings.json
 ```
 
-The PTY benchmark measures Enter to prompt-ready in zsh on macOS or Linux.
-It reports p50, p95, and p99 for an empty directory and a large dirty
-worktree, including an expired cache and multiple shells sharing one daemon.
+The PTY benchmark measures Enter to prompt-ready in Zsh on macOS or Linux.
+It reports p50, p95 and p99 for an empty directory and a large dirty
+worktree, including empty Enter, a `:` command, an expired cache and multiple
+shells sharing one daemon. The first-prompt scenario times shell launch
+through first paint with a fresh, ready daemon and an empty Git cache.
+The counts column records how many samples displayed the fixture's modified
+file count. It should be zero outside a repository.
 The fixture disables shell history, live repaint, and transient prompts to
 isolate foreground rendering. Compare these timings alongside the function
 benchmarks in `cargo bench --bench segments`.
@@ -357,6 +369,7 @@ python3 scripts/stress.py watch    # from another pane, read-only; q leaves
 The `git-diff` command runs without tmux or a shell. It compares each
 first prompt reply, one-shot scan and refreshed daemon result with Git.
 Use `--suite git` for file, branch, index, stash and linked-worktree changes,
+concurrent edits and daemon restarts,
 `--suite metadata` for warm-cache invalidation and controls, or the default
 `all` for both. The seed reproduces the operation order. Timing can vary.
 
@@ -367,6 +380,8 @@ the updated binary. Use `--chevron PATH` to compare another build.
 Exit codes are 0 for agreement, 1 for a mismatch and 2 for a harness error.
 The `metadata` suite covers two warm-cache failures in the v0.10.2 release
 involving included `core.filemode` settings and Git's default XDG ignore file.
+It also reproduces stale ahead and behind counts in v0.10.3 after in-place
+updates to local and upstream refs.
 
 The `run` command starts six real zsh shells in a private tmux server
 against an isolated daemon, under a seeded random load of Git mutations,
