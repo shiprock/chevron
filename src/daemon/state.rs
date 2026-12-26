@@ -148,6 +148,9 @@ impl ScanHistory {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataStamp {
     files: Vec<Option<(SystemTime, u64)>>,
+    // In-place ref writes preserve the ref directory's mtime and inode.
+    head_oid: Option<git2::Oid>,
+    upstream_oid: Option<git2::Oid>,
     // Included config can change these without touching .git/config.
     upstream: Option<PathBuf>,
     file_mode: bool,
@@ -227,6 +230,11 @@ impl MetadataStamp {
             .collect();
         Self {
             files,
+            head_oid: repo.refname_to_id("HEAD").ok(),
+            upstream_oid: upstream
+                .as_deref()
+                .and_then(Path::to_str)
+                .and_then(|name| repo.refname_to_id(name).ok()),
             upstream,
             file_mode,
             excludes,
@@ -2501,6 +2509,47 @@ mod tests {
 
         tx.send(StateMsg::Shutdown).unwrap();
         actor.join().unwrap();
+    }
+
+    fn check_in_place_ref_change(move_upstream: bool) {
+        use super::super::listener::{handle_prompt_status, handle_status};
+        use crate::segments::testutil::{init_repo, one_ahead_of_upstream};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(tmp.path());
+        let (upstream, local) = one_ahead_of_upstream(&repo);
+        let (name, target) = if move_upstream {
+            (upstream, local)
+        } else {
+            (
+                repo.head().unwrap().name().unwrap().to_owned(),
+                repo.refname_to_id(&upstream).unwrap(),
+            )
+        };
+        let (tx, actor) = spawn_no_watcher(test_ttl(), open_memory_db().unwrap()).unwrap();
+        let status = handle_status(tmp.path(), &tx);
+        assert!(matches!(status, Response::Status(Some(s)) if s.ahead == 1));
+
+        // No rename or watcher event. Neither ref name changes.
+        std::fs::write(repo.commondir().join(name), format!("{target}\n")).unwrap();
+        let first = handle_prompt_status(tmp.path(), &tx, Duration::ZERO, false);
+        let full = handle_status(tmp.path(), &tx);
+        tx.send(StateMsg::Shutdown).unwrap();
+        actor.join().unwrap();
+        assert!(matches!(first, Response::Branch(_)), "{first:?}");
+        assert!(
+            matches!(&full, Response::Status(Some(s)) if s.ahead == 0),
+            "{full:?}"
+        );
+    }
+
+    #[test]
+    fn warm_prompt_rejects_in_place_head_ref_change() {
+        check_in_place_ref_change(false);
+    }
+
+    #[test]
+    fn warm_prompt_rejects_in_place_upstream_ref_change() {
+        check_in_place_ref_change(true);
     }
 
     /// The stamp changes when Git renames a new ref, index or HEAD into
