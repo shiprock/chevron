@@ -35,6 +35,66 @@ chaos and soak trends come in later increments.
 | A Python client can speak the socket protocol and read the live WAL database read-only | Precedent: `scripts/bench-prompt.py:97-111` speaks `HELLO`, and the feasibility probe read the database from Python |
 | All of the above on Linux | Unverified; later CI phase |
 
+## Seeded Git differential checks
+
+`python3 scripts/stress.py git-diff --seed 42 --steps 40` tests each
+transition. The quiet-window probe above waits a cache lifetime before
+judging a reply. By then a bad cache hit immediately after an external
+metadata change can have disappeared.
+
+### Plan and isolation
+
+Use a private daemon and Git repositories in a short-lived directory.
+Give them their own HOME, XDG directories, socket, state, Git configuration
+and commit identity. No shell, tmux, network remote or developer worktree
+participates. Run Git with argument arrays. A replay can name only built-in
+operations, never arbitrary commands, paths or a binary.
+
+Shuffle complete rounds of a fixed operation list using a local random
+generator. A seed determines the sequence, not thread scheduling. Make
+each operation valid even if the reducer deletes earlier steps. The
+`git` suite changes files, index, commits, branches, upstream and stash in
+a repository and a linked worktree. The `metadata` suite changes effective
+Git settings outside a warm repository, including an included file-mode
+setting and the default XDG ignore file. Exercise the corresponding
+direct configuration and explicit excludes paths as controls. The default
+`all` interleaves the two suites. Keep the metadata fixtures independent
+of the random working-tree edits.
+
+### Observation order
+
+1. For an external metadata edit, warm the cache first. Change exactly one
+   setting and immediately send `PROMPT_STATUS_WAIT` with the default
+   300 ms wait and `after_cmd=0`. For ordinary Git operations send
+   `after_cmd=1`. A working-tree edit by another process can legitimately
+   reuse a recent snapshot, so do not impose the metadata rule on it.
+2. Read Git porcelain v2 with optional locks and rename detection disabled,
+   branch and stash enabled. Compare branch and all seven counters. A rename
+   is a deletion and an addition. Use the actual Git directory of each
+   linked worktree for the independent one-shot Chevron scan.
+3. Compare every count-bearing first answer, even if the next scan agrees.
+   A branch-only or pending response has no counts to compare. Require a
+   full post-command answer within a bounded retry window. Distinguish a
+   scan discrepancy from an incorrect cache hit and a missing refresh.
+   Keep both the raw responses and Git's output for diagnosis.
+
+### Reproduction
+
+Keep the first failing prefix per operation, observation and differing
+fields. Try removing contiguous chunks, replaying each candidate in a
+fresh fixture. Accept a deletion only if the same failure recurs at the
+last step. Limit the number of trials and retain the original evidence
+even if a timing-sensitive failure does not recur. The result is a reduced
+witness, with no guarantee of global minimality. Store the exact operations,
+seed, versions and observations under `target/stress/` and print a
+`git-diff --replay` command. Replay the recorded steps without regenerating
+them. Exit 0 for agreement, 1 for a discrepancy and 2 for a harness fault.
+
+Validate the harness against v0.10.2. The two external configuration cases
+should expose the known stale counts. The direct controls and a clean
+Git-only run should agree. Replay both reduced traces against the same
+binary and, once fixed, use them as regression cases.
+
 ## 1. Goals and non-goals
 
 ### Goals
