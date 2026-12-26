@@ -12,7 +12,7 @@ EXTENDS Naturals
 
 CONSTANTS Deadline, Hopeless, WaitForScan, RequireRequestOrder, DropInvalidated,
           CheckStamp, BranchAfterCommand, KeepCommandBarrier, RetryJoinedScan, StampUpstream,
-          StampExcludes, StampFileMode, ResolveDefaultExcludes
+          StampExcludes, StampFileMode, ResolveDefaultExcludes, StampHeadOid, StampUpstreamOid
 VARIABLES change, fresh, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter, scanOutdated,
           phase, invalidAtRequest, fallback, outcome, shown
 vars == <<change, fresh, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter, scanOutdated,
@@ -20,7 +20,7 @@ vars == <<change, fresh, cmdRan, repeat, refill, clock, repo, notified, scan, sc
 
 Init ==
     /\ change \in {"metadata", "includedUpstream", "includedFileMode",
-                   "externalExcludes", "defaultExcludes", "worktree"}
+                   "externalExcludes", "defaultExcludes", "inPlaceHead", "inPlaceUpstream", "worktree"}
     \* A snapshot inside the TTL can be returned immediately unless invalidated.
     /\ fresh \in BOOLEAN
     /\ cmdRan \in BOOLEAN /\ repeat = FALSE /\ refill = FALSE
@@ -43,7 +43,11 @@ Command ==
                    invalidAtRequest, fallback, outcome, shown>>
 
 Metadata == change # "worktree"
+\* Rewriting a loose ref in place preserves its directory entry and the
+\* symbolic names. Only the resolved target distinguishes the two snapshots.
 StampChanged == change = "metadata"
+                \/ (change = "inPlaceHead" /\ StampHeadOid)
+                \/ (change = "inPlaceUpstream" /\ StampUpstreamOid)
                 \/ (change = "includedUpstream" /\ StampUpstream)
                 \/ (change = "includedFileMode" /\ StampFileMode)
                 \/ (change = "externalExcludes" /\ StampExcludes)
