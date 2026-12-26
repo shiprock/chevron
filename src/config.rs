@@ -224,8 +224,11 @@ pub(crate) fn config_path() -> Option<PathBuf> {
     if let Some(path) = env_dir("CHEVRON_CONFIG") {
         return Some(path);
     }
-    let base = env_dir("XDG_CONFIG_HOME").or_else(|| Some(env_dir("HOME")?.join(".config")))?;
-    Some(base.join("chevron").join("config.toml"))
+    Some(config_home()?.join("chevron").join("config.toml"))
+}
+
+pub(crate) fn config_home() -> Option<PathBuf> {
+    env_dir("XDG_CONFIG_HOME").or_else(|| Some(env_dir("HOME")?.join(".config")))
 }
 
 /// The directory an environment variable names — when it is an absolute

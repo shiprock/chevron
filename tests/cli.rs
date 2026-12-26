@@ -268,6 +268,61 @@ fn zero_git_wait_serves_cached_counts_but_never_after_a_command() {
 }
 
 #[test]
+fn regression_empty_enter_observes_external_git_settings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("work");
+    init_repo(&root);
+    let xdg = tmp.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("git")).unwrap();
+    let rules = xdg.join("git/ignore");
+    let included = tmp.path().join("included");
+    std::fs::write(&included, "[core]\nfilemode = false\n").unwrap();
+    let repo = Repository::open(&root).unwrap();
+    repo.config()
+        .unwrap()
+        .set_str("include.path", included.to_str().unwrap())
+        .unwrap();
+    let script = root.join("script");
+    std::fs::write(&script, "echo hello\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new("script")).unwrap();
+    index.write().unwrap();
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("sample"), "x").unwrap();
+
+    let daemon = DaemonGuard::start_with_env(&[
+        ("HOME", tmp.path().to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+    ]);
+    let prompt = |ran, modified, untracked| {
+        let out = daemon
+            .cmd()
+            .current_dir(&root)
+            .env("CHEVRON_CONFIG", tmp.path().join("absent.toml"))
+            .env("CHEVRON_GIT_WAIT_MS", "1000")
+            .env("CHEVRON_CMD_RAN", ran)
+            .arg("prompt")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        // The staged file distinguishes a full snapshot from branch-only.
+        assert!(text.contains("1✔"), "{text}");
+        assert_eq!(text.contains("1✎"), modified, "{text}");
+        assert_eq!(text.contains("1+"), untracked, "{text}");
+    };
+    prompt("1", false, true);
+    std::fs::write(&rules, "sample\n").unwrap();
+    prompt("0", false, false);
+    std::fs::write(&included, "[core]\nfilemode = true\n").unwrap();
+    prompt("0", true, false);
+    std::fs::remove_file(rules).unwrap();
+    prompt("0", true, true);
+}
+
+#[test]
 fn regression_git_porcelain_matches_inline_and_daemon_counts() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -134,8 +134,8 @@ redraws the prompt in place; it reconnects on its own if the daemon
 restarts. Live subscriptions watch working-tree edits as well as Git
 metadata. The daemon watches up to eight live worktrees, with at most 128
 directories each. The plan includes ancestors of tracked files even in
-ignored directories. A configured `core.excludesFile` uses an additional
-directory slot when its parent is outside the plan and a slot is free.
+ignored directories. Git's global ignore file uses an additional directory
+slot when its parent exists outside the plan and a slot is free.
 Larger worktrees get a root-only worktree watch. The
 one-minute idle heartbeat resamples edits that fall outside these watches.
 
@@ -187,9 +187,11 @@ safe cached counts. It never waits for a scan.
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,
 packed refs, the stash, shared `info/exclude` rules, and the ref directories
-of the branch and its upstream). It also tracks the selected upstream
-and configured `core.excludesFile`, including settings from Git config
-includes. It compares these inputs with the values recorded
+of the branch and its upstream). It also tracks the selected upstream,
+the effective `core.filemode` setting and Git's global ignore file,
+including settings from Git config includes. An explicit `core.excludesFile`
+overrides `$XDG_CONFIG_HOME/git/ignore` (normally `~/.config/git/ignore`).
+Chevron compares these inputs with the values recorded
 when the cached scan started. A push, fetch, commit, checkout, stage or
 stash replaces one of them.
 A difference, or a watcher event, discards the cached counts, even before the
@@ -363,8 +365,8 @@ shorten it in fresh repositories. It prints a `--replay` command for each
 distinct failure. To check a fix, rebuild and run that command again with
 the updated binary. Use `--chevron PATH` to compare another build.
 Exit codes are 0 for agreement, 1 for a mismatch and 2 for a harness error.
-Chevron 0.10.2 has known warm-cache failures for included `core.filemode`
-settings and Git's default XDG ignore file.
+The `metadata` suite covers two warm-cache failures in the v0.10.2 release
+involving included `core.filemode` settings and Git's default XDG ignore file.
 
 The `run` command starts six real zsh shells in a private tmux server
 against an isolated daemon, under a seeded random load of Git mutations,

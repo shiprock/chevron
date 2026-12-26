@@ -148,14 +148,22 @@ impl ScanHistory {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataStamp {
     files: Vec<Option<(SystemTime, u64)>>,
-    // Included config can select another upstream in the same directory.
+    // Included config can change these without touching .git/config.
     upstream: Option<PathBuf>,
+    file_mode: bool,
     excludes: Option<PathBuf>,
 }
 
 pub(super) fn excludes_file(repo: &git2::Repository) -> Option<PathBuf> {
-    let path = repo.config().ok()?.get_path("core.excludesFile").ok()?;
-    Some(repo.workdir()?.join(path))
+    match repo.config().ok()?.get_path("core.excludesFile") {
+        Ok(path) => Some(repo.workdir()?.join(path)),
+        // Keep the path even before creation so the first rules invalidate
+        // the snapshot and the live watcher can follow atomic replacements.
+        Err(e) if e.code() == git2::ErrorCode::NotFound => {
+            Some(crate::config::config_home()?.join("git/ignore"))
+        }
+        Err(_) => None,
+    }
 }
 
 /// Files in a worktree's own Git directory that `RepoStatus` reads.
@@ -203,6 +211,11 @@ impl MetadataStamp {
                 paths.extend(name.parent().map(|dir| common.join(dir)));
             }
         }
+        // libgit2 tracks executable bits by default.
+        let file_mode = repo
+            .config()
+            .and_then(|c| c.get_bool("core.filemode"))
+            .unwrap_or(true);
         let excludes = excludes_file(repo);
         let files = paths
             .iter()
@@ -215,6 +228,7 @@ impl MetadataStamp {
         Self {
             files,
             upstream,
+            file_mode,
             excludes,
         }
     }

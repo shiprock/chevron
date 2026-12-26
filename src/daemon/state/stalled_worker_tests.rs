@@ -205,6 +205,102 @@ fn regression_included_upstream_change_invalidates_cached_counts() {
 }
 
 #[test]
+fn regression_included_filemode_invalidates_warm_counts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let file = root.join("script");
+    std::fs::write(&file, "echo hello\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new("script")).unwrap();
+    index.write().unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let included = tmp.path().join("included");
+    let select = |mode| std::fs::write(&included, format!("[core]\nfilemode = {mode}\n")).unwrap();
+    select("false");
+    repo.config()
+        .unwrap()
+        .set_str("include.path", included.to_str().unwrap())
+        .unwrap();
+    let workers = Workers::start(HashSet::new());
+    let check = |n| {
+        assert!(
+            matches!(handle_status(&root, &workers.tx), Response::Status(Some(s)) if s.modified == n)
+        );
+    };
+    check(0);
+    select("off");
+    assert_eq!(workers.cached(&root, repo.path()).unwrap().modified, 0);
+    for (mode, expected) in [("true", 1), ("false", 0)] {
+        select(mode);
+        assert_eq!(workers.cached(&root, repo.path()), None);
+        check(expected);
+    }
+}
+
+#[test]
+fn regression_default_ignore_invalidates_warm_counts() {
+    // libgit2 captures its XDG search path at process initialization.
+    // Exercise both defaults without changing the test runner's environment.
+    let Some(base) = std::env::var_os("CHEVRON_TEST_CONFIG_HOME") else {
+        for xdg in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().join(if xdg { "xdg" } else { ".config" });
+            std::fs::create_dir(&base).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("HOME", tmp.path())
+                .env_remove("XDG_CONFIG_HOME")
+                .env("CHEVRON_TEST_CONFIG_HOME", &base);
+            if xdg {
+                child.env("XDG_CONFIG_HOME", &base);
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(base.join("git/ignore").is_file(), "{result:?}");
+        }
+        return;
+    };
+    let git = PathBuf::from(base).join("git");
+    std::fs::create_dir(&git).unwrap();
+    let rules = git.join("ignore");
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    std::fs::write(root.join("sample"), "x").unwrap();
+    let workers = Workers::start(HashSet::new());
+    let check = |n| {
+        assert!(
+            matches!(handle_status(&root, &workers.tx), Response::Status(Some(s)) if s.untracked == n)
+        );
+    };
+    check(1);
+    std::fs::write(&rules, "sample\n").unwrap();
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    check(0);
+    let replacement = rules.with_file_name("new");
+    std::fs::write(&replacement, "other\n").unwrap();
+    std::fs::rename(replacement, &rules).unwrap();
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    check(1);
+    std::fs::remove_file(&rules).unwrap();
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    check(1);
+
+    repo.config()
+        .unwrap()
+        .set_str(
+            "core.excludesFile",
+            tmp.path().join("explicit").to_str().unwrap(),
+        )
+        .unwrap();
+    check(1);
+    std::fs::write(&rules, "sample\n").unwrap();
+    assert_eq!(workers.cached(&root, repo.path()).unwrap().untracked, 1);
+}
+
+#[test]
 fn regression_external_excludes_invalidate_without_a_watcher() {
     let tmp = tempfile::tempdir().unwrap();
     let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
