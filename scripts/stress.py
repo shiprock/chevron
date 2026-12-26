@@ -6,6 +6,7 @@ under a seeded random workload, checks invariants as it goes, and keeps an
 evidence bundle when one fails. Design: docs/stress-harness.md.
 
     python3 scripts/stress.py run [--duration 120] [--shells 6] [--seed N] [--fuzz]
+    python3 scripts/stress.py git-diff [--seed N --steps N --suite all|git|metadata | --replay FILE]
     python3 scripts/stress.py watch          # read-only view of the newest run
     python3 scripts/stress.py cleanup [RUN_DIR ...]
     python3 scripts/stress.py selftest
@@ -129,8 +130,8 @@ def daemon_call(sock_path, requests, timeout=5.0):
         conn.settimeout(timeout)
         conn.connect(str(sock_path))
         conn.sendall("".join(f"{r}\n" for r in ["HELLO 1", *requests]).encode())
-        stream = conn.makefile("rb")
-        replies = [stream.readline().decode().rstrip("\n") for _ in range(len(requests) + 1)]
+        with conn.makefile("rb") as stream:
+            replies = [stream.readline().decode().rstrip("\n") for _ in range(len(requests) + 1)]
     if replies[0] != "HELLO 1":
         raise OSError(f"bad handshake {replies[0]!r}")
     return replies[1:]
@@ -159,6 +160,39 @@ def parse_porcelain(text):
         elif line.startswith("? "):
             status["untracked"] += 1
     return status
+
+
+def wait_for_daemon(daemon, sock):
+    deadline = time.monotonic() + 5
+    while True:
+        if daemon.poll() is not None:
+            raise HarnessFault(f"daemon exited with {daemon.returncode} at startup")
+        try:
+            return daemon_call(sock, ["VERSION"], timeout=0.5)[0]
+        except OSError:
+            if time.monotonic() > deadline:
+                raise HarnessFault("daemon did not answer HELLO within 5 s") from None
+            time.sleep(0.05)
+
+
+def scan_once(binary, env, repo, git_dir):
+    """Chevron's one-shot scanner, to classify a git-truth failure."""
+    proc = subprocess.Popen([binary, "--internal-git-scan-v1", str(repo),
+                             str(git_dir)], env=env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    out, keepalive = proc.stdout, proc.stdin  # the child exits when its stdin closes
+    assert out is not None and keepalive is not None
+    try:
+        ready = select.select([out], [], [], EVENTUAL)[0]
+        return out.readline().strip() if ready else "(no output in 10 s)"
+    finally:
+        keepalive.close()
+        out.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 # Shell journals: one line per hook call, written by the .zshrc below.
@@ -700,17 +734,7 @@ class Run:
                                                     cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                                                     stdout=out, stderr=err, start_new_session=True)
         self.save_record()
-        deadline = time.monotonic() + 5
-        while True:
-            if daemon.poll() is not None:
-                raise HarnessFault(f"daemon exited with {daemon.returncode} at startup")
-            try:
-                reply = daemon_call(self.sock, ["VERSION"], timeout=0.5)[0]
-                break
-            except OSError:
-                if time.monotonic() > deadline:
-                    raise HarnessFault("daemon did not answer HELLO within 5 s") from None
-                time.sleep(0.05)
+        reply = wait_for_daemon(daemon, self.sock)
         if parse_reply(reply)[1].get("build") != self.build:
             raise HarnessFault(f"daemon reply {reply!r} is not build {self.build}")
 
@@ -977,22 +1001,7 @@ class Run:
             raise Violation("daemon", f"no PROMPT_STATUS reply within 5 s ({err})") from None
 
     def scan(self, repo):
-        """Chevron's one-shot scanner, to classify a git-truth failure."""
-        proc = subprocess.Popen([str(self.root / "bin/chevron"), "--internal-git-scan-v1", str(repo),
-                                 str(Path(repo) / ".git")], env=self.env, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        out, keepalive = proc.stdout, proc.stdin  # the child exits when its stdin closes
-        assert out is not None and keepalive is not None
-        try:
-            ready = select.select([out], [], [], EVENTUAL)[0]
-            return out.readline().strip() if ready else "(no output in 10 s)"
-        finally:
-            keepalive.close()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        return scan_once(self.binary, self.env, repo, Path(repo) / ".git")
 
     def spool(self):
         d = self.root / "state/spool"
@@ -1469,9 +1478,366 @@ def cmd_watch(args):
     return 2
 
 
+# Differential Git workload. These names are also the complete replay language.
+GIT_STEPS = tuple(f"{tree}/{op}" for tree in ("main", "linked")
+                  for op in ("edit", "create", "stage", "rename", "intent", "commit",
+                             "switch", "upstream", "stash", "delete"))
+METADATA_STEPS = ("included-mode", "local-mode", "default-ignore", "explicit-ignore")
+SUITES = {"git": GIT_STEPS, "metadata": METADATA_STEPS, "all": GIT_STEPS + METADATA_STEPS}
+
+
+def git_plan(seed, suite, steps):
+    rng = random.Random(seed)
+    plan = []
+    while len(plan) < steps:
+        batch = list(SUITES[suite])
+        rng.shuffle(batch)
+        plan.extend(batch)
+    return plan[:steps]
+
+
+def read_trace(path):
+    doc = json.loads(Path(path).read_text())
+    if not isinstance(doc, dict) or doc.get("format") != "chevron-git-v1":
+        raise HarnessFault("expected a chevron-git-v1 replay")
+    steps = doc.get("steps")
+    if not isinstance(steps, list) or not steps or any(s not in SUITES["all"] for s in steps):
+        raise HarnessFault("expected a nonempty list of known Git steps")
+    return steps
+
+
+def reduce_trace(steps, reproduces, budget=24):
+    """Drop chunks of the prefix, always retaining the operation under test."""
+    width = len(steps) - 1
+    while width and budget:
+        start = 0
+        while start + width < len(steps) and budget:
+            candidate = steps[:start] + steps[start + width:]
+            budget -= 1
+            if reproduces(candidate):
+                steps = candidate
+            else:
+                start += width
+        width //= 2
+    return steps
+
+
+def differences(want, reply, first=False):
+    kind, fields = parse_reply(reply)
+    if first and kind == "PENDING":
+        return []
+    if first and kind == "BRANCH":
+        return [] if fields.get("branch") == want["branch"] else ["branch"]
+    if kind != "OK" and not (first and kind in ("RECENT", "STALE")):
+        return ["response"]
+    return [key for key in ("branch", *COUNTS) if fields.get(key) != str(want[key])]
+
+
+class GitTrial:
+    """One fresh, replayable sequence. No state survives into a reduction trial."""
+
+    def __init__(self, root, binary):
+        self.root = root
+        self.binary = binary
+        self.sock = root / "rt/chevrond.sock"
+        for folder in ("rt", "state", "home", "config/git", "cache"):
+            (root / folder).mkdir(mode=0o700, parents=True)
+        self.env = {
+            "PATH": os.environ["PATH"], "HOME": str(root / "home"), "LC_ALL": "C",
+            "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
+            "CHEVRON_SOCKET_DIR": str(root / "rt"), "CHEVRON_STATE_DIR": str(root / "state"),
+            "CHEVRON_HISTORY": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "stress", "GIT_COMMITTER_NAME": "stress",
+            "GIT_AUTHOR_EMAIL": "stress@example.invalid", "GIT_COMMITTER_EMAIL": "stress@example.invalid",
+        }
+        self.git_dirs = {}
+
+    def git(self, repo, *args):
+        result = subprocess.run(["git", *args], cwd=repo, env=self.env, text=True,
+                                capture_output=True, timeout=EVENTUAL, check=False)
+        if result.returncode:
+            raise HarnessFault(f"git {shlex.join(args)}: {result.stderr.strip()}")
+        return result.stdout
+
+    def init(self, name):
+        repo = self.root / name
+        repo.mkdir()
+        self.git(repo, "init", "-q", "-b", "main")
+        self.git(repo, "config", "gc.auto", "0")
+        for path in ("data", "name"):
+            (repo / path).write_text("base\n")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "base")
+        return repo
+
+    def setup(self, steps):
+        if any(s in GIT_STEPS for s in steps):
+            repo = self.init("main")
+            self.git(repo, "branch", "base")
+            self.git(repo, "worktree", "add", "-qb", "linked", str(self.root / "linked"))
+            for tree in (repo, self.root / "linked"):
+                self.git(tree, "branch", "--set-upstream-to=base")
+        # Separate controls so no other mutation rewrites the index or the
+        # config between warming the daemon and the first prompt.
+        for name in METADATA_STEPS:
+            if name not in steps:
+                continue
+            repo = self.init(name)
+            if name.endswith("-mode"):
+                self.git(repo, "config", "core.filemode", "false")
+                if name == "included-mode":
+                    config = self.root / "included"
+                    config.write_text("[core]\nfilemode = false\n")
+                    self.git(repo, "config", "include.path", str(config))
+                (repo / "data").chmod(0o755)
+            else:
+                (repo / "sample").write_text("untracked\n")
+                if name == "explicit-ignore":
+                    self.git(repo, "config", "core.excludesFile", str(self.root / "rules"))
+        (self.root / "config/git/ignore").write_text("# empty\n")
+        (self.root / "rules").write_text("# empty\n")
+
+    def mutate(self, repo, op, index):
+        if op == "edit":
+            with (repo / "data").open("a") as out:
+                out.write("edit\n")
+        elif op == "create":
+            (repo / "extra").write_text("new\n")
+        elif op == "delete":
+            (repo / "data").unlink(missing_ok=True)
+        elif op == "stage":
+            self.git(repo, "add", "-A")
+        elif op == "rename":
+            old, new = ("name", "other") if (repo / "name").exists() else ("other", "name")
+            self.git(repo, "mv", old, new)
+        elif op == "intent":
+            file = f"intent-{index}"
+            (repo / file).touch()
+            self.git(repo, "add", "-N", file)
+        elif op == "commit":
+            self.git(repo, "add", "-A")
+            self.git(repo, "commit", "-qm", "next", "--allow-empty")
+        elif op == "switch":
+            self.git(repo, "switch", "-qc", f"topic-{index}")
+            self.git(repo, "branch", "--set-upstream-to=base")
+        elif op == "upstream":
+            self.git(repo, "branch", "-f", "base", "HEAD")
+        elif op == "stash":
+            # git stash cannot save an intent-to-add entry without staging it.
+            self.git(repo, "add", "-A")
+            self.git(repo, "stash", "push", "-q")
+        elif op == "included-mode":
+            path = self.root / "included"
+            value = "true" if "false" in path.read_text() else "false"
+            path.write_text(f"[core]\nfilemode = {value}\n")
+        elif op == "local-mode":
+            old = self.git(repo, "config", "core.filemode").strip()
+            self.git(repo, "config", "core.filemode", "false" if old == "true" else "true")
+        elif op in ("default-ignore", "explicit-ignore"):
+            path = self.root / ("config/git/ignore" if op == "default-ignore" else "rules")
+            path.write_text("# empty\n" if "sample" in path.read_text() else "sample\n")
+        else:
+            raise HarnessFault(f"unknown operation {op}")
+
+    def prompt(self, repo, wait, after):
+        request = f"PROMPT_STATUS_WAIT {pct_encode(str(repo))} wait_ms={wait} after_cmd={int(after)}"
+        return daemon_call(self.sock, [request])[0]
+
+    def fresh(self, repo):
+        deadline = time.monotonic() + EVENTUAL
+        while True:
+            reply = self.prompt(repo, 1000, True)
+            if reply.partition(" ")[0] not in ("BRANCH", "PENDING") or time.monotonic() >= deadline:
+                return reply
+            time.sleep(FAST_GAP)
+
+    def porcelain(self, repo):
+        return self.git(repo, "--no-optional-locks", "status", "--porcelain=v2",
+                        "--branch", "--no-renames", "--show-stash")
+
+    def observe(self, step, index):
+        tree, _, op = step.partition("/")
+        repo = self.root / tree
+        if repo not in self.git_dirs:
+            self.git_dirs[repo] = self.git(repo, "rev-parse", "--absolute-git-dir").strip()
+        metadata = step in METADATA_STEPS
+        warm = None
+        if metadata:
+            before = self.porcelain(repo)
+            want = parse_porcelain(before)
+            warm = self.fresh(repo)
+            fields = differences(want, warm)
+            if fields:
+                return {"step": step, "source": "warm", "fields": fields, "warm": warm,
+                        "expected": want, "porcelain": before}
+        self.mutate(repo, op or step, index)
+        # Do not run even a read-only Git command in this time-sensitive gap.
+        start = time.monotonic()
+        first = self.prompt(repo, 300, not metadata)
+        elapsed = time.monotonic() - start
+        porcelain = self.porcelain(repo)
+        want = parse_porcelain(porcelain)
+        scan = scan_once(self.binary, self.env, repo, self.git_dirs[repo])
+        fresh = self.fresh(repo)
+        for source, reply in (("scan", scan), ("first", first), ("refresh", fresh)):
+            fields = differences(want, reply, first=source == "first")
+            if fields:
+                return {"step": step, "source": source, "fields": fields, "expected": want,
+                        "porcelain": porcelain, "warm": warm, "first": first, "scan": scan,
+                        "refresh": fresh, "first_ms": round(1000 * elapsed, 3)}
+        return None
+
+
+def git_trial(binary, steps):
+    failures = {}
+    with tempfile.TemporaryDirectory(prefix="ch-diff-", dir="/tmp") as tmp:
+        trial = GitTrial(Path(tmp).resolve(), binary)
+        trial.setup(steps)
+        with (trial.root / "daemon.log").open("w+") as log:
+            daemon = subprocess.Popen([binary, "daemon", "serve"], cwd=trial.root, env=trial.env,
+                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            try:
+                wait_for_daemon(daemon, trial.sock)
+                for index, step in enumerate(steps):
+                    failure = trial.observe(step, index)
+                    if failure:
+                        failures[index] = failure
+            finally:
+                if daemon.poll() is None:
+                    daemon.terminate()
+                    try:
+                        daemon.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        daemon.kill()
+                        daemon.wait()
+                        raise HarnessFault("private daemon failed to stop")
+                if daemon.returncode:
+                    log.seek(0)
+                    raise HarnessFault(f"private daemon exited {daemon.returncode}: {log.read()[-500:]}")
+    return failures
+
+
+def git_signature(failure):
+    return failure["step"], failure["source"], tuple(failure["fields"])
+
+
+def reduce_failure(binary, prefix, failure):
+    key = git_signature(failure)
+    witness = failure
+
+    def reproduces(candidate):
+        nonlocal witness
+        last = git_trial(binary, candidate).get(len(candidate) - 1)
+        if not last or git_signature(last) != key:
+            return False
+        witness = last
+        return True
+
+    reduced = reduce_trace(prefix, reproduces)
+    return reduced, witness
+
+
+def cmd_git_diff(args):
+    try:
+        binary = Path(args.chevron).resolve()
+        if args.replay is not None:
+            seed = None
+            steps = read_trace(args.replay)
+            label = f"replay={args.replay}"
+        else:
+            seed = args.seed if args.seed is not None else random.randrange(1 << 31)
+            steps = git_plan(seed, args.suite, args.steps)
+            label = f"seed={seed} suite={args.suite}"
+        version = subprocess.check_output([binary, "--version"], text=True, timeout=5).strip()
+        git = subprocess.check_output(["git", "--version"], text=True, timeout=5).strip()
+        print(f"{version}, {git}, {label} steps={len(steps)}", flush=True)
+        failures = git_trial(binary, steps)
+        if not failures:
+            print(f"PASS  {len(steps)} Git transitions")
+            return 0
+        root = Path(args.artifacts)
+        root.mkdir(parents=True, exist_ok=True)
+        bundle = Path(tempfile.mkdtemp(prefix="git-diff-", dir=root))
+        seen = set()
+        for index, failure in failures.items():
+            key = git_signature(failure)
+            if key in seen:
+                continue
+            seen.add(key)
+            prefix = steps[:index + 1]
+            print(f"FAIL  step {index + 1} {key[0]} {key[1]} differs on {', '.join(key[2])}", flush=True)
+            evidence = {"format": "chevron-git-v1", "git": git, "chevron": version,
+                        "seed": seed, "steps": prefix, "failure": failure}
+            path = bundle / f"step-{index + 1}.json"
+            path.write_text(json.dumps(evidence, indent=2) + "\n")
+
+            if args.replay is None:
+                reduced, witness = reduce_failure(binary, prefix, failure)
+                if len(reduced) < len(prefix):
+                    evidence["steps"] = reduced
+                    evidence["failure"] = witness
+                    path = bundle / f"step-{index + 1}-reduced.json"
+                    path.write_text(json.dumps(evidence, indent=2) + "\n")
+            print(f"  replay (steps={len(evidence['steps'])}): " +
+                  shlex.join([sys.executable, sys.argv[0], "git-diff",
+                              "--chevron", str(binary), "--replay", str(path)]), flush=True)
+        print(f"{len(failures)} failing transitions, {len(seen)} distinct failures in {bundle}")
+        return 1
+    except (HarnessFault, OSError, ValueError, subprocess.SubprocessError) as fault:
+        print(f"HARNESS FAULT  {fault}", file=sys.stderr)
+        return 2
+
+
 class SelfTest(unittest.TestCase):
     def act(self, tag, line, **kw):
         return Action(0, "S1", tag, line, "churn", **kw)
+
+    def test_git_plan(self):
+        steps = git_plan(42, "all", 50)
+        self.assertEqual(steps, git_plan(42, "all", 50))
+        self.assertEqual(len(steps), 50)
+        self.assertCountEqual(steps[:len(SUITES["all"])], SUITES["all"])
+        self.assertNotEqual(steps, git_plan(43, "all", 50))
+        self.assertTrue(set(git_plan(42, "git", 50)).isdisjoint(METADATA_STEPS))
+
+    def test_git_trace_is_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "replay.json"
+            steps = ["linked/intent", "main/switch", "included-mode"]
+            doc = {"format": "chevron-git-v1", "steps": steps, "seed": 0, "chevron": "/ignored"}
+            path.write_text(json.dumps(doc))
+            self.assertEqual(read_trace(path), steps)
+            for invalid in ([], "main/edit", ["../edit"], ["git status"], [{"command": "exit"}]):
+                path.write_text(json.dumps(dict(doc, steps=invalid)))
+                with self.assertRaises(HarnessFault):
+                    read_trace(path)
+
+    def test_git_diff_distinguishes_no_counts_from_clean(self):
+        want = parse_porcelain("# branch.head main\n? new\n")
+        clean = "branch=main " + " ".join(f"{k}=0" for k in COUNTS)
+        for kind in ("OK", "RECENT", "STALE"):
+            self.assertEqual(differences(want, f"{kind} {clean}", first=True), ["untracked"])
+        for reply in ("PENDING", f"BRANCH {clean}"):
+            self.assertEqual(differences(want, reply, first=True), [])
+            self.assertEqual(differences(want, reply), ["response"])
+        self.assertEqual(differences(want, "BRANCH branch=other", first=True), ["branch"])
+        self.assertEqual(differences(want, "OK " + clean.replace("untracked=0", "untracked=1")), [])
+        self.assertEqual(differences(want, "NONE", first=True), ["response"])
+
+    def test_git_reduction(self):
+        trace = ["noise", "edit", "noise", "stage", "noise", "failure"]
+        trials = []
+
+        def reproduces(candidate):
+            self.assertEqual(candidate[-1], "failure")
+            trials.append(candidate)
+            return "edit" in candidate and "stage" in candidate
+
+        self.assertEqual(reduce_trace(trace, reproduces), ["edit", "stage", "failure"])
+        self.assertEqual(reduce_trace(trace, lambda _: True), ["failure"])
+        trials.clear()
+        self.assertEqual(reduce_trace(trace, reproduces, budget=1), trace)
+        self.assertEqual(len(trials), 1)
 
     def test_percent_round_trip(self):
         text = "a b%c\tdé/x"
@@ -1672,6 +2038,13 @@ def main():
     run.add_argument("--fuzz", action="store_true",
                      help="fuzzed directory, repo, branch and file names, and fuzzed command text")
     run.add_argument("--artifacts", default=str(REPO_ROOT / "target/stress"), help="where failure bundles go")
+    diff = sub.add_parser("git-diff", help="compare seeded Git transitions with the daemon and scanner")
+    diff.add_argument("--steps", type=int, help="number of transitions (default 40)")
+    diff.add_argument("--suite", choices=SUITES, help="workload to generate (default all)")
+    diff.add_argument("--seed", type=int)
+    diff.add_argument("--replay", metavar="FILE", help="execute the steps in a saved JSON witness")
+    diff.add_argument("--chevron", default=str(REPO_ROOT / "target/release/chevron"))
+    diff.add_argument("--artifacts", default=str(REPO_ROOT / "target/stress"))
     sub.add_parser("watch", help="read-only view of the newest live run")
     cleanup = sub.add_parser("cleanup", help="tear down runs whose driver died")
     cleanup.add_argument("dirs", nargs="*")
@@ -1679,6 +2052,14 @@ def main():
     guard = sub.add_parser("_guard")
     guard.add_argument("root")
     args = parser.parse_args()
+    if args.command == "git-diff":
+        if args.replay is not None and any(v is not None for v in (args.seed, args.steps, args.suite)):
+            parser.error("--replay cannot be combined with --seed, --steps or --suite")
+        if args.steps is not None and args.steps < 1:
+            parser.error("--steps must be positive")
+        args.steps = args.steps or 40
+        args.suite = args.suite or "all"
+        return cmd_git_diff(args)
     if args.command == "run":
         if args.shells < 1 or args.repos < 1 or args.duration < 1:
             parser.error("--shells, --repos and --duration must be positive")

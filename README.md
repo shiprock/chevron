@@ -345,12 +345,28 @@ benchmarks in `cargo bench --bench segments`.
 
 ```bash
 cargo build --release --locked
+python3 scripts/stress.py git-diff --seed 42 --steps 40
+python3 scripts/stress.py git-diff --suite git --seed 42 --steps 200
 python3 scripts/stress.py run --duration 120
 python3 scripts/stress.py run --fuzz   # hostile names and command text
 python3 scripts/stress.py watch    # from another pane, read-only; q leaves
 ```
 
-The stress harness runs six real zsh shells in a private tmux server
+The `git-diff` command runs without tmux or a shell. It compares each
+first prompt reply, one-shot scan and refreshed daemon result with Git.
+Use `--suite git` for file, branch, index, stash and linked-worktree changes,
+`--suite metadata` for warm-cache invalidation and controls, or the default
+`all` for both. The seed reproduces the operation order. Timing can vary.
+
+On a difference, the harness saves the failing sequence and tries to
+shorten it in fresh repositories. It prints a `--replay` command for each
+distinct failure. To check a fix, rebuild and run that command again with
+the updated binary. Use `--chevron PATH` to compare another build.
+Exit codes are 0 for agreement, 1 for a mismatch and 2 for a harness error.
+Chevron 0.10.2 has known warm-cache failures for included `core.filemode`
+settings and Git's default XDG ignore file.
+
+The `run` command starts six real zsh shells in a private tmux server
 against an isolated daemon, under a seeded random load of Git mutations,
 directory hops, and exit statuses. Each shell writes a journal of what it
 ran. The harness checks:
