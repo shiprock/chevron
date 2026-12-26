@@ -17,6 +17,7 @@ HistoryBatch AbortReportsFailure INVARIANT SuccessReceiptsFollowCommit
 HistoryMigration RetryFailedImport PROPERTY LegacyHistoryRecovers
 HistoryMigration KeepExistingTarget INVARIANT ExistingTargetRetained
 HistoryMigration VerifyBeforePublish INVARIANT NoPartialPublication
+BashHistory CheckPromptvars INVARIANT NoLiteralArm
 BashHistory ConsumeArm INVARIANT AtMostOneStart
 BashHistory ArmAfterHooks INVARIANT EligibleLinesRecorded
 BashHistory ClearPending INVARIANT EndsMatchStarts

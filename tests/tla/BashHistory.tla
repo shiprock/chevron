@@ -1,7 +1,7 @@
 ---- MODULE BashHistory ----
 EXTENDS Naturals, Sequences
 
-CONSTANTS ConsumeArm, ArmAfterHooks, ClearPending, RejectAmbiguousRepeats, SampleAfterHooks
+CONSTANTS ConsumeArm, ArmAfterHooks, ClearPending, RejectAmbiguousRepeats, SampleAfterHooks, CheckPromptvars
 VARIABLES mode, policy, phase, cycle, kind, history, firstCommand, saved, status,
           armed, pending, starts, ends, unsampledHistory
 vars == <<mode, policy, phase, cycle, kind, history, firstCommand, saved, status,
@@ -12,16 +12,23 @@ Kinds == {"saved", "repeat", "hidden-repeat", "hidden-other", "subshell", "empty
 MaxCycles == 3
 
 Init ==
-    /\ mode \in {"ps0", "legacy"}
+    /\ mode \in {"ps0", "noExpansion", "legacy"}
     /\ policy \in {"duplicates-only", "may-hide"}
     /\ phase = "ready"
     /\ cycle = 0
     /\ kind = "empty"
     /\ history = "" /\ firstCommand = "" /\ saved = FALSE
     /\ status = 0
-    /\ armed = (mode = "legacy")
+    /\ armed = (mode # "ps0")
     /\ pending = 0 /\ starts = <<>> /\ ends = <<>>
     /\ unsampledHistory = FALSE
+
+\* Legacy Bash never displays PS0. Modern Bash without promptvars
+\* displays it but skips expansion. Only expanded PS0 can arm DEBUG.
+HasArmExpression == mode = "ps0" \/ ~CheckPromptvars
+Ps0Effect ==
+    IF mode = "legacy" \/ ~HasArmExpression THEN "none"
+    ELSE IF mode = "ps0" THEN "arm" ELSE "literal"
 
 \* "hidden-repeat" executes the same simple command as the previous entry.
 \* Under ignoreboth it and a visible repeat both leave history 1 unchanged.
@@ -37,7 +44,7 @@ Accept ==
                           [] kind' = "hidden-other" -> "echo other"
                           [] OTHER -> ""
     /\ status' \in 0..1
-    /\ armed' = IF mode = "ps0" THEN kind' # "empty" ELSE armed
+    /\ armed' = IF Ps0Effect = "arm" THEN kind' # "empty" ELSE armed
     /\ phase' = IF kind' \in {"subshell", "empty"} THEN "precmd" ELSE "debug"
     /\ UNCHANGED <<mode, policy, pending, starts, ends, unsampledHistory>>
 
@@ -71,7 +78,7 @@ Precmd ==
                        ELSE starts
           /\ ends' = IF id = 0 THEN ends ELSE Append(ends, [id |-> id, line |-> cycle, exit |-> status])
     /\ pending' = IF ClearPending THEN 0 ELSE pending
-    /\ armed' = (mode = "legacy" /\ ~ArmAfterHooks)
+    /\ armed' = (mode # "ps0" /\ ~ArmAfterHooks)
     /\ phase' = "hooks"
     /\ UNCHANGED <<mode, policy, cycle, kind, history, firstCommand, saved, status, unsampledHistory>>
 
@@ -86,15 +93,18 @@ OtherPromptHook ==
 
 LateArm ==
     /\ phase = "tail"
-    /\ armed' = (mode = "legacy" /\ ArmAfterHooks)
+    /\ armed' = (mode # "ps0" /\ ArmAfterHooks)
     /\ phase' = "ready"
-    /\ unsampledHistory' = (mode = "legacy" /\ ~SampleAfterHooks /\ unsampledHistory)
+    /\ unsampledHistory' = (mode # "ps0" /\ ~SampleAfterHooks /\ unsampledHistory)
     /\ UNCHANGED <<mode, policy, cycle, kind, history, firstCommand, saved, status, pending, starts, ends>>
 
 Next == Accept \/ Debug \/ Precmd \/ OtherPromptHook \/ LateArm
 Spec == Init /\ [][Next]_vars
 
 StartForLine(n) == \E i \in 1..Len(starts) : starts[i].line = n
+NoLiteralArm ==
+    (phase # "ready" /\ kind # "empty") => Ps0Effect # "literal"
+
 AtMostOneStart ==
     \A i, j \in 1..Len(starts) : starts[i].line = starts[j].line => i = j
 

@@ -195,7 +195,11 @@ and two commands with different capture metadata across restarts.
 ### Bash history hooks
 
 `BashHistory.tla` explores up to three accepted lines with PS0 or legacy
-arming. It includes multiple DEBUG callbacks, an empty Enter, an existing
+arming. It distinguishes Bash before 4.4, which ignores PS0, from newer
+Bash with `promptvars` disabled, which prints the expression literally.
+Disabling `CheckPromptvars` violates `NoLiteralArm` even when history
+events match. The Bash PTY tests check the rendered command output.
+It includes multiple DEBUG callbacks, an empty Enter, an existing
 `PROMPT_COMMAND` hook, and a subshell line with no DEBUG callback in the
 parent. It checks for one start per eligible line and one matching end
 with the command's exit status by the next prompt. The legacy path can
