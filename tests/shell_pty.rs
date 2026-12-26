@@ -52,8 +52,6 @@ enum Dsr {
     /// Values above the init script's 300 ms `read -t` budget force the
     /// query-timeout path.
     Delayed(Duration),
-    /// Delay one numbered reply. All other queries get immediate replies.
-    DelayedQuery(usize, Duration),
     /// Leave one numbered query for the test to answer with `send`, so the
     /// reply is ordered against other terminal events rather than timed.
     /// All other queries get immediate replies.
@@ -272,11 +270,6 @@ fn pump_output(
                     }
                     Dsr::Delayed(d) => {
                         let _ = tx.send((Instant::now() + d, resp));
-                    }
-                    Dsr::DelayedQuery(query, d) => {
-                        let due =
-                            Instant::now() + if query_no == query { d } else { Duration::ZERO };
-                        let _ = tx.send((due, resp));
                     }
                     Dsr::HoldQuery(query) => {
                         if query_no != query {
@@ -1349,8 +1342,45 @@ fn cursor_reports_resume_after_the_late_reply_is_drained() {
         return;
     }
     for missed in [1, 2] {
-        let t = Term::spawn_zsh(Dsr::DelayedQuery(missed, Duration::from_millis(425)));
-        t.run("echo first-output");
+        // A fixed delay from the query can expire before Zsh even starts
+        // its read. Hold the reply until the real read has timed out.
+        let t = Term::spawn_customized(
+            Dsr::HoldQuery(missed),
+            ROWS,
+            COLS,
+            Render::Sync,
+            |home, _| {
+                // Only widen the late-reply drain for the test driver. Leave
+                // the initial read and the duplicate-report drain untouched.
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(home.join(".zshrc"))
+                    .unwrap()
+                    .write_all(
+                        br#"
+functions -c _chevron_drain_reports _test_drain_reports
+_chevron_drain_reports() {
+    if [[ "$2" == 30 ]]; then
+        printf '\e]9;chevron-test-drain\a'
+        _test_drain_reports "$1" 1000
+    else
+        _test_drain_reports "$@"
+    fi
+}
+"#,
+                    )
+                    .unwrap();
+            },
+        );
+        t.send_line("echo first-output");
+        t.wait_for_raw("late cursor report drain", |raw| {
+            find_subslice(raw, b"\x1b]9;chevron-test-drain\x07").is_some()
+        });
+        // Preexec sampled row 2, precmd sampled row 3 after the echo.
+        t.send(&format!("\x1b[{};1R", missed + 1));
+        t.wait_for("prompt after the late report", |s| {
+            chevron_rows(s).len() == 1 && prompt_ready(s)
+        });
         t.run("echo second-output");
         assert_eq!(
             t.chevron_color_on_nth(0),
@@ -3263,10 +3293,13 @@ fn prompt_width_accounting_places_the_cursor_exactly() {
     }
     // The developer's environment may leak EDITOR=vi into the PTY and
     // flip the keymap; pin emacs bindings so ctrl-a means line start.
+    // Include the typed text in the prompt too, as a CI hostname did.
     let t = Term::spawn_customized(Dsr::Immediate, ROWS, COLS, Render::Sync, |home, path| {
         std::fs::write(
             home.join(".zshrc"),
-            format!("path=({path} $path)\neval \"$(chevron init zsh)\"\nbindkey -e\n"),
+            format!(
+                "path=({path} $path)\nexport USER=abc\neval \"$(chevron init zsh)\"\nbindkey -e\n"
+            ),
         )
         .unwrap();
     });
@@ -3328,6 +3361,7 @@ fn prompt_width_accounting_places_the_cursor_exactly() {
         "idle cursor on the exit-status prompt must match its glyphs\n{}",
         t.dump()
     );
+    let prompt = t.with_screen(last_nonempty);
     t.send("abc");
     t.wait_for("typed text to echo", move |s| {
         lines(s)[row2 as usize].ends_with("abc")
@@ -3346,8 +3380,8 @@ fn prompt_width_accounting_places_the_cursor_exactly() {
     );
     let row_text = &t.with_screen(lines)[row2 as usize];
     assert_eq!(
-        row_text.matches("abc").count(),
-        1,
+        row_text,
+        &format!("{prompt} Xabc"),
         "insertion must repaint in place, not smear: {row_text:?}\n{}",
         t.dump()
     );
