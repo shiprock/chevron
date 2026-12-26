@@ -12,14 +12,17 @@ EXTENDS Naturals
 
 CONSTANTS Deadline, Hopeless, WaitForScan, RequireRequestOrder, DropInvalidated,
           CheckStamp, BranchAfterCommand, KeepCommandBarrier, RetryJoinedScan, StampUpstream,
-          StampExcludes
-VARIABLES change, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter, scanOutdated,
+          StampExcludes, StampFileMode, ResolveDefaultExcludes
+VARIABLES change, fresh, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter, scanOutdated,
           phase, invalidAtRequest, fallback, outcome, shown
-vars == <<change, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter, scanOutdated,
+vars == <<change, fresh, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter, scanOutdated,
           phase, invalidAtRequest, fallback, outcome, shown>>
 
 Init ==
-    /\ change \in {"metadata", "includedUpstream", "externalExcludes", "worktree"}
+    /\ change \in {"metadata", "includedUpstream", "includedFileMode",
+                   "externalExcludes", "defaultExcludes", "worktree"}
+    \* A snapshot inside the TTL can be returned immediately unless invalidated.
+    /\ fresh \in BOOLEAN
     /\ cmdRan \in BOOLEAN /\ repeat = FALSE /\ refill = FALSE
     /\ clock = 0
     /\ repo = "old"
@@ -36,28 +39,30 @@ Init ==
 Command ==
     /\ phase = "command"
     /\ repo' = "new" /\ phase' = "request"
-    /\ UNCHANGED <<change, cmdRan, repeat, refill, clock, notified, scan, scanAfter, scanOutdated,
+    /\ UNCHANGED <<change, fresh, cmdRan, repeat, refill, clock, notified, scan, scanAfter, scanOutdated,
                    invalidAtRequest, fallback, outcome, shown>>
 
 Metadata == change # "worktree"
 StampChanged == change = "metadata"
                 \/ (change = "includedUpstream" /\ StampUpstream)
+                \/ (change = "includedFileMode" /\ StampFileMode)
                 \/ (change = "externalExcludes" /\ StampExcludes)
+                \/ (change = "defaultExcludes" /\ ResolveDefaultExcludes /\ StampExcludes)
 
 \* The watcher event outdates the cached snapshot and any running scan.
 Notify ==
     /\ Metadata /\ repo = "new" /\ ~notified
     /\ notified' = TRUE
     /\ scanOutdated' = (scan # "none")
-    /\ UNCHANGED <<change, cmdRan, repeat, refill, clock, repo, scan, scanAfter, phase,
+    /\ UNCHANGED <<change, fresh, cmdRan, repeat, refill, clock, repo, scan, scanAfter, phase,
                    invalidAtRequest, fallback, outcome, shown>>
 
 \* A stamp mismatch counts as an invalidation and, like the watcher's,
 \* outdates any running scan. The snapshot is no fallback once the daemon has
 \* seen it invalidated, or after a command, whose effects it may predate (even
-\* within the TTL, so the cached snapshot's age does not matter here). Unless
-\* the worktree is hopeless, the prompt waits for a scan; without WaitForScan
-\* it takes a usable snapshot at once.
+\* within the TTL, so the cached snapshot's age does not matter here). A fresh
+\* usable hit needs no scan. For older counts the prompt waits unless the
+\* worktree is hopeless or WaitForScan is disabled.
 Request ==
     /\ phase = "request"
     /\ LET stamped == CheckStamp /\ StampChanged
@@ -68,18 +73,18 @@ Request ==
           /\ refill' = (refill \/ (cmdRan /\ scan = "old"))
           /\ scanOutdated' = (scanOutdated \/ (stamped /\ scan # "none"))
           /\ fallback' = IF usable THEN "snapshot" ELSE "branch"
-          /\ IF Hopeless \/ (~WaitForScan /\ usable)
+          /\ IF Hopeless \/ (usable /\ (fresh \/ ~WaitForScan))
                  THEN /\ phase' = "done"
                       /\ IF usable
                             THEN outcome' = "snapshot" /\ shown' = "old"
                             ELSE outcome' = "branch" /\ shown' = "unknown"
                  ELSE /\ phase' = "waiting" /\ UNCHANGED <<outcome, shown>>
-    /\ UNCHANGED <<change, cmdRan, repeat, clock, repo, notified, scan, scanAfter>>
+    /\ UNCHANGED <<change, fresh, cmdRan, repeat, clock, repo, notified, scan, scanAfter>>
 
 StartScan ==
     /\ phase = "waiting" /\ scan = "none"
     /\ scan' = repo /\ scanAfter' = TRUE /\ scanOutdated' = FALSE
-    /\ UNCHANGED <<change, cmdRan, repeat, refill, clock, repo, notified, phase, invalidAtRequest,
+    /\ UNCHANGED <<change, fresh, cmdRan, repeat, refill, clock, repo, notified, phase, invalidAtRequest,
                    fallback, outcome, shown>>
 
 \* An installed scan answers the waiting prompt only if it started after the
@@ -95,13 +100,13 @@ FinishScan ==
           /\ (scanAfter \/ ~RequireRequestOrder)
            THEN /\ phase' = "done" /\ outcome' = "scan" /\ shown' = scan
            ELSE UNCHANGED <<phase, outcome, shown>>
-    /\ UNCHANGED <<change, cmdRan, repeat, clock, repo, notified, invalidAtRequest,
+    /\ UNCHANGED <<change, fresh, cmdRan, repeat, clock, repo, notified, invalidAtRequest,
                    fallback>>
 
 Tick ==
     /\ phase = "waiting" /\ clock < Deadline
     /\ clock' = clock + 1
-    /\ UNCHANGED <<change, cmdRan, repeat, refill, repo, notified, scan, scanAfter, scanOutdated,
+    /\ UNCHANGED <<change, fresh, cmdRan, repeat, refill, repo, notified, scan, scanAfter, scanOutdated,
                    phase, invalidAtRequest, fallback, outcome, shown>>
 
 \* At the deadline the prompt shows its fallback: the snapshot, or the branch
@@ -112,7 +117,7 @@ Expire ==
     /\ IF fallback = "branch"
            THEN outcome' = "branch" /\ shown' = "unknown"
            ELSE outcome' = "snapshot" /\ shown' = "old"
-    /\ UNCHANGED <<change, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter,
+    /\ UNCHANGED <<change, fresh, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter,
                    scanOutdated, invalidAtRequest, fallback>>
 
 \* An empty Enter can arrive before the background scan has filled the cache.
@@ -121,7 +126,7 @@ Enter ==
     /\ cmdRan /\ ~repeat /\ phase = "done" /\ outcome = "branch"
     /\ repeat' = TRUE /\ clock' = 0 /\ phase' = "request" /\ scanAfter' = FALSE
     /\ outcome' = "none" /\ shown' = "none"
-    /\ UNCHANGED <<change, cmdRan, refill, repo, notified, scan, scanOutdated,
+    /\ UNCHANGED <<change, fresh, cmdRan, refill, repo, notified, scan, scanOutdated,
                    invalidAtRequest, fallback>>
 
 Next ==
@@ -143,7 +148,6 @@ MetadataChangeNeverShowsOldCounts == Metadata => shown # "old"
 \* A prompt after a command never shows counts from before it.
 NoStaleAfterCommand == cmdRan /\ ~repeat => shown # "old"
 NoStaleOnEnter == repeat => shown # "old"
-\* Unless no scan can land in time, the old snapshot is only a fallback for a
-\* scan that missed the deadline.
-SnapshotOnlyAtDeadline == outcome = "snapshot" => (clock = Deadline \/ Hopeless)
+\* An aged snapshot is a fallback only at the deadline or in a slow worktree.
+SnapshotOnlyAtDeadline == outcome = "snapshot" => (clock = Deadline \/ Hopeless \/ fresh)
 ====

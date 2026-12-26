@@ -1,7 +1,7 @@
 ---- MODULE WatchCoverage ----
 EXTENDS FiniteSets, Naturals
 CONSTANTS FanOut, ShareExcludes, KeepShared, Replan, CompareListing, RespectBudget, Cap,
-          RetryDiscovery, IncludeTracked, WatchExcludes
+          RetryDiscovery, IncludeTracked, WatchExcludes, ResolveDefaultExcludes
 Trees == {"main", "linked"}
 VARIABLES owners, physical, active, child, planned, oversized, scope, sent,
           starting, listed, notices, discovery
@@ -86,9 +86,16 @@ Plan(w) ==
 SharedEdit(path) ==
     /\ physical /\ owners # {}
     /\ scope' = owners
-    /\ sent' = IF path = "core.excludesFile" /\ ~WatchExcludes THEN {}
-               ELSE IF path = "info/exclude" /\ ~ShareExcludes THEN owners \ {"linked"}
+    /\ sent' = IF path = "info/exclude" /\ ~ShareExcludes THEN owners \ {"linked"}
                ELSE IF FanOut THEN owners ELSE CHOOSE ws \in SUBSET owners : Cardinality(ws) = 1
+    /\ UNCHANGED <<owners, physical, active, child, planned, oversized, watchVars>>
+
+\* External rules are watched by live trees with a running watch and
+\* space for the parent. With no override, discovery must find git/ignore.
+ExcludesEdit(defaultPath) ==
+    /\ scope' = active \ (starting \cup oversized)
+    /\ sent' = IF WatchExcludes /\ (~defaultPath \/ ResolveDefaultExcludes)
+               THEN scope' ELSE {}
     /\ UNCHANGED <<owners, physical, active, child, planned, oversized, watchVars>>
 
 PrivateEdit(w) ==
@@ -108,7 +115,8 @@ PromptAfterInit ==
     /\ discovery' = "initialized"
 
 Normal ==
-    \/ \E path \in {"refs/heads/main", "info/exclude", "core.excludesFile"} : SharedEdit(path)
+    \/ \E path \in {"refs/heads/main", "info/exclude"} : SharedEdit(path)
+    \/ \E defaultPath \in BOOLEAN : ExcludesEdit(defaultPath)
     \/ \E w \in Trees :
         Attach(w) \/ Detach(w) \/ Enroll(w) \/ StartWatch(w) \/ CreateDir(w)
         \/ GrowOverBudget(w) \/ Plan(w) \/ PrivateEdit(w)
