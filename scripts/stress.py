@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import contextlib
 import dataclasses
 import fcntl
@@ -1482,7 +1483,10 @@ def cmd_watch(args):
 GIT_STEPS = tuple(f"{tree}/{op}" for tree in ("main", "linked")
                   for op in ("edit", "create", "stage", "rename", "intent", "commit",
                              "switch", "upstream", "stash", "delete"))
-METADATA_STEPS = ("included-mode", "local-mode", "default-ignore", "explicit-ignore")
+GIT_STEPS += ("concurrent", "restart")
+REF_STEPS = tuple(f"{tree}/{op}" for tree in ("refs", "refs-linked")
+                  for op in ("rewrite-head", "rewrite-upstream"))
+METADATA_STEPS = ("included-mode", "local-mode", "default-ignore", "explicit-ignore") + REF_STEPS
 SUITES = {"git": GIT_STEPS, "metadata": METADATA_STEPS, "all": GIT_STEPS + METADATA_STEPS}
 
 
@@ -1577,10 +1581,19 @@ class GitTrial:
             self.git(repo, "worktree", "add", "-qb", "linked", str(self.root / "linked"))
             for tree in (repo, self.root / "linked"):
                 self.git(tree, "branch", "--set-upstream-to=base")
+        if any(s in REF_STEPS for s in steps):
+            repo = self.init("refs")
+            self.git(repo, "branch", "base")
+            self.git(repo, "commit", "--allow-empty", "-qm", "ahead")
+            linked = self.root / "refs-linked"
+            self.git(repo, "worktree", "add", "-qb", "linked", str(linked))
+            for tree in (repo, linked):
+                self.git(tree, "branch", "--set-upstream-to=base")
+            self.targets = [self.git(repo, "rev-parse", ref) for ref in ("base", "HEAD")]
         # Separate controls so no other mutation rewrites the index or the
         # config between warming the daemon and the first prompt.
         for name in METADATA_STEPS:
-            if name not in steps:
+            if name not in steps or name in REF_STEPS:
                 continue
             repo = self.init(name)
             if name.endswith("-mode"):
@@ -1626,6 +1639,12 @@ class GitTrial:
             # git stash cannot save an intent-to-add entry without staging it.
             self.git(repo, "add", "-A")
             self.git(repo, "stash", "push", "-q")
+        elif op in ("rewrite-head", "rewrite-upstream"):
+            name = "linked" if repo.name == "refs-linked" else "main"
+            ref = "base" if op == "rewrite-upstream" else name
+            path = self.root / "refs/.git/refs/heads" / ref
+            # A direct write leaves the inode and parent mtime unchanged.
+            path.write_text(self.targets[1 - self.targets.index(path.read_text())])
         elif op == "included-mode":
             path = self.root / "included"
             value = "true" if "false" in path.read_text() else "false"
@@ -1656,7 +1675,19 @@ class GitTrial:
                         "--branch", "--no-renames", "--show-stash")
 
     def observe(self, step, index):
+        if step in ("concurrent", "restart"):
+            trees = ("main", "linked")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                if step == "concurrent":
+                    # Join both writers before sampling Git. Otherwise a valid
+                    # answer from before an edit could look stale.
+                    list(pool.map(lambda t: self.mutate(self.root / t, "edit", index), trees))
+                results = list(pool.map(lambda t: self.check(step, index, t, None), trees))
+                return next((failure for failure in results if failure), None)
         tree, _, op = step.partition("/")
+        return self.check(step, index, tree, op or step)
+
+    def check(self, step, index, tree, op):
         repo = self.root / tree
         if repo not in self.git_dirs:
             self.git_dirs[repo] = self.git(repo, "rev-parse", "--absolute-git-dir").strip()
@@ -1670,7 +1701,8 @@ class GitTrial:
             if fields:
                 return {"step": step, "source": "warm", "fields": fields, "warm": warm,
                         "expected": want, "porcelain": before}
-        self.mutate(repo, op or step, index)
+        if op:
+            self.mutate(repo, op, index)
         # Do not run even a read-only Git command in this time-sensitive gap.
         start = time.monotonic()
         first = self.prompt(repo, 300, not metadata)
@@ -1682,7 +1714,7 @@ class GitTrial:
         for source, reply in (("scan", scan), ("first", first), ("refresh", fresh)):
             fields = differences(want, reply, first=source == "first")
             if fields:
-                return {"step": step, "source": source, "fields": fields, "expected": want,
+                return {"step": step, "tree": tree, "source": source, "fields": fields, "expected": want,
                         "porcelain": porcelain, "warm": warm, "first": first, "scan": scan,
                         "refresh": fresh, "first_ms": round(1000 * elapsed, 3)}
         return None
@@ -1693,32 +1725,42 @@ def git_trial(binary, steps):
     with tempfile.TemporaryDirectory(prefix="ch-diff-", dir="/tmp") as tmp:
         trial = GitTrial(Path(tmp).resolve(), binary)
         trial.setup(steps)
-        with (trial.root / "daemon.log").open("w+") as log:
-            daemon = subprocess.Popen([binary, "daemon", "serve"], cwd=trial.root, env=trial.env,
-                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-            try:
-                wait_for_daemon(daemon, trial.sock)
-                for index, step in enumerate(steps):
-                    failure = trial.observe(step, index)
-                    if failure:
-                        failures[index] = failure
-            finally:
-                if daemon.poll() is None:
-                    daemon.terminate()
-                    try:
-                        daemon.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        daemon.kill()
-                        daemon.wait()
-                        raise HarnessFault("private daemon failed to stop")
-                if daemon.returncode:
-                    log.seek(0)
-                    raise HarnessFault(f"private daemon exited {daemon.returncode}: {log.read()[-500:]}")
+
+        @contextlib.contextmanager
+        def serving():
+            with (trial.root / "daemon.log").open("w+") as log:
+                daemon = subprocess.Popen([binary, "daemon", "serve"], cwd=trial.root, env=trial.env,
+                                          stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                try:
+                    wait_for_daemon(daemon, trial.sock)
+                    yield
+                finally:
+                    if daemon.poll() is None:
+                        daemon.terminate()
+                        try:
+                            daemon.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            daemon.kill()
+                            daemon.wait()
+                            raise HarnessFault("private daemon failed to stop")
+                    if daemon.returncode:
+                        log.seek(0)
+                        raise HarnessFault(f"private daemon exited {daemon.returncode}: {log.read()[-500:]}")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(serving())
+            for index, step in enumerate(steps):
+                if step == "restart":
+                    stack.close()
+                    stack.enter_context(serving())
+                failure = trial.observe(step, index)
+                if failure:
+                    failures[index] = failure
     return failures
 
 
 def git_signature(failure):
-    return failure["step"], failure["source"], tuple(failure["fields"])
+    return failure["step"], failure["source"], tuple(failure["fields"]), failure.get("tree")
 
 
 def reduce_failure(binary, prefix, failure):

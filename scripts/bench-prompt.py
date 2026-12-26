@@ -35,7 +35,7 @@ class Shell:
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 160, 0, 0))
             os.write(self.fd, f". {shlex.quote(str(init))}\r".encode())
-            self.wait_for_prompt()
+            self.first = self.wait_for_prompt()
         except BaseException:
             self.close()
             raise
@@ -63,16 +63,20 @@ class Shell:
             # Transient or asynchronous repaint bytes cannot match a full
             # cycle unless the last precmd hook ran before the prompt marker.
             if completed_hook and PROMPT_END in tail:
-                return
-            tail = tail[-max(len(READY), len(PROMPT_END)):]
+                # The fixture has exactly one modified file. The branch-only
+                # fallback has no pencil chip, even on a very fast response.
+                return "1\u270e".encode() in tail.partition(PROMPT_END)[0]
+            if not completed_hook:
+                tail = tail[-len(READY):]
         raise RuntimeError(f"Timed out waiting for zsh prompt, output tail: {tail!r}")
 
-    def cycle(self):
-        os.write(self.fd, b":")
+    def cycle(self, command=b":"):
+        if command:
+            os.write(self.fd, command)
         start = time.perf_counter_ns()
         os.write(self.fd, b"\r")
-        self.wait_for_prompt()
-        return (time.perf_counter_ns() - start) / 1_000_000
+        counts = self.wait_for_prompt()
+        return (time.perf_counter_ns() - start) / 1_000_000, counts
 
 
 def make_repo(path, count, env):
@@ -112,24 +116,25 @@ def wait_for_daemon(daemon, socket_path):
 
 
 def summarize(samples):
-    ordered = sorted(samples)
+    ordered = sorted(ms for ms, _ in samples)
     return {
         "samples": len(ordered),
+        "with_counts": sum(counts for _, counts in samples),
         **{f"p{p}_ms": round(ordered[math.ceil(len(ordered) * p / 100) - 1], 3)
            for p in (50, 95, 99)},
     }
 
 
-def measure(sessions, runs, pause=0):
+def measure(sessions, runs, pause=0, command=b":"):
     samples = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(sessions)) as pool:
         for index in range(runs + 8):
             if pause:
                 time.sleep(pause)
             if len(sessions) == 1:
-                batch = [sessions[0].cycle()]
+                batch = [sessions[0].cycle(command)]
             else:
-                batch = list(pool.map(Shell.cycle, sessions))
+                batch = list(pool.map(lambda shell: shell.cycle(command), sessions))
             if index >= 8:
                 samples.extend(batch)
     return summarize(samples)
@@ -170,8 +175,9 @@ def run(args, zsh, root):
     repo = root / "dirty"
     make_repo(repo, args.files, env)
     with contextlib.ExitStack() as stack:
-        daemon = subprocess.Popen([args.binary, "daemon", "serve"], env=env, cwd=outside,
-                                  stdin=subprocess.DEVNULL)
+        def start_daemon():
+            return subprocess.Popen([args.binary, "daemon", "serve"], env=env, cwd=outside,
+                                    stdin=subprocess.DEVNULL)
 
         def stop_daemon():
             if daemon.poll() is None:
@@ -182,6 +188,19 @@ def run(args, zsh, root):
                     daemon.kill()
                     daemon.wait()
 
+        cold = []
+        for _ in range(args.runs):
+            daemon = start_daemon()
+            try:
+                wait_for_daemon(daemon, root / "sock/chevrond.sock")
+                start = time.perf_counter_ns()
+                shell = Shell(zsh, repo, env, init)
+                cold.append(((time.perf_counter_ns() - start) / 1_000_000, shell.first))
+                shell.close()
+            finally:
+                stop_daemon()
+
+        daemon = start_daemon()
         stack.callback(stop_daemon)
         wait_for_daemon(daemon, root / "sock/chevrond.sock")
 
@@ -195,6 +214,8 @@ def run(args, zsh, root):
         shared = [spawn(repo, env) for _ in range(args.shells)]
         # Each idle round starts after the daemon's 100 ms freshness window.
         return {
+            "dirty_first_prompt_cold_daemon": summarize(cold),
+            "dirty_empty_enter": measure(shared[:1], args.runs, command=b""),
             "outside_repo": measure([empty], args.runs),
             "outside_repo_after_idle": measure([empty], args.runs, pause=0.125),
             "dirty_inline_after_idle": measure([inline], args.runs, pause=0.125),
@@ -222,10 +243,10 @@ def main():
         scenarios = run(args, zsh, Path(directory))
     result = {"platform": platform.platform(), "binary": str(args.binary),
               "files_each": args.files, "shared_shells": args.shells, "scenarios": scenarios}
-    print(f"{'Scenario':36} {'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'samples':>8}")
+    print(f"{'Scenario':36} {'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'samples':>8} {'counts':>8}")
     for name, values in scenarios.items():
         print(f"{name:36} {values['p50_ms']:8.3f} {values['p95_ms']:8.3f}"
-              f" {values['p99_ms']:8.3f} {values['samples']:8}")
+              f" {values['p99_ms']:8.3f} {values['samples']:8} {values['with_counts']:8}")
     if args.json:
         args.json.write_text(json.dumps(result, indent=2) + "\n")
 

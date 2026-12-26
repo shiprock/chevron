@@ -54,12 +54,23 @@ Shuffle complete rounds of a fixed operation list using a local random
 generator. A seed determines the sequence, not thread scheduling. Make
 each operation valid even if the reducer deletes earlier steps. The
 `git` suite changes files, index, commits, branches, upstream and stash in
-a repository and a linked worktree. The `metadata` suite changes effective
+a repository and a linked worktree. The `concurrent` step edits both trees
+in parallel and joins both writers before querying both prompts concurrently.
+The `restart` step replaces the private daemon, waits for its greeting and
+queries both trees concurrently. Both steps compare each worktree with Git.
+The `metadata` suite changes effective
 Git settings outside a warm repository, including an included file-mode
 setting and the default XDG ignore file. Exercise the corresponding
 direct configuration and explicit excludes paths as controls. The default
 `all` interleaves the two suites. Keep the metadata fixtures independent
 of the random working-tree edits.
+
+For in-place ref updates, use two commits with identical trees in a separate
+repository and linked worktree. Overwrite the current branch or its upstream
+with the other commit ID. Neither ref names nor directory entries change.
+The ahead and behind counts distinguish a stale answer from the current one.
+Use `--suite metadata --seed 42 --steps 8` to exercise all four ref cases
+alongside the configuration checks.
 
 ### Observation order
 
