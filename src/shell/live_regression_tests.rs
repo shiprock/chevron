@@ -235,7 +235,10 @@ fn regression_bash_prompt_text_is_literal() {
             .arg(&rc)
             .arg("-i")
             .current_dir(tmp.path())
-            .env("TEST_PROMPT", literal)
+            .env(
+                "TEST_PROMPT",
+                crate::color::bash_wrap_escapes(&format!("\x1b[34m{literal}\x1b[0m")),
+            )
             .env("CHEVRON_HISTORY", "0")
             .env("CHEVRON_TRANSIENT", "0")
             .env("CHEVRON_OSC133", "0")
@@ -248,6 +251,11 @@ fn regression_bash_prompt_text_is_literal() {
         child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "{bash} promptvars {promptvars}");
+        assert!(
+            !output.stderr.iter().any(|b| matches!(b, 1 | 2)),
+            "Readline width marker leaked on {bash} promptvars {promptvars}: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(
             !tmp.path().join("MARKER").exists(),
             "prompt executed command substitution"

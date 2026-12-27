@@ -1050,6 +1050,12 @@ _chevron_precmd() {
     if ! shopt -q promptvars; then
         # With expansion disabled, only Bash's prompt backslash decoder runs.
         _chevron_ps1_body=${_chevron_bash_body//\\/\\\\}
+        # Bash 3.2 quotes raw Readline markers during that pass, leaking
+        # control bytes and counting color codes as columns. Insert Bash's
+        # width escapes after protecting literal backslashes in user text.
+        local _chevron_open='\[' _chevron_close='\]'
+        _chevron_ps1_body=${_chevron_ps1_body//$'\001'/$_chevron_open}
+        _chevron_ps1_body=${_chevron_ps1_body//$'\002'/$_chevron_close}
     fi
     if [[ "${CHEVRON_OSC133:-1}" != "0" ]]; then
         PS1=$'\\[\e]133;A\a\\]'"$_chevron_ps1_body"$' \\[\e]133;B\a\\]'

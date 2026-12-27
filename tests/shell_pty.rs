@@ -42,6 +42,8 @@ const CHEVRON: char = '\u{276f}'; // ❯
 const LIVE_PROMPT_MARK: &str = "$ \u{e0b0}";
 /// The cursor-position query the shell init sends in preexec/precmd.
 const DSR_QUERY: &[u8] = b"\x1b[6n";
+/// Fish ends its startup probes with a primary device attributes request.
+const DA_QUERY: &[u8] = b"\x1b[0c";
 
 /// How the emulated terminal answers DSR cursor-position queries.
 #[derive(Clone, Copy)]
@@ -197,12 +199,12 @@ fn prompt_ready(screen: &vt100::Screen) -> bool {
     last_nonempty(screen).contains(LIVE_PROMPT_MARK)
 }
 
-/// Longest proper prefix of `DSR_QUERY` that is a suffix of `pend` —
+/// Longest proper query prefix that is a suffix of `pend` —
 /// bytes we must hold back in case the query is split across reads.
 fn query_prefix_holdback(pend: &[u8]) -> usize {
     (1..DSR_QUERY.len())
         .rev()
-        .find(|&keep| pend.len() >= keep && pend[pend.len() - keep..] == DSR_QUERY[..keep])
+        .find(|&keep| pend.ends_with(&DSR_QUERY[..keep]) || pend.ends_with(&DA_QUERY[..keep]))
         .unwrap_or(0)
 }
 
@@ -254,7 +256,17 @@ fn pump_output(
         raw.lock().unwrap().extend_from_slice(&buf[..n]);
         pend.extend_from_slice(&buf[..n]);
         loop {
-            if let Some(i) = find_subslice(&pend, DSR_QUERY) {
+            let cursor = find_subslice(&pend, DSR_QUERY);
+            if let Some(i) = find_subslice(&pend, DA_QUERY)
+                && cursor.is_none_or(|pos| i < pos)
+            {
+                let end = i + DA_QUERY.len();
+                parser.lock().unwrap().process(&pend[..end]);
+                pend.drain(..end);
+                let _ = tx.send((Instant::now(), b"\x1b[?1;2c".to_vec()));
+                continue;
+            }
+            if let Some(i) = cursor {
                 let end = i + DSR_QUERY.len();
                 let mut p = parser.lock().unwrap();
                 p.process(&pend[..end]);
@@ -331,6 +343,22 @@ fn pump_output(
             }
         }
     }
+}
+
+#[test]
+fn fish_startup_query_can_span_reads_before_a_cursor_report() {
+    let mut reader = b"\x1b[0".as_slice().chain(b"cAB\x1b[6n".as_slice());
+    let parser = Mutex::new(vt100::Parser::default());
+    let (tx, rx) = mpsc::channel();
+    pump_output(
+        &mut reader,
+        &parser,
+        &Mutex::new(Vec::new()),
+        Dsr::Immediate,
+        &tx,
+    );
+    let replies = rx.try_iter().map(|(_, bytes)| bytes).collect::<Vec<_>>();
+    assert_eq!(replies, [b"\x1b[?1;2c".to_vec(), b"\x1b[1;3R".to_vec()]);
 }
 
 impl Term {
@@ -720,6 +748,9 @@ fn shell_acceptance(shell: &str, promptvars: bool) {
     }
     let home = tempfile::TempDir::new().unwrap();
     let dir = home.path().canonicalize().unwrap();
+    // Keep the line under test independent of the runner's hostname.
+    let config = dir.join("prompt.toml");
+    std::fs::write(&config, "[segments]\norder = [\"path\", \"character\"]\n").unwrap();
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_chevron"))
         .parent()
         .unwrap();
@@ -727,6 +758,7 @@ fn shell_acceptance(shell: &str, promptvars: bool) {
     cmd.env_clear();
     cmd.cwd(&dir);
     cmd.env("HOME", &dir);
+    cmd.env("CHEVRON_CONFIG", config);
     cmd.env("XDG_RUNTIME_DIR", &dir);
     cmd.env("XDG_CONFIG_HOME", dir.join("config"));
     cmd.env("CHEVRON_STATE_DIR", dir.join("state"));
