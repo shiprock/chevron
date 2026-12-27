@@ -1,7 +1,7 @@
 ---- MODULE BashHistory ----
 EXTENDS Naturals, Sequences
 
-CONSTANTS ConsumeArm, ArmAfterHooks, ClearPending, RejectAmbiguousRepeats, SampleAfterHooks, CheckPromptvars
+CONSTANTS ConsumeArm, ArmAfterHooks, ClearPending, RejectAmbiguousRepeats, SampleAfterHooks, CheckPromptvars, DecodeWidthMarkers
 VARIABLES mode, policy, phase, cycle, kind, history, firstCommand, saved, status,
           armed, pending, starts, ends, unsampledHistory
 vars == <<mode, policy, phase, cycle, kind, history, firstCommand, saved, status,
@@ -12,22 +12,25 @@ Kinds == {"saved", "repeat", "hidden-repeat", "hidden-other", "subshell", "empty
 MaxCycles == 3
 
 Init ==
-    /\ mode \in {"ps0", "noExpansion", "legacy"}
+    /\ mode \in {"ps0", "noExpansion", "legacy", "legacyLiteral"}
     /\ policy \in {"duplicates-only", "may-hide"}
-    /\ phase = "ready"
+    \* Install the initial prompt through the same tail hook as later prompts.
+    /\ phase = "tail"
     /\ cycle = 0
     /\ kind = "empty"
     /\ history = "" /\ firstCommand = "" /\ saved = FALSE
     /\ status = 0
-    /\ armed = (mode # "ps0")
+    /\ armed = FALSE
     /\ pending = 0 /\ starts = <<>> /\ ends = <<>>
     /\ unsampledHistory = FALSE
 
 \* Legacy Bash never displays PS0. Modern Bash without promptvars
 \* displays it but skips expansion. Only expanded PS0 can arm DEBUG.
-HasArmExpression == mode = "ps0" \/ ~CheckPromptvars
+Legacy == mode \in {"legacy", "legacyLiteral"}
+ExpandsPrompt == mode \in {"ps0", "legacy"}
+HasArmExpression == ExpandsPrompt \/ ~CheckPromptvars
 Ps0Effect ==
-    IF mode = "legacy" \/ ~HasArmExpression THEN "none"
+    IF Legacy \/ ~HasArmExpression THEN "none"
     ELSE IF mode = "ps0" THEN "arm" ELSE "literal"
 
 \* "hidden-repeat" executes the same simple command as the previous entry.
@@ -102,6 +105,12 @@ Next == Accept \/ Debug \/ Precmd \/ OtherPromptHook \/ LateArm
 Spec == Init /\ [][Next]_vars
 
 StartForLine(n) == \E i \in 1..Len(starts) : starts[i].line = n
+\* With promptvars enabled the body arrives after PS1 decoding. Otherwise
+\* it passes through the decoder, which quotes raw markers on Bash 3.2.
+WidthEncoding == IF ~ExpandsPrompt /\ DecodeWidthMarkers THEN "escapes" ELSE "raw"
+NoWidthBytes ==
+    phase = "ready" => ~(Legacy /\ ~ExpandsPrompt /\ WidthEncoding = "raw")
+
 NoLiteralArm ==
     (phase # "ready" /\ kind # "empty") => Ps0Effect # "literal"
 
