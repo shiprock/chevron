@@ -104,12 +104,10 @@ configure` performing migrations; the cache design's TTL change is the first use
 
 ## 7. The protocol is the stable interface
 
-Status: specified in [protocol.md](protocol.md).
-
-Everything depends on it: the shell client, tmux status calls, doctor, and possibly
-other tools. The protocol document is normative, defines negotiation in both
-directions and the retirement choreography, and is backed by golden vectors and a
-cross-version job in CI.
+[Protocol v2](protocol.md) is proposed. Version 1 ships today. A dual listener
+keeps old clients working. A new client can reconnect in v1 after an explicit
+version rejection. Build IDs are diagnostic, and replacement requires explicit
+operator action. Golden vectors and cross-version CI are release gates for v2.
 
 ## 8. Testing and release process
 

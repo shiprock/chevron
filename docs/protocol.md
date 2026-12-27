@@ -1,168 +1,310 @@
 # chevrond wire protocol
 
-Status: version 1 is what ships today in [proto.rs](../src/daemon/proto.rs).
-Version 2 is proposed here. It changes the handshake, the value encoding and the
-framing rules once, so that every later change can be additive. Implementation
-tracking lives in the Beads epic named in [cache-design.md](cache-design.md).
+**Design proposal.** Chevron 0.11.0 ships [v1](../src/daemon/proto.rs).
+This document proposes v2. It changes neither the installed daemon nor the
+[history spool](../src/daemon/spool.rs). Track implementation under
+`beads_plx-rzh`. Keep live redraw opt-in during rollout.
 
-## What version 1 gets right
+## Scope and rationale
 
-Keep these properties for the life of the project.
+Keep Unix stream sockets, bounded text frames and ordered exchanges. The first
+v2 implementation should let different installations coexist, preserve Git
+freshness and recover from a missed notification. It must work with today's
+short-lived CLI. A resident client can reuse the same connection later.
 
-- One message per line of text over a Unix stream socket. Every exchange can be
-  read and reproduced with `socat`, and a new implementation in any language is an
-  afternoon's work.
-- `key=value` fields whose decoders ignore unknown keys. New fields already land
-  without breaking older peers.
-- Client-generated ULIDs and idempotent history writes, so a replayed or duplicated
-  event lands once.
-- A `VERSION` reply with three independent dimensions: binary, protocol, schema.
-  A fourth, `build`, the compile-time commit identifier, was added as an optional
-  key ahead of version 2; a reply without it decodes as `unknown`, which the client
-  reports as a stale daemon.
-- A line-length cap, per-connection timeouts and a bounded subscriber mailbox.
-- A subscriber that reconnects with exponential backoff and a failure budget.
-
-## What version 1 gets wrong for a long-lived tool
-
-Each item names the code that shows it.
-
-1. **Exact-match versioning.** Both ends require `HELLO` to carry exactly their own
-   number and treat anything else as failure. Every change, even an added request,
-   makes every mixed pair incompatible.
-2. **Lossy encoding.** Paths encoded through `to_string_lossy` can collapse
-   distinct byte sequences. The current frame reader requires valid UTF-8.
-3. **Mixed positional and keyed grammar.** `HELLO`, `STATUS`, `PING` and `ERR` carry
-   positional arguments, so the handshake in particular cannot grow a field.
-4. **Silent loss on the event stream.** The subscriber mailbox sheds events past its
-   cap with no marker and no sequence numbers, so a subscriber cannot tell a quiet
-   period from a gap. The cache design forbids representing overflow as no change.
-5. **Unknown enumeration values are decode errors.** A new operation-state token from
-   a newer daemon makes an older client reject the whole status line.
-6. **Different limits.** The v1 listener accepts 8 KiB requests and clients
-   accept up to 64 KiB replies. A long pasted command may exceed the live
-   request cap. The [history spool](../src/daemon/spool.rs) has a separate
-   record limit and can still deliver that event.
-7. **Schema is not forward-safe.** A database whose schema version is newer than the
-   binary knows is treated as version 1 and the migration is attempted; it fails on a
-   duplicate column and the daemon exits with its stderr discarded, so a downgrade
-   turns into an unexplained outage.
-8. **No connection or subscriber caps.** The accept loop spawns a thread per
-   connection with no limit, and I found no limit on the number of subscribers.
-9. **No upgrade choreography.** Nothing tells a running daemon that its binary has
-   been replaced, and a newer client can only give up.
-
-## Principles
-
-1. **Text, one message per line, ASCII on the wire.** Everything outside the
-   unreserved set is percent-encoded, so lines are lossless for arbitrary bytes and
-   cannot contain a stray newline.
-2. **Keyed fields everywhere.** A message is `OPCODE key=value ...`. No positional
-   arguments. Unknown keys are ignored; an unknown opcode after the handshake is an
-   `ERR` reply, not a disconnect.
-3. **Version for framing and semantics, capabilities for features.** Adding a request,
-   a field or a topic never bumps the version. A capability token gates each optional
-   feature, and a client never sends a request the daemon did not advertise.
-4. **The daemon speaks the current and the previous version; the client speaks only
-   the current.** Client and daemon ship in the same release, so a mixed pair exists
-   only during an upgrade window or when two installs coexist.
-5. **A daemon that meets a newer client finishes the request and retires.** It never
-   retires for an older client, which it can still serve. This ordering cannot
-   flip-flop.
-6. **Every enumeration decodes unknown tokens to an explicit unknown value.**
-7. **Every message and field has a cap.** Only explicitly truncatable fields
-   may be shortened and flagged. A partial probe value is never a hit.
-8. **Required fields are frozen when published.** Fields are added as optional with
-   defaults, deprecated for at least one major version, and removed only at a major
-   bump.
-9. **Peer credentials are verified before any byte is sent or served.** See the
-   threat model in [cache-design.md](cache-design.md).
-10. **The specification is normative and executable.** Golden vectors per version,
-    property tests over the codec, and a cross-version job in CI.
-
-## Transport
-
-The socket lives in the runtime root defined in the cache design and is opened only
-after the client has verified the peer UID; the daemon verifies each accepted peer
-before reading. Connection limits and deadlines:
-
-| Bound | Value |
+| Decision | Failure it prevents |
 |---|---|
-| Pre-handshake deadline | 2 s |
-| Request read timeout | 5 s |
-| Relay write timeout | 5 s |
-| Heartbeat interval in relay mode | 60 s |
-| Maximum line length | 16 KiB |
-| Maximum fields per line | 64 |
-| Concurrent connections | 256, then accept, reply `ERR code=busy`, close |
-| Subscribers | 128, oldest idle evicted with a resync marker |
-| Outstanding leases per connection | 4 |
+| Select the protocol before sending work. Leave daemon replacement to an explicit operator action. | Two shells can use different packages indefinitely. Even the same commit can have a seven-character Nix build ID and a twelve-character Cargo ID. Replacing the daemon on a mismatch can loop. |
+| Keep a bounded Git prompt request separate from optional probe reads. | A pure cache read cannot discover a worktree, validate a ref changed in place, or know that a command just ran. |
+| Treat notifications as hints. Subscribe before reading and recover without waiting for another event. | The last event in a burst can be the one a full mailbox loses. |
+| Preserve complete history events and the existing replay format. | Truncating an acknowledged command can permanently replace its full text even if replay later supplies the original. |
 
-All values are initial and are tuned by measurement; the existence of each bound is
-not negotiable.
+A binary codec, process model change, database migration, shell startup
+migration and generic probe cache are independent decisions. None is required
+to roll out the base protocol. Measure CLI launch, socket setup, repository
+validation and scan latency separately before optimizing the wire.
 
-## Encoding
+## Compatibility and connection state
 
-A line is the opcode, then zero or more `key=value` fields separated by single
-spaces, then `\n`. Keys match `[a-z][a-z0-9_.]*`. Values are byte strings encoded
-so that every byte outside `A-Z a-z 0-9 - . _ ~ / : @ + ,` becomes `%XX` with
-uppercase hex. That covers `%`, space, `=`, all control bytes, DEL and every byte at
-or above 0x80, so a line is always printable ASCII, splits unambiguously on spaces
-and on the first `=`, and reproduces arbitrary paths and command text exactly.
-Decoders accept any well-formed `%XX` pair. Integers are decimal ASCII; booleans are
-`true` or `false`; timestamps are Unix milliseconds; durations are milliseconds;
-enumerations are lowercase tokens with an unknown catch-all; identifiers are at most
-64 bytes.
-
-Multi-line replies use a header line carrying `n=<count>`, exactly that many body
-lines, then a line consisting of `END`. A reader that does not see `END` within the
-read deadline discards the whole reply. Version 1 connections keep the version 1
-encodings for the duration of the compatibility window.
-
-## Handshake and negotiation
+Each accepted stream starts in the greeting state. The only client greeting
+is one small positional frame, `HELLO <decimal-version>`. This deliberately
+retains the [v1 parser's](../src/daemon/listener.rs) bootstrap grammar.
+A new client tries its highest supported version first. No application bytes
+may precede acceptance. In the examples each line ends with LF and the two
+directions alternate unless specified.
 
 ```text
-client: HELLO proto=2 min=2 client=<semver> build=<id> caps=<a,b,c> session=<id>
-daemon: HELLO proto=2 daemon=<semver> build=<id> caps=<a,b,c> retire=false
+HELLO 2
+HELLO proto=2 binary=0.12.0 build=69bc1aa65cd8 schema=2 instance=d1 caps=live,history,shutdown
 ```
 
-The daemon selects the highest version in the client's `[min, proto]` range that it
-supports; with no overlap it replies `ERR code=version supported=<list>` and closes.
-`caps` is the intersection the client may use. `session` is the shell session
-identity from the cache design and lets the daemon release that session's leases and
-subscriptions when its connection closes. `build` is a build identifier embedded at
-compile time; it breaks ties between equal semantic versions and makes development
-builds distinguishable.
+The response above is illustrative. The daemon chooses exactly the requested
+version or rejects it. `instance` is a fresh opaque identifier on every
+daemon start. `binary`, `build` and `schema` are diagnostics. Neither a
+version string nor a build ID grants permission to replace a process.
+Clients use the intersection of their features and the server's advertised
+capabilities. A request opts in to that feature. New optional fields may
+be ignored only when doing so preserves the operation's semantics. A new
+required behavior needs a capability or a new protocol version.
 
-Retirement: when the client's version is newer than the daemon's, or the versions are
-equal and the build identifiers differ, the daemon sets `retire=true`, serves this
-connection normally, then drains: it stops accepting, sends
-`EVENT type=resync reason=retire` to subscribers, closes, and exits. The client, on
-seeing `retire=true`, completes its request, waits a bounded time for the socket to
-disappear, then spawns the daemon from its own binary. A daemon never retires for an
-older client. Equal-version retirement means a development build takes effect on the
-next prompt without manual restarts; document it as intended.
+| Client | Daemon | Result |
+|---|---|---|
+| v1 | v1 or dual | `HELLO 1` gets exactly `HELLO 1`. Keep v1 grammar, limits, replies and spool semantics for the entire stream. |
+| dual | dual | `HELLO 2` selects v2. Use only offered operations. |
+| dual | v1 | On the exact legacy rejection below, reconnect once with `HELLO 1` for a v1-compatible operation. |
+| Any | No common version | Close, report incompatibility in diagnostics and use the operation's safe fallback. |
 
-Version 1 window: a version 2 daemon accepts the positional `HELLO 1` and speaks
-version 1 encodings on that connection for one release. A version 2 client that
-receives `ERR` to its `HELLO` treats the daemon as version 1 and uses the lock-derived
-stop path from the socket trust slice once; afterwards only `SHUTDOWN` is used.
+Here is the complete downgrade sequence against 0.11.0. The daemon closes
+the first socket after the rejection. The next pair uses a new socket.
 
-Initial capabilities include `status`, `snapshot`, `probe.v1`, `lease`,
-`refresh`, `invalidate`, `subscribe.seq`, `shutdown`, `history` and `capture`.
-Each new optional feature adds a token.
+```text
+HELLO 2
+ERR unsupported%20version
+HELLO 1
+HELLO 1
+```
 
-## Requests and replies
+A v2-capable listener rejects unknown numeric versions with
+`ERR code=version supported=1,2` and closes. An explicit version rejection
+listing a supported lower version also permits one fresh attempt. Never
+infer v1 from timeout, EOF, a malformed greeting, a peer mismatch, overload
+or another error. Never retry an application request by downgrading.
+Keep both attempts inside the caller's original deadline. The client
+must implement the selected codec. Never send an unrepresentable path or a
+v2-only operation via v1. Re-negotiate on every new connection.
 
-`STATUS path=<bytes>` answers `STATUS found=<bool> ...fields` with the current
-repository fields plus `gen=<incarnation:generation>` and `age_ms`. On a miss it
-computes, as today, only when the `snapshot` capability is absent; a version 2 client
-uses `SNAPSHOT` for the foreground.
+In v2 the stream enters control mode after the greeting. Send one request
+at a time, read the complete response, then reuse or close the stream.
+A successful subscription permanently switches that stream to relay mode.
+A second greeting is a protocol error. A client that abandons a request
+closes the socket so a late response cannot satisfy the next request.
+Control and relay streams may disconnect independently. The shell session
+ID does not confer ownership of another connection's resources.
 
-### Probe cache exchange
+## Transport and encoding
 
-This section proposes v2 behavior for [the staged rollout](cache-rollout.md).
-It adds no v1 opcodes. Use the v2 line codec and handshake above. Negotiate
+Validate the private runtime directory, connect, then verify the peer UID
+before sending the greeting. The daemon verifies each accepted peer before
+reading or writing. Close on mismatch. Apply admission limits before
+allocating a handler. The following are proposed starting bounds for v2.
+
+| Resource | Limit and behavior |
+|---|---|
+| Connections | 256 total across both versions, including handshakes and relays. Close excess connections immediately. |
+| Relays | 128 within that total. Reject new registrations when full. Keep existing subscribers. |
+| Greeting | 2 s from accept through the reply |
+| Control | 5 s from first byte through completion of each request frame, 5 s maximum per complete response write. Close idle control streams after 5 s. |
+| Relay | Heartbeat after 60 s of silence. Limit each write to 5 s. Clients allow idle intervals and reconnect on EOF, malformed frames or missed heartbeats (two intervals plus write allowance). |
+| Frame | 16 KiB including LF, at most 64 fields, checked before unbounded allocation or decoding |
+
+Client deadlines include connect, greeting, fallback, queueing, computation
+and reading the last reply byte. Recompute remaining time after each partial
+transfer. A trickle of bytes cannot reset the deadline. Apply bounded
+admission to actor work too. Return `ERR code=busy` on a negotiated v2
+connection if full. Preserve capacity for history and foreground operations
+when optional workers are busy. An idle control close is normal. Reconnect
+on demand and invalidate any connection-bound grants. Suspend the control
+idle timer while a bounded lease is outstanding, never its expiry timer.
+
+After the greeting, a frame has an uppercase ASCII opcode matching
+`[A-Z][A-Z0-9_]*`, then zero or more `key=value` fields separated by one
+ASCII space, then LF. Keys match `[a-z][a-z0-9_.]*`. No duplicate keys,
+blank lines, trailing spaces, literal CR or embedded LF. Values may be
+empty where allowed. Split fields before decoding values. Emit bytes in
+`A-Z a-z 0-9 - . _ ~ / : @ + ,` literally and all others as uppercase
+`%XX`. Accept either hex case on input. Decode once. Reject bad escapes
+and raw bytes outside the literal set. For example, `/a%20b/%FF%25`
+represents a space, a non-UTF-8 byte and a literal percent sign.
+
+- Unix paths are absolute bytes without NUL. Preserve their bytes through
+  lookup and comparison. Never use lossy UTF-8 conversion to form a key.
+  Text fields require UTF-8. Validate decoded data before use or display.
+- Integers are unsigned decimal u64 unless specified. Reject overflow.
+  Durations are milliseconds, timestamps signed i64 Unix milliseconds,
+  booleans `true` or `false`. IDs match `[A-Za-z0-9_.-]{1,64}`. Capability
+  names match `[a-z][a-z0-9_.-]*`. Lists contain distinct comma-separated
+  names. An empty list is allowed.
+- Validate the whole frame before dispatch. Ignore well-formed unknown
+  optional keys and capabilities. Unknown result states cannot imply success.
+  Unknown decorative enum values hide that decoration only.
+- Missing LF, oversize frames and broken reply framing close the stream.
+  A complete invalid request returns `ERR code=malformed`. Unknown or
+  unadvertised operations return `ERR code=unsupported`. Other codes are
+  `version`, `busy`, `too_large`, `unavailable` and `internal`. Optional
+  `msg` is diagnostic text only. Treat unknown errors as failure. Never
+  dispatch from diagnostic text or include command contents in diagnostics.
+  If a valid result cannot fit, send `ERR code=too_large` before emitting
+  any part of it. A malformed or unexpected reply invalidates the stream.
+
+## Git requests
+
+Base v2 includes `VERSION`, `QUIT`, `PROMPT` and `STATUS`. For example,
+a foreground request after a command can return the branch while a scan
+continues. A later redraw can obtain counts.
+
+```text
+PROMPT path=/src/app wait_ms=100 after_cmd=true
+GIT state=branch repo_name=app branch=main detached=false barrier=true
+PROMPT path=/src/app wait_ms=0 after_cmd=false
+GIT state=fresh repo_name=app branch=main detached=false rev=r7:12 age_ms=3 staged=0 modified=1 untracked=0 conflicted=0 ahead=0 behind=0 stashed=0
+```
+
+`PROMPT` requires all three fields. Keep the existing [prompt wait
+policy](../src/daemon/mod.rs) and [actor ordering](../src/daemon/state.rs).
+Clamp the requested scan wait to 1,000 ms. Start its clock at handler entry.
+Zero permits discovery, metadata validation and scheduling with no scan
+wait. The client's independent transport allowance still bounds the lookup.
+Standalone `STATUS path=<path>` may compute on a miss within its own
+deadline. It returns `GIT` with `fresh` or `none`, or an error. Never
+fall through to standalone computation on a v2 prompt timeout.
+
+| `GIT state` | Required payload and meaning |
+|---|---|
+| `fresh` | Full record valid at the actor's decision under the observed inputs and freshness policy. |
+| `recent` | Full record within the allowed fallback age while refreshing. Keep this classification through rendering. |
+| `branch` | Require `repo_name`, `branch` and `detached`. Omit counts, revision and age. |
+| `none` | No worktree. No repository fields. Distinguish lookup failure with `ERR code=unavailable`. |
+
+A full record requires the fields in the second reply. Counts use u32.
+`repo_name` and `branch` are display data. Optional `op` uses the existing
+`rebasing`, `merging`, `cherry` and `bisect` tokens. `age_ms` measures
+elapsed time from scan start. `rev` has the form `<id>:<u64>` for worktree
+incarnation and generation, scoped to the daemon instance. Allocate a new
+incarnation on eviction and recreation. Never reuse a revision for a
+different published result. Advance the invalidation generation even on a
+miss. Reject old completions even when the new branch has the same name.
+Recheck a fallback after any wait. Never serve a known invalidated result.
+
+`after_cmd=true` establishes a barrier for that worktree when the actor
+processes the request. Counts must come from a scan started after the
+barrier. If unavailable, return branch only or an error. A later empty Enter
+must not revive pre-command counts. On a lost reply retain the need for a
+barrier until the actor confirms it. A local branch fallback cannot confirm
+it. The shell must retain this pending flag across one-shot CLI invocations.
+Reasserting it may cost a scan.
+
+A branch-only answer must be eligible for repaint even if the next counts
+equal the last full record. On any client timeout, omit counts. Only the
+current shell session, cycle and request may install a response.
+
+For a post-command request on a worktree, require `barrier=true` on a
+successful `GIT` reply, including a branch-only reply. Send it only after
+actor acceptance. If the actor cannot confirm in time, return an error.
+Omit `barrier` on all other replies. For `state=none` there is no worktree
+to invalidate. Test propagation of
+the acknowledgement through the shell handoff before relying on it.
+
+A v1 fallback uses the [existing compatibility path](../src/daemon/client.rs).
+Preserve `RECENT` and legacy `STALE` as cached results. If an older operation
+cannot express a required barrier, omit its counts. The v2 guarantee must
+never be inferred from a successful legacy `STATUS`.
+
+## Subscriptions and lifecycle
+
+### Live Git updates
+
+The optional `live` capability serves the shell's Git view. Keep the v1
+general-purpose event stream for existing consumers. A v2 live subscription
+takes an absolute shell directory and a scope. `cwd` selects the containing
+worktree and registers interest even outside a repository so a later
+`git init` can be detected. `all` also receives changes from other watched
+worktrees. A directory change replaces the subscription. The following
+example shows a request, registration reply and three daemon frames.
+
+```text
+SUBSCRIBE path=/src/app/sub scope=cwd
+SUBSCRIBED seq=0
+EVENT seq=1 type=git path=/src/app rev=r7:13
+EVENT seq=2 type=resync reason=overflow
+PING seq=2
+```
+
+1. Register with the actor before replying. Write the reply before any
+   events, retaining events queued meanwhile. The client must preserve
+   frames read alongside the reply. Immediately request `PROMPT` over a
+   control stream with the same daemon instance. Check this on every control
+   reconnect. If instances disagree, discard the pair and reconnect with
+   bounded backoff.
+2. Each subscription starts at zero. Number events at delivery after
+   filtering and coalescing. Increment by one for each event, including
+   resync. A heartbeat repeats the last number. Close before wraparound.
+   There is no replay or `since` parameter. Sequence numbers detect gaps
+   within a stream. They cannot detect a change dropped before numbering.
+3. Bound each relay to 32 pending hints. On overflow replace pending hints
+   with one pending resync and wake the writer. Coalesce further changes
+   into it until the writer takes it. Taking the marker and clearing the
+   flag must be atomic with respect to producers. A change during the
+   write queues new work. Send the marker even if no further change occurs.
+   On failed or stalled delivery close the stream. A watcher failure or
+   lost watch coverage also forces revalidation of affected worktrees.
+4. On a gap, resync, unknown event type or heartbeat mismatch, discard
+   local assumptions and request current state. On disconnect resubscribe
+   and read again. Never apply events as count deltas. A heartbeat still
+   triggers a bounded check for edits beyond watch coverage. No last event
+   or shutdown notice is required for recovery.
+5. Coalesce refreshes with a pending bit per current view. A change during
+   a read or deferred redraw schedules a trailing read. Clear the bit when
+   starting a read, never unconditionally on completion. Failed reads retain
+   pending work with bounded backoff. Suppress duplicate revisions only
+   for a complete matching view of the same instance and worktree. Preserve
+   input, PS2, collapse and cycle guards. A resync bypasses revision
+   suppression. Discard superseded replies and events from a previous
+   subscription.
+
+### History
+
+With `history`, accept the following fields from the [v1 event
+model](../src/daemon/proto.rs) using v2 escaping. Brackets mark optional
+fields. The client generates the command ID once.
+
+```text
+CMD_START id=<id> session=<id> host=<text> cwd=<path> started_at=<ms> cmd=<text>
+ACK id=<id>
+CMD_END id=<id> finished_at=<ms> duration_ms=<u64> exit=<i32> [output_bytes=<i64>] [output_truncated=<bool>]
+ACK id=<id>
+```
+
+Each successful request receives its own ACK. A matching ACK requires a
+committed write, including a committed pending end when the start has yet
+to arrive. Preserve duplicate and end-before-start handling. A lost ACK
+leaves the outcome unknown. Replay the same event with the same ID.
+On v1 use only the existing `_DURABLE` wire opcodes.
+
+Check the entire encoded line before sending. If too large, unavailable,
+unacknowledged or unsupported, use the existing [spool](../src/daemon/spool.rs)
+when enabled and representable. Never truncate a command or change its ID.
+Keep the spool's own codec, 16 MiB record limit, capacity and matching-end
+reservation rules. Validate lossless representation before spooling. A path
+that v1 cannot represent needs a separate storage migration before claiming
+replay support. If neither path succeeds, report delivery failure. A local
+spool write is distinct from a daemon ACK.
+
+### Diagnostics and shutdown
+
+`VERSION` returns the greeting fields under the `VERSION` opcode.
+`QUIT` closes without a reply. With `shutdown`, an explicit
+`SHUTDOWN` requests a drain. Stop admission, reply `SHUTDOWN accepted=true`
+and close relays. The reply confirms acceptance only. Complete accepted
+writes within the shutdown budget, never ACK an uncommitted write, and
+revoke outstanding grants. Preserve [ownership checks](../src/daemon/lifecycle.rs)
+through socket cleanup. A replacement must acquire ownership before serving.
+No client may infer exit from a disconnected stream alone.
+
+A prompt, diagnostic, build mismatch or negotiation failure must never
+send shutdown, signal a PID or unlink a socket. Keep explicit stop/start
+available during upgrades. Check database compatibility before migration,
+refuse unknown newer schemas and surface the reason independently of wire
+negotiation. Wire compatibility does not imply storage compatibility.
+
+## Probe cache exchange
+
+This optional extension belongs to the [staged rollout](cache-rollout.md).
+Do not advertise it with the base protocol. Git stays on the dedicated
+request above. Before enabling a namespace, specify its typed payload,
+identity inputs, ownership transition and refresh trigger. A live Git
+subscription alone cannot convey probe updates. An owner must provide
+a bounded way to refresh waiting views even after the last change.
+Use the v2 line codec and handshake above. Require
 `snapshot` for reads, `lease` for caller work, `refresh` for daemon work and
 `invalidate` for clear. Require `probe.v1` for the record format below.
 A peer without the required capability cannot activate that namespace.
@@ -203,6 +345,12 @@ environment contents or unfiltered diagnostics. The actor can derive keys
 for fixed probes from trusted local context and typed inputs. Requests that
 require caller credentials use a lease instead.
 
+A snapshot reply is the only multi-line response. Send the header,
+exactly `n` body lines, then a line containing only `END`. Take all records
+at one actor decision and serialize that immutable view. A partial reply
+cannot be resumed. Use the daemon instance from the greeting and a
+non-reused incarnation and generation per identity for `gen`.
+
 A snapshot body line is `PROBE ref=<ref> gen=<g> state=<state>`. Use
 `state=fresh` or `state=stale` only with a complete typed value. Add
 `age_ms` and `value` for fresh hits and eligible stale weather or location
@@ -223,8 +371,9 @@ failure. Serialize exchanges on each control connection.
 | `superseded` or `expired` on completion | Discard the result. A rejected completion cannot update retry state. |
 
 Tokens bind a unique grant to the connection, daemon incarnation, epoch,
-identity, schema and generation. The daemon measures age from grant or worker
-dispatch on its suspend-aware clock. No client timestamp can renew a TTL.
+identity, schema and generation. Allow at most four leases on one control
+connection. The daemon measures age from grant or worker dispatch on its
+suspend-aware clock. No client timestamp can renew a TTL.
 Clamp the requested budget to the server limit. The caller independently
 enforces its remaining end-to-end deadline. Disconnect, expiry, clear or
 eviction revokes the grant. The actor validates the binding and deadline
@@ -239,13 +388,14 @@ The next snapshot must be a miss unless a newer grant has published.
 A client that loses the completion reply reads a snapshot before requesting
 more work. It never assumes that the previous command failed to run.
 
-#### Size and compatibility gates
+### Size and compatibility gates
 
 Keep one line per record. Allow up to 4 KiB decoded per inline value and
 16 KiB per encoded line including newline. Worst-case percent encoding of
-4 KiB uses 12 KiB. Check the complete line including metadata. Admit at
-most 16 references and 64 KiB decoded per snapshot. Limit the full encoded
-reply to 288 KiB (18 lines) and apply a single deadline through `END`.
+4 KiB uses 12 KiB. Check the complete line including metadata. Admit between
+1 and 16 distinct identities and at most 64 KiB of decoded values per
+snapshot. Limit the full encoded reply to 288 KiB (18 lines) and apply a
+single deadline through `END`.
 Check counts before allocation. If the value exceeds either cap, the lease holder
 sends `FAIL reason=too_large` with its token instead of the value. A daemon
 worker records the same outcome locally. An overlong wire line is a framing violation.
@@ -262,66 +412,27 @@ worst-case escaping and one-byte overflow. Test competing grants, lost
 acknowledgements, stale tokens after clear and restart, cross-connection
 replay, suspend during work and v1 peers that never receive v2 requests.
 
-### Subscriptions and lifecycle
+## Verification and rollout
 
-`SUBSCRIBE cwd=<bytes> shell_cwd=<bytes> topics=<list> since=<seq>` answers
-`SUBSCRIBE ok=true seq=<current>` and enters relay mode, which remains terminal for
-the connection; a client that also needs requests holds a second connection. Relay
-lines are `EVENT seq=<n> type=<topic> [cwd=] [id=] [gen=]`, `PING ts=<ms> seq=<n>`,
-and `EVENT seq=<n> type=resync reason=overflow|retire|restart`. Sequence numbers
-are per subscription and contiguous; a gap or a resync means invalidate everything
-and request a snapshot. The actor reserves one mailbox slot so an overflow always
-delivers the resync marker instead of dropping silently.
+These are acceptance criteria for future implementation. Run the relevant
+[TLA+ models](../tests/tla/README.md) first, require a counterexample with
+each guard removed, then reproduce it in a failing Rust or PTY regression
+before changing production behavior. Test the codec directly for byte-level
+properties outside the models.
 
-`CMD_START` and `CMD_END` keep their fields. The sender caps `cmd` at 8 KiB of
-encoded bytes and sets `cmd_truncated=true` when it does; `session` is the shared
-session identity. Idempotency rules are unchanged.
+| Gate | Required evidence |
+|---|---|
+| Bootstrap | Real 0.11.0 client against dual daemon and dual client against 0.11.0. Verify exact bytes, single bounded reconnect, v1 limits and no shutdown on error. Alternate Nix and Cargo builds, including equal versions with different IDs. |
+| Codec and admission | Golden frames and round trips for escaped bytes, invalid UTF-8 paths, NUL rejection in paths, empty values and numeric bounds. Reject duplicate keys, bad escapes, oversized and unterminated lines. Exercise slow partial frames, full connection and relay quotas, idle reuse and wrong UID. |
+| Git freshness | Model command, empty Enter, invalidation during wait, late scan, eviction, restart and lost reply. Compare the first count-bearing reply to Git in primary and linked worktrees, including an in-place ref rewrite with delayed watcher delivery. |
+| Live recovery | Fill the queue, drop the final change and stop all producers. With a progressing writer and reader the display must converge. Repeat with changes during resync and initial read, blocked writer, disconnect, reused sequence numbers and a daemon restart between the two greetings. |
+| History | Lose the ACK after commit, reverse start and end, replay duplicates, fill the spool and exercise the reserved end. Test a command over the wire limit that fits the spool. Verify byte-for-byte recovery and no premature ACK during shutdown. |
+| Optional probes | Independently meet the [cache rollout gates](cache-rollout.md#release-gates) before advertising capabilities or switching owners. |
 
-`VERSION` answers `VERSION binary=<semver> build=<id> proto=<n> min_proto=<n>
-schema=<n> caps=<list>`.
-
-`SHUTDOWN drain=<bool>` answers `SHUTDOWN ok=true` and the daemon exits after
-draining, sending `resync reason=restart` to subscribers. `QUIT` closes the
-connection.
-
-`ERR code=<token> msg=<bytes>` is the only error shape. Codes are stable tokens:
-`version`, `unsupported`, `malformed`, `toolong`, `busy`, `unavailable`,
-`internal`. New codes are additive; clients treat unknown codes as `internal`.
-
-## Upgrade mechanisms
-
-1. **Negotiated version range and capabilities**, so additive changes need no bump.
-2. **Daemon supports N and N-1; client speaks N**, so a mixed pair always has a
-   common version during the window.
-3. **Retire on newer client**, so the window closes on first contact without a
-   filesystem watch or a manual restart, and works with Nix store paths where the
-   old binary remains present.
-4. **Additive-only evolution with deprecation**: optional fields with defaults, one
-   major version of deprecation, removals only at a major bump, unknown tokens
-   decoded to unknown.
-5. **Schema**: `meta.schema_version` becomes an integer; the daemon refuses to open a
-   newer schema with a doctor-visible finding and never runs a migration on a version
-   it does not know; migrations are forward-only, idempotent, and tested from a
-   fixture of every prior version.
-6. **Config**: `schema = <n>` in the TOML file; `chevron configure` migrates; an
-   unknown newer schema is refused with a message rather than guessed.
-7. **Shell contract**: the generated init script carries the protocol version it was
-   generated for, and doctor reports a pasted snippet whose version no longer matches
-   the binary.
-8. **Executable specification**: golden vectors for every version under a
-   `tests/protocol/` tree; property tests over encode and decode for arbitrary byte
-   strings, including NUL, newline, percent and invalid UTF-8; a CI job that builds
-   the previous release tag and runs old client against new daemon and new client
-   against old daemon; a `chevron daemon probe` subcommand that prints the
-   negotiated version and capabilities for humans.
-
-## Alignment with the architecture direction
-
-A resident client per shell, as decided in [architecture.md](architecture.md), pays
-the handshake once per shell lifetime, holds one control connection and one relay
-connection, and lets the daemon tie leases and subscriptions to the session so a dead
-client cleans up on disconnect. A split into a thin `chevron` client and a fat
-`chevrond` keeps working because both carry the same version and build identifier in
-`HELLO`. Keyed ASCII lines and stable error codes remove every heuristic the shell or
-client would otherwise apply to daemon output, which is the same property the cache
-design demands of the prompt frame.
+Ship the dual listener before preferring v2 clients. Test both directions
+on macOS and Linux, including rollback. Keep the v1 codec and its tests
+until a separate compatibility decision. Compare p50/p95/p99 and count
+availability under cold, warm and shared-daemon workloads with the
+[prompt benchmark](../README.md#prompt-benchmarks). Run the
+[stress harness](stress-harness.md) before changing defaults. Enabling live
+redraw or migrating ownership requires its own release decision.

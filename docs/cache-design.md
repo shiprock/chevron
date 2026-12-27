@@ -140,7 +140,7 @@ request, removing that startup fork as well.
 
 The transport is a resident client per shell, decided on 2026-09-17 and recorded in
 [architecture.md](architecture.md). Init starts one client process for the shell; it
-holds the control and relay connections to the daemon, performs the `HELLO` once, and
+manages control and relay connections, performs `HELLO` once per connection, and
 exchanges frames with the shell over a persistent pipe. Where this section says
 worker, read the client's handling of one cycle request: superseding is a message
 carrying the new cycle token, not a process to reap, and the client abandons the old
@@ -165,19 +165,21 @@ or shown as unknown; it is never borrowed from a previous complete prompt. Updat
 probe data is composed with the captured current-cycle context and accepted token.
 Do not duplicate the Rust renderer in shell code.
 
-This split changes the daemon protocol. The current protocol has one status request,
-whose miss path computes in the handler, and the client falls back to an inline
-libgit2 walk after a short socket timeout. The foreground therefore uses one
-`SNAPSHOT` request that returns every cached typed probe for the cycle in a single
-round trip, each as a hit, an explicit miss or busy, and never computes; the
-asynchronous refresh uses `LEASE` and `PUT`, defined under daemon-owned probe caches.
-Both arrive under protocol version 2, whose negotiation, capability and retirement
-rules are specified in [protocol.md](protocol.md). A new client that reaches an old
-daemon, or times out on the socket, renders the Git segment as unknown in the foreground and triggers the
-existing stop and auto-spawn paths off the critical path. Inline compute is not a
-foreground fallback for the resident client. The synchronous compatibility
-path for shells without a resident client is defined in the
-[execution matrix](cache-rollout.md#who-executes-a-command).
+Separate [Git requests](protocol.md#git-requests) from the optional
+[probe exchange](protocol.md#probe-cache-exchange). Today's prompt uses
+`PROMPT_STATUS_WAIT` with a scan budget and a command boundary. The v2
+`PROMPT` preserves those semantics. A resident client that cannot afford a
+foreground Git lookup omits counts and requests bounded validation in the
+background. A zero wait still permits worktree discovery and metadata reads.
+Never substitute an unvalidated pre-command result.
+
+For eligible non-Git probes the proposed `SNAPSHOT` reads cached values in
+one round trip. It never schedules work. Separate requests admit refreshes.
+Follow [protocol negotiation](protocol.md#compatibility-and-connection-state)
+on mixed installations. Use only supported operations, leave a running daemon
+alone and follow the [execution matrix](cache-rollout.md#who-executes-a-command)
+when a feature is unavailable. A resident client never falls back to an inline
+foreground Git scan.
 
 Before implementing this split, benchmark a release-build probe-free render including
 process launch, config loading, cache-only reads, formatting and shell installation.
@@ -449,16 +451,13 @@ signal, and then the PID comes from `F_GETLK` on the lock inside the validated
 directory, which the kernel reports and only our UID can hold. The pidfile is removed;
 no code path reads a PID from a file.
 
-The current listener's inline computation on actor timeout or send failure is removed.
-Handlers never compute without an actor-issued lease. A missed reply deadline returns
-an explicit unavailable/busy response within the caller budget; it cannot start another
-Git walk. The daemon client currently performs the costlier inline fallback: after a
-short per-syscall socket timeout it runs a full libgit2 walk inside the prompt process.
-The foreground cache-only request removes that fallback and renders the segment as
-unknown; the asynchronous refresh is the only path that may wait for or trigger
-compute. A deliberately daemon-disabled mode uses its own bounded render worker;
-neither actor timeout nor socket timeout is a switch into that mode. Bound repository
-discovery as well as status computation, outside the actor thread.
+The shipped prompt path already falls back to branch-only output when a
+daemon reply misses its deadline. Keep that boundary. A v2 prompt may
+schedule a bounded actor refresh. A missed deadline cannot start a second
+Git walk. Standalone status can still compute on a miss. In the later actor
+ownership stage, coordinate those scans through actor-issued tokens too.
+Bound discovery and scanning outside the actor thread. Explicit daemon-disabled
+mode remains separate from a timeout.
 
 Removing the fallbacks makes actor liveness a daemon-level requirement. Today the
 lifecycle spawns the state actor and discards its join handle, so a panicked actor
@@ -549,7 +548,7 @@ Implementation ships in independently gated Beads slices:
 | Slice | Scope and gate |
 |---|---|
 | Immediate kill switch — ships first and alone (implemented in #26, merged 2026-09-21) | Stop precmd cache-file reads and binary writes; emit a no-op instant snippet; safely unlink the known legacy entry on first execution. Prove poisoned bytes are not rendered/executed, deletion is narrow/idempotent, and existing Zsh regressions pass. No storage framework or v2 presentation work in this change. User-visible consequence for release notes: `CHEVRON_ASYNC=1` renders synchronously on every cycle until the composition slice lands; live-event refreshes keep working because they never used the cache file. |
-| Socket trust boundary — ships second, also alone | Peer-credential checks in client and daemon; the protocol version 2 handshake with negotiation and retirement from [protocol.md](protocol.md); runtime root created and validated with the shared primitive; POSIX record lock on a lifetime descriptor; `SHUTDOWN` and `VERSION` replace the pidfile, with `F_GETLK` as the hung-daemon fallback; history database, spool and log move to the state root with a one-time verified copy. Gate: negative peer tests through an injected credential source plus a two-user manual check on macOS and Linux; a hostile pidfile and a precreated directory are both proven inert; history survives a simulated logout. |
+| Socket trust boundary — ships second, also alone | Peer-credential checks in client and daemon; the dual-version handshake with explicit fallback from [protocol.md](protocol.md); runtime root created and validated with the shared primitive; POSIX record lock on a lifetime descriptor; `SHUTDOWN` and `VERSION` replace the pidfile, with `F_GETLK` as the hung-daemon fallback; history database, spool and log move to the state root with a one-time verified copy. Gate: negative peer tests through an injected credential source plus a two-user manual check on macOS and Linux; a hostile pidfile and a precreated directory are both proven inert; history survives a simulated logout. |
 | Measurement prerequisite | Benchmark probe-free composition end to end as above and select its budget before implementing the v2 split. Record distributions and configurations, not a single best-case timing. Also time raw process launch of `stty -g` and `chevron version` against a daemon round trip to confirm the resident-client decision; if spawns prove cheap, fork consolidation is the recorded fallback. |
 | Shell harness prerequisite | Add Bash and Fish PTY fixtures with hermetic startup, screen assertions, input/interrupt/resize support and Linux/macOS CI execution. Bash must exercise promptvars on/off; Fish must exercise startup and Enter/cancel behavior. This gates corresponding shell behavior changes and cross-shell acceptance claims. |
 | Session ownership and sync composition | Depends on measurements, relevant PTY harnesses and the `SNAPSHOT` request; implement the resident client with its pipe transport, lifecycle and bounded restart, the init-minted session identity, current-context foreground composition, slow-probe refresh, bounded framing, generation-aware event handling and over-budget fallback. Moving the terminal query dance into the client is a separate slice gated on the PTY harness. Preserve lifecycle and literal-rendering regressions. |
