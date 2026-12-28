@@ -1,16 +1,17 @@
 # chevrond wire protocol
 
-**Design proposal.** Chevron 0.11.0 ships [v1](../src/daemon/proto.rs).
-This document proposes v2. It changes neither the installed daemon nor the
-[history spool](../src/daemon/spool.rs). Track implementation under
-`beads_plx-rzh`. Keep live redraw opt-in during rollout.
+**Implementation on master.** Chevron 0.11.0 speaks [V1](../src/daemon/proto.rs).
+The dual listener adds [V2 JSON Lines](../src/daemon/proto/v2.rs) for control
+requests. The CLI prefers V2 for Git, command history and daemon version.
+Subscriptions, doctor and the ownership-checked stop client still use V1.
+The [spool](../src/daemon/spool.rs) is unchanged. Proposed live updates,
+stronger freshness guarantees and probe caching remain under `beads_plx-rzh`.
 
 ## Scope and rationale
 
-Keep Unix stream sockets, bounded text frames and ordered exchanges. The first
-v2 implementation should let different installations coexist, preserve Git
-freshness and recover from a missed notification. It must work with today's
-short-lived CLI. A resident client can reuse the same connection later.
+Both versions use Unix stream sockets, bounded frames and ordered
+exchanges. A control connection can serve multiple requests. Today's
+short-lived CLI opens one connection per operation.
 
 | Decision | Failure it prevents |
 |---|---|
@@ -24,13 +25,12 @@ migration and generic probe cache are independent decisions. None is required
 to roll out the base protocol. Measure CLI launch, socket setup, repository
 validation and scan latency separately before optimizing the wire.
 
-## JSON Lines experiment
+## JSON Lines decision
 
-**Recommendation for review.** Prefer compact JSON Lines for v2 application
-frames if the same tradeoff holds on Linux. Keep the numeric greeting, v1
-connections and spool as they are. The keyed examples below remain the
-comparison design. No v2 codec has shipped. A listener must select one
-encoding for a version before dispatch, without guessing from the payload.
+V2 uses compact JSON Lines. A single codec supports typed fields, nested
+extensions, readable Unicode and standard JSON tooling. The only positional
+request on a V2 stream is the greeting. The keyed alternative below remains
+a benchmark baseline.
 
 The [test-only spike](../src/daemon/proto/wire_spike.rs) uses the same
 owned Rust messages with a handwritten keyed codec and Serde's internally
@@ -43,7 +43,7 @@ PROMPT path=/Users/dev/src/chevron wait_ms=300 after_cmd=false
 {"op":"PROMPT","path":"/Users/dev/src/chevron","wait_ms":300,"after_cmd":false}
 ```
 
-### Results on Apple M5 Max
+### Original spike on Apple M5 Max, before strict validation
 
 Medians of 25 release runs on macOS 27.2.1, Rust 1.95.0 and serde_json
 1.0.157. Sizes include LF. Timing columns show elapsed nanoseconds per
@@ -79,22 +79,24 @@ Its p99 won only 15 pairs. Across runs p99 ranged from about 14 to 175 µs.
 Treat the tail as inconclusive. The small median cost buys typed decoding
 and readable Unicode. These synthetic samples cannot predict prompt latency.
 
-### Adoption requirements
+### Strict decoder measurements
 
-- Keep the 16 KiB encoded frame limit. JSON encodes an ESC byte as
-  `\u001b`. A 4 KiB command of ESC bytes fits keyed text and exceeds
-  the JSON limit. A 6 KiB command of repeated `界` does the opposite.
-  Check final sizes, spool complete oversized history and re-evaluate
-  [probe size bounds](#size-and-compatibility-gates) before adoption.
-- Use a JSON string for UTF-8 paths and a tagged object such as
-  `{"pct":"/work/%FF"}` for other bytes. A literal `"/work/%FF"` is a
-  different path. Keep the codec inside Rust so shell callbacks need no
-  JSON parser.
-- Both prototypes reject the tested malformed fields and duplicate known keys.
-  Before adoption enforce the full field and nesting limits, reject duplicate
-  unknown keys, check numeric ranges and define byte payloads for probes.
-  Repeat on Linux with those checks enabled. Verify mixed versions and
-  shell handoff separately.
+Ten paired release runs per platform with the same fixture and socket
+method as the original spike. Linux ran in a local ARM64 container on
+the same Mac. Figures are microseconds. The final column is the median
+of the ten within-run p50 differences.
+
+| Platform | Codec | p50 | p95 | p99 | Paired p50 increase |
+|---|---|---:|---:|---:|---:|
+| macOS ARM64, Rust 1.95.0 | Keyed | 8.229 | 11.041 | 14.562 |  |
+| macOS ARM64, Rust 1.95.0 | JSON Lines | 9.666 | 13.312 | 16.875 | +1.396 |
+| Linux ARM64, Rust 1.98.1 | Keyed | 14.646 | 18.979 | 23.938 |  |
+| Linux ARM64, Rust 1.98.1 | JSON Lines | 15.167 | 19.667 | 26.125 | +0.479 |
+
+The spike uses the production JSON validation and byte-path codec with
+fixed synthetic message shapes. These timings exclude request ID generation,
+service logging and the production envelope. The keyed baseline lacks the
+additional extension checks. The figures describe the codec tradeoff only.
 
 Run one sample with the correctness checks, then repeat the timing test
 with the same release binary for paired comparisons.
@@ -114,7 +116,7 @@ directions alternate unless specified.
 
 ```text
 HELLO 2
-HELLO proto=2 binary=0.12.0 build=69bc1aa65cd8 schema=2 instance=d1 caps=live,history,shutdown
+{"op":"HELLO","request_id":"01HW4ZAA000000000000000001","proto":2,"binary":"0.11.0","build":"example","schema":"2","instance":"01HW4ZAA000000000000000000","caps":["history","shutdown"]}
 ```
 
 The response above is illustrative. The daemon chooses exactly the requested
@@ -143,77 +145,66 @@ HELLO 1
 HELLO 1
 ```
 
-A v2-capable listener rejects unknown numeric versions with
-`ERR code=version supported=1,2` and closes. An explicit version rejection
-listing a supported lower version also permits one fresh attempt. Never
-infer v1 from timeout, EOF, a malformed greeting, a peer mismatch, overload
-or another error. Never retry an application request by downgrading.
-Keep both attempts inside the caller's original deadline. The client
-must implement the selected codec. Never send an unrepresentable path or a
-v2-only operation via v1. Re-negotiate on every new connection.
+The listener retains the legacy rejection for unknown numeric versions.
+Only the exact rejection above permits a single V1 retry on a new socket.
+Timeout, EOF, a malformed greeting, peer mismatch or any application error
+ends the exchange. Both attempts share the original deadline. Never downgrade
+a non-UTF-8 Git path. Re-negotiate on every new connection.
 
-In v2 the stream enters control mode after the greeting. Send one request
-at a time, read the complete response, then reuse or close the stream.
-A successful subscription permanently switches that stream to relay mode.
-A second greeting is a protocol error. A client that abandons a request
-closes the socket so a late response cannot satisfy the next request.
-Control and relay streams may disconnect independently. The shell session
-ID does not confer ownership of another connection's resources.
+In V2 send one request, read its reply, then reuse or close the stream.
+Abandoning a request closes the socket so a late reply cannot satisfy
+another request. Subscribers use a separate V1 connection.
 
 ## Transport and encoding
 
-Validate the private runtime directory, connect, then verify the peer UID
-before sending the greeting. The daemon verifies each accepted peer before
-reading or writing. Close on mismatch. Apply admission limits before
-allocating a handler. The following are proposed starting bounds for v2.
+Both sides check the peer UID. Clients check the private runtime directory.
+The [frame reader](../src/daemon/proto.rs) bounds allocation. The positional
+greeting request retains V1 framing. Every V2 reply, including the greeting,
+and every subsequent request is one UTF-8 JSON object followed by LF.
 
-| Resource | Limit and behavior |
-|---|---|
-| Connections | 256 total across both versions, including handshakes and relays. Close excess connections immediately. |
-| Relays | 128 within that total. Reject new registrations when full. Keep existing subscribers. |
-| Greeting | 2 s from accept through the reply |
-| Control | 5 s from first byte through completion of each request frame, 5 s maximum per complete response write. Close idle control streams after 5 s. |
-| Relay | Heartbeat after 60 s of silence. Limit each write to 5 s. Clients allow idle intervals and reconnect on EOF, malformed frames or missed heartbeats (two intervals plus write allowance). |
-| Frame | 16 KiB including LF, at most 64 fields, checked before unbounded allocation or decoding |
+- The limit is 16 KiB **including LF**. Check the complete serialized size.
+  Missing LF, invalid UTF-8 and oversized frames close the stream. A raw CR
+  or embedded LF is forbidden. Escape control characters in strings.
+- Count up to 64 object members and array elements in total across the
+  frame, with up to four nested containers including the root. Reject
+  duplicate decoded names anywhere, even in unknown extensions. Validate
+  before dispatch. Ignore well-formed unknown optional fields.
+- `op` is the operation. Use strings for text, JSON booleans for flags and
+  arrays for lists. Only integer numbers are accepted. Timestamps are signed
+  i64 Unix milliseconds. Waits are u64 milliseconds. A command duration must
+  also fit SQLite's signed integer. Command and session IDs match
+  `[A-Za-z0-9_.-]{1,64}`.
+- Git paths are absolute Unix bytes without NUL. Use a JSON string for
+  UTF-8. For other bytes use `{"pct":"/work/%FF"}`. In this tagged form
+  emit `A-Z a-z 0-9 - . _ ~ / : @ + ,` literally and percent-encode every
+  other byte. Accept either hex case. The ordinary string `"/work/%FF"`
+  means a literal percent and two letters. History cwd remains UTF-8.
+- Each complete request gets a server-generated ULID in `request_id`,
+  even on error. Client-supplied request IDs have no effect. Use `id`
+  for a durable command across retries. An error reply has `op` equal to
+  `ERR` and a `code` of `malformed`, `unsupported`, `unavailable` or
+  `too_large`. A response too large to encode is replaced before writing.
+  Unexpected responses fail the operation.
+- The client recomputes its remaining budget on partial transfers. The
+  current server uses a five-second socket timeout per I/O operation.
+  Total server deadlines and connection quotas remain future work.
 
-Client deadlines include connect, greeting, fallback, queueing, computation
-and reading the last reply byte. Recompute remaining time after each partial
-transfer. A trickle of bytes cannot reset the deadline. Apply bounded
-admission to actor work too. Return `ERR code=busy` on a negotiated v2
-connection if full. Preserve capacity for history and foreground operations
-when optional workers are busy. An idle control close is normal. Reconnect
-on demand and invalidate any connection-bound grants. Suspend the control
-idle timer while a bounded lease is outstanding, never its expiry timer.
+### Service logs
 
-After the greeting, a frame has an uppercase ASCII opcode matching
-`[A-Z][A-Z0-9_]*`, then zero or more `key=value` fields separated by one
-ASCII space, then LF. Keys match `[a-z][a-z0-9_.]*`. No duplicate keys,
-blank lines, trailing spaces, literal CR or embedded LF. Values may be
-empty where allowed. Split fields before decoding values. Emit bytes in
-`A-Z a-z 0-9 - . _ ~ / : @ + ,` literally and all others as uppercase
-`%XX`. Accept either hex case on input. Decode once. Reject bad escapes
-and raw bytes outside the literal set. For example, `/a%20b/%FF%25`
-represents a space, a non-UTF-8 byte and a literal percent sign.
+[Opt-in logging](../README.md#daemon-request-logs) records V2 metadata as
+one object per exchange. Latency covers dispatch through response write.
+The operation is selected by the daemon, including `INVALID` and `UNKNOWN`.
+The log omits request and reply payloads, paths, IDs from clients, and error
+text. For example
 
-- Unix paths are absolute bytes without NUL. Preserve their bytes through
-  lookup and comparison. Never use lossy UTF-8 conversion to form a key.
-  Text fields require UTF-8. Validate decoded data before use or display.
-- Integers are unsigned decimal u64 unless specified. Reject overflow.
-  Durations are milliseconds, timestamps signed i64 Unix milliseconds,
-  booleans `true` or `false`. IDs match `[A-Za-z0-9_.-]{1,64}`. Capability
-  names match `[a-z][a-z0-9_.-]*`. Lists contain distinct comma-separated
-  names. An empty list is allowed.
-- Validate the whole frame before dispatch. Ignore well-formed unknown
-  optional keys and capabilities. Unknown result states cannot imply success.
-  Unknown decorative enum values hide that decoration only.
-- Missing LF, oversize frames and broken reply framing close the stream.
-  A complete invalid request returns `ERR code=malformed`. Unknown or
-  unadvertised operations return `ERR code=unsupported`. Other codes are
-  `version`, `busy`, `too_large`, `unavailable` and `internal`. Optional
-  `msg` is diagnostic text only. Treat unknown errors as failure. Never
-  dispatch from diagnostic text or include command contents in diagnostics.
-  If a valid result cannot fit, send `ERR code=too_large` before emitting
-  any part of it. A malformed or unexpected reply invalidates the stream.
+```json
+{"timestamp_ms":1760000000000,"request_id":"01HW4ZAA000000000000000001","op":"HELLO","outcome":"ok","latency_us":37}
+```
+
+The writer checks the directory and opened file, refuses symlinks and
+multiple hard links, and creates files with mode 0600. The queue holds
+256 records. Full queues, shutdown, the 4 MiB cap and filesystem failures
+can lose diagnostics. A record is never proof of a history commit.
 
 ## Git requests
 
@@ -222,10 +213,10 @@ a foreground request after a command can return the branch while a scan
 continues. A later redraw can obtain counts.
 
 ```text
-PROMPT path=/src/app wait_ms=100 after_cmd=true
-GIT state=branch repo_name=app branch=main detached=false barrier=true
-PROMPT path=/src/app wait_ms=0 after_cmd=false
-GIT state=fresh repo_name=app branch=main detached=false rev=r7:12 age_ms=3 staged=0 modified=1 untracked=0 conflicted=0 ahead=0 behind=0 stashed=0
+{"op":"PROMPT","path":"/src/app","wait_ms":100,"after_cmd":true}
+{"op":"GIT","request_id":"01HW4ZAA000000000000000002","state":"branch","repo_name":"app","branch":"main","detached":false}
+{"op":"PROMPT","path":"/src/app","wait_ms":0,"after_cmd":false}
+{"op":"GIT","request_id":"01HW4ZAA000000000000000003","state":"fresh","repo_name":"app","branch":"main","detached":false,"staged":0,"modified":1,"untracked":0,"conflicted":0,"ahead":0,"behind":0,"stashed":0}
 ```
 
 `PROMPT` requires all three fields. Keep the existing [prompt wait
@@ -233,20 +224,24 @@ policy](../src/daemon/mod.rs) and [actor ordering](../src/daemon/state.rs).
 Clamp the requested scan wait to 1,000 ms. Start its clock at handler entry.
 Zero permits discovery, metadata validation and scheduling with no scan
 wait. The client's independent transport allowance still bounds the lookup.
-Standalone `STATUS path=<path>` may compute on a miss within its own
-deadline. It returns `GIT` with `fresh` or `none`, or an error. Never
+Standalone `{"op":"STATUS","path":"/src/app"}` may compute on a miss within its own
+deadline. It can also return `branch` when no stable snapshot is available. Never
 fall through to standalone computation on a v2 prompt timeout.
 
 | `GIT state` | Required payload and meaning |
 |---|---|
 | `fresh` | Full record valid at the actor's decision under the observed inputs and freshness policy. |
-| `recent` | Full record within the allowed fallback age while refreshing. Keep this classification through rendering. |
+| `recent` | Full record within the allowed fallback age while refreshing. The prompt renders its counts. |
 | `branch` | Require `repo_name`, `branch` and `detached`. Omit counts, revision and age. |
-| `none` | No worktree. No repository fields. Distinguish lookup failure with `ERR code=unavailable`. |
+| `none` | No worktree. No repository fields. Discovery failures also use this state. |
 
 A full record requires the fields in the second reply. Counts use u32.
-`repo_name` and `branch` are display data. Optional `op` uses the existing
-`rebasing`, `merging`, `cherry` and `bisect` tokens. `age_ms` measures
+`repo_name` and `branch` are display data. Optional `operation` uses the existing
+`rebasing`, `merging`, `cherry` and `bisect` tokens.
+
+### Proposed freshness extensions
+
+These fields are reserved for future work. `age_ms` measures
 elapsed time from scan start. `rev` has the form `<id>:<u64>` for worktree
 incarnation and generation, scoped to the daemon instance. Allocate a new
 incarnation on eviction and recreation. Never reuse a revision for a
@@ -280,7 +275,7 @@ never be inferred from a successful legacy `STATUS`.
 
 ## Subscriptions and lifecycle
 
-### Live Git updates
+### Proposed live Git updates
 
 The optional `live` capability serves the shell's Git view. Keep the v1
 general-purpose event stream for existing consumers. A v2 live subscription
@@ -291,11 +286,11 @@ worktrees. A directory change replaces the subscription. The following
 example shows a request, registration reply and three daemon frames.
 
 ```text
-SUBSCRIBE path=/src/app/sub scope=cwd
-SUBSCRIBED seq=0
-EVENT seq=1 type=git path=/src/app rev=r7:13
-EVENT seq=2 type=resync reason=overflow
-PING seq=2
+{"op":"SUBSCRIBE","path":"/src/app/sub","scope":"cwd"}
+{"op":"SUBSCRIBED","request_id":"01HW4ZAA000000000000000004","seq":0}
+{"op":"EVENT","seq":1,"type":"git","path":"/src/app","rev":"r7:13"}
+{"op":"EVENT","seq":2,"type":"resync","reason":"overflow"}
+{"op":"PING","seq":2}
 ```
 
 1. Register with the actor before replying. Write the reply before any
@@ -332,15 +327,15 @@ PING seq=2
 
 ### History
 
-With `history`, accept the following fields from the [v1 event
-model](../src/daemon/proto.rs) using v2 escaping. Brackets mark optional
-fields. The client generates the command ID once.
+With `history`, the client generates one command ID. Each transmission
+receives a fresh request ID. Optional `output_bytes` (nonnegative i64) and
+`output_truncated` (boolean) carry capture metadata. Exit status is i32.
 
 ```text
-CMD_START id=<id> session=<id> host=<text> cwd=<path> started_at=<ms> cmd=<text>
-ACK id=<id>
-CMD_END id=<id> finished_at=<ms> duration_ms=<u64> exit=<i32> [output_bytes=<i64>] [output_truncated=<bool>]
-ACK id=<id>
+{"op":"CMD_START","id":"cmd1","session":"s1","host":"example","cwd":"/src/app","started_at":10,"cmd":"git status"}
+{"op":"ACK","request_id":"01HW4ZAA000000000000000005","id":"cmd1"}
+{"op":"CMD_END","id":"cmd1","finished_at":20,"duration_ms":10,"exit":0}
+{"op":"ACK","request_id":"01HW4ZAA000000000000000006","id":"cmd1"}
 ```
 
 Each successful request receives its own ACK. A matching ACK requires a
@@ -361,13 +356,11 @@ spool write is distinct from a daemon ACK.
 ### Diagnostics and shutdown
 
 `VERSION` returns the greeting fields under the `VERSION` opcode.
-`QUIT` closes without a reply. With `shutdown`, an explicit
-`SHUTDOWN` requests a drain. Stop admission, reply `SHUTDOWN accepted=true`
-and close relays. The reply confirms acceptance only. Complete accepted
-writes within the shutdown budget, never ACK an uncommitted write, and
-revoke outstanding grants. Preserve [ownership checks](../src/daemon/lifecycle.rs)
-through socket cleanup. A replacement must acquire ownership before serving.
-No client may infer exit from a disconnected stream alone.
+`QUIT` receives an ACK and closes. With `shutdown`, an explicit
+`SHUTDOWN` receives an ACK and requests shutdown. This confirms acceptance
+only. The CLI's stop path keeps its original connection to the verified
+owner and uses V1. Preserve [ownership checks](../src/daemon/lifecycle.rs)
+through socket cleanup. No client may infer exit from a disconnect alone.
 
 A prompt, diagnostic, build mismatch or negotiation failure must never
 send shutdown, signal a PID or unlink a socket. Keep explicit stop/start
@@ -377,7 +370,7 @@ negotiation. Wire compatibility does not imply storage compatibility.
 
 ## Probe cache exchange
 
-This optional extension belongs to the [staged rollout](cache-rollout.md).
+This proposed extension belongs to the [staged rollout](cache-rollout.md).
 Do not advertise it with the base protocol. Git stays on the dedicated
 request above. Before enabling a namespace, specify its typed payload,
 identity inputs, ownership transition and refresh trigger. A live Git
@@ -404,6 +397,10 @@ Treat `ref` as a tuple of fields, each subject to the identifier limit.
 The full reference is echoed on reads. Tokens bind the admitted reference
 so a completion cannot change its TTL or target.
 
+The table uses field shorthand. On the wire each row uses JSON objects
+with an `op` field. `probes` is an array. Each reply object echoes the same
+server-generated `request_id` for that exchange.
+
 | Request | Reply and state transition |
 |---|---|
 | `SNAPSHOT cycle=<id> probes=<ref,...>` | Echo `SNAPSHOT cycle=<id> n=<count>`, one `PROBE` per reference in order, then `END`. Read only. No scheduling or external work. |
@@ -418,14 +415,14 @@ A completion rejection uses `PUT` or `FAIL` with `state=superseded` or
 `state=expired`. Only a grant reply carries a token. Only `busy` and a
 blocked stale candidate carry a retry delay. All durations are relative milliseconds.
 
-For caller work, a successful command may send an empty `value=`. Only
+For caller work, a successful command may send an empty `"value":""`. Only
 a typed result can be published. Never send command source, credentials,
 environment contents or unfiltered diagnostics. The actor can derive keys
 for fixed probes from trusted local context and typed inputs. Requests that
 require caller credentials use a lease instead.
 
 A snapshot reply is the only multi-line response. Send the header,
-exactly `n` body lines, then a line containing only `END`. Take all records
+exactly `n` body lines, then an `END` object. Take all records
 at one actor decision and serialize that immutable view. A partial reply
 cannot be resumed. Use the daemon instance from the greeting and a
 non-reused incarnation and generation per identity for `gen`.
@@ -470,8 +467,10 @@ more work. It never assumes that the previous command failed to run.
 ### Size and compatibility gates
 
 Keep one line per record. Allow up to 4 KiB decoded per inline value and
-16 KiB per encoded line including newline. Worst-case percent encoding of
-4 KiB uses 12 KiB. Check the complete line including metadata. Admit between
+16 KiB per encoded line including newline. Use the tagged `pct` object for byte values. This
+caps expansion at 12 KiB for 4 KiB decoded. JSON string escaping can turn
+each ESC into six bytes (`\u001b`), exceeding the frame limit. History
+keeps the original text and spools oversized commands. Check the complete line including metadata. Admit between
 1 and 16 distinct identities and at most 64 KiB of decoded values per
 snapshot. Limit the full encoded reply to 288 KiB (18 lines) and apply a
 single deadline through `END`.
@@ -508,7 +507,7 @@ properties outside the models.
 | History | Lose the ACK after commit, reverse start and end, replay duplicates, fill the spool and exercise the reserved end. Test a command over the wire limit that fits the spool. Verify byte-for-byte recovery and no premature ACK during shutdown. |
 | Optional probes | Independently meet the [cache rollout gates](cache-rollout.md#release-gates) before advertising capabilities or switching owners. |
 
-Ship the dual listener before preferring v2 clients. Test both directions
+Before a release test both directions
 on macOS and Linux, including rollback. Keep the v1 codec and its tests
 until a separate compatibility decision. Compare p50/p95/p99 and count
 availability under cold, warm and shared-daemon workloads with the

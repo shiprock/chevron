@@ -2,7 +2,10 @@
 //! Both codecs produce the same owned messages. This subset covers the
 //! measured shapes, not the full V2 validation or negotiation rules.
 
-use super::{hex_nibble, read_frame};
+use super::{
+    read_frame,
+    v2::{self, escape, path, unescape},
+};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -53,79 +56,6 @@ enum Message {
         started_at: i64,
         cmd: String,
     },
-}
-
-// JSON strings stay readable. Only a non-UTF-8 path needs a tagged byte form.
-// A literal "%FF" in a normal string is never interpreted as an escape.
-mod path {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Serialize)]
-    struct Escaped {
-        pct: String,
-    }
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => serializer.serialize_str(text),
-            Err(_) => Escaped {
-                pct: super::escape(bytes).into_owned(),
-            }
-            .serialize(serializer),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<u8>, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Owned {
-            Text(String),
-            Escaped { pct: String },
-        }
-        match Owned::deserialize(de)? {
-            Owned::Text(s) => Ok(s.into_bytes()),
-            Owned::Escaped { pct } => {
-                super::unescape(&pct).ok_or_else(|| serde::de::Error::custom("invalid path escape"))
-            }
-        }
-    }
-}
-
-fn literal(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"-._~/:@+,".contains(&b)
-}
-
-fn escape(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    const HEX: &[u8] = b"0123456789ABCDEF";
-    if bytes.iter().copied().all(literal) {
-        return std::str::from_utf8(bytes).unwrap().into();
-    }
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        if literal(b) {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 15)]));
-        }
-    }
-    out.into()
-}
-
-fn unescape(s: &str) -> Option<Vec<u8>> {
-    let mut bytes = s.bytes();
-    let mut out = Vec::with_capacity(s.len());
-    while let Some(b) = bytes.next() {
-        out.push(if b == b'%' {
-            hex_nibble(bytes.next()?).ok()? << 4 | hex_nibble(bytes.next()?).ok()?
-        } else if literal(b) {
-            b
-        } else {
-            return None;
-        });
-    }
-    Some(out)
 }
 
 fn text(s: &str) -> Option<String> {
@@ -333,7 +263,7 @@ impl Codec {
         }
         let m = match self {
             Self::Keyed => parse_keyed(line)?,
-            Self::Json => serde_json::from_str(line).ok()?,
+            Self::Json => v2::decode(frame)?,
         };
         let path = match &m {
             Message::Prompt { path, .. }

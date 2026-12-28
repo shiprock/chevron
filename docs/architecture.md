@@ -104,8 +104,8 @@ configure` performing migrations; the cache design's TTL change is the first use
 
 ## 7. The protocol is the stable interface
 
-[Protocol v2](protocol.md) is proposed. Version 1 ships today. A dual listener
-keeps old clients working. A new client can reconnect in v1 after an explicit
+The dual listener accepts [V2 JSON Lines](protocol.md) for control requests
+and keeps V1 for compatibility and subscriptions. A new client can reconnect in v1 after an explicit
 version rejection. Build IDs are diagnostic, and replacement requires explicit
 operator action. Golden vectors and cross-version CI are release gates for v2.
 

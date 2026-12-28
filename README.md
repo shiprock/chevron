@@ -130,6 +130,28 @@ follows symlinks with file/depth/size limits and never executes shell code.
 A reference in a module is reported as configuration evidence; custom loaders
 and conditional execution cannot be verified statically.
 
+### Daemon request logs
+
+`chevron daemon version` reports the CLI's preferred protocol and the version
+negotiated with the running daemon. Git queries, foreground prompts, version
+checks and command history prefer [V2 JSON Lines](docs/protocol.md).
+Older daemons still work. Live subscription streams keep using V1.
+
+For opt-in diagnostics set `CHEVRON_LOG_DIR` **in the daemon environment**
+to an existing absolute directory you own with mode 0700. For example, on
+the next daemon start use
+
+```sh
+mkdir -m 700 -p "$HOME/.local/state/chevron/logs"
+CHEVRON_LOG_DIR="$HOME/.local/state/chevron/logs" chevron daemon start
+tail -f "$HOME/.local/state/chevron/logs/chevrond.log"
+```
+
+Each V2 reply includes a unique `request_id`. Use it to find the operation,
+outcome, timestamp and latency in the JSON Lines log. The log excludes
+commands, command IDs, paths and Git data. Writing is best effort and stops
+at 4 MiB. Move the file while the daemon is stopped to start a fresh log.
+
 ### Live prompt
 
 With live refresh enabled, the Zsh prompt updates **between keystrokes** when repository state

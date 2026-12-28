@@ -4,6 +4,20 @@ This directory contains Chevron's daemon, history, and shell models. Each
 section describes the modeled behavior, the implementation it corresponds
 to, and the assumptions that bound the checks.
 
+## Wire protocol
+
+[WireProtocol.tla](WireProtocol.tla) checks a single negotiation with a
+two-tick budget and up to two V2 exchanges. Only the exact version rejection
+permits a V1 reconnect. The second socket shares the deadline. Two V2 replies
+have distinct request IDs and the corresponding service records carry the
+same IDs. The five mutations in `counterexamples.txt` remove one guard each.
+
+The model represents successful logging with abstract IDs. It does not model
+ULID randomness, log delivery, socket framing or parser behavior. The
+[CLI tests](../cli.rs) exercise a real daemon and scripted peers. The
+[codec tests](../../src/daemon/proto/v2.rs) cover encoded limits, duplicate
+fields, numeric ranges, paths and ACK correlation.
+
 ## Git cache
 
 `GitCache.tla` models the daemon actor's queue, worker completion, invalidation,

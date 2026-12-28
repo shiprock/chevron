@@ -1,6 +1,8 @@
 //! Wire protocol for the chevrond daemon — line-oriented text over UDS.
 //!
-//! ## Grammar
+//! V2 control messages use JSON Lines. See the v2 module and docs/protocol.md.
+//!
+//! ## V1 grammar
 //!
 //! Each message is one line terminated by `\n`. The parser accepts an optional
 //! trailing `\r` for resilience. The daemon reads at most 8 KiB per line
@@ -130,7 +132,9 @@ pub(crate) fn read_frame(
     Ok(())
 }
 
-/// The protocol version this build speaks. Bumped on incompatible changes.
+pub(crate) mod v2;
+
+/// Legacy version used by v1-only operations and the original codec.
 pub const PROTO_VERSION: u32 = 1;
 
 /// HELLO rejection sent before any other request can be processed.
@@ -138,16 +142,19 @@ pub(crate) const UNSUPPORTED_VERSION: &str = "unsupported version";
 
 /// `CMD_START` payload. IDs are ULIDs minted client-side so preexec
 /// doesn't need to await a daemon round-trip.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CmdStartEvent {
     pub id: String,
+    #[serde(rename = "session")]
     pub session_id: String,
+    #[serde(rename = "host")]
     pub hostname: String,
     pub cwd: PathBuf,
     pub cmd: String,
     /// Unix-epoch milliseconds. Stored as i64 to keep the door open for
     /// `time::OffsetDateTime` conversion later without unsigned-cast
     /// gymnastics, and to match `SQLite`'s INTEGER affinity.
+    #[serde(rename = "started_at")]
     pub started_at_ms: i64,
 }
 
@@ -162,13 +169,17 @@ pub struct CmdStartEvent {
 /// Regular (non-wrapped) `CMD_END` events leave both fields `None`,
 /// which serialises to "omit the kv on the wire" — older daemons
 /// just ignore the unknown keys and never read them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CmdEndEvent {
     pub id: String,
+    #[serde(rename = "finished_at")]
     pub finished_at_ms: i64,
     pub duration_ms: u64,
+    #[serde(rename = "exit")]
     pub exit_status: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_truncated: Option<bool>,
 }
 
@@ -210,7 +221,7 @@ pub struct EventPayload {
 /// older than the on-disk CLI), an incompatible wire protocol, or
 /// an unexpected DB schema. All three default to "matches the CLI"
 /// after a clean upgrade-and-restart cycle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DaemonVersion {
     /// `CARGO_PKG_VERSION` of the binary actually running as the daemon.
     pub binary: String,

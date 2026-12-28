@@ -107,6 +107,9 @@ pub fn handle_connection(
     intake: &Intake,
     can_shutdown: bool,
 ) {
+    if super::client::peer_uid(&conn).ok() != Some(crate::private_dir::effective_uid()) {
+        return;
+    }
     let _ = conn.set_read_timeout(Some(CONN_TIMEOUT));
     let _ = conn.set_write_timeout(Some(CONN_TIMEOUT));
 
@@ -122,6 +125,9 @@ pub fn handle_connection(
             if send_resp(&conn, &Response::Hello(v)).is_err() {
                 return;
             }
+        }
+        Ok(Request::Hello(proto::v2::VERSION)) => {
+            return serve_json(reader, state_tx, intake, can_shutdown);
         }
         Ok(Request::Hello(_)) => {
             let _ = send_resp(&conn, &Response::Err(proto::UNSUPPORTED_VERSION.into()));
@@ -251,6 +257,99 @@ pub fn handle_connection(
                 let _ = state_tx.send(StateMsg::Unsubscribe(id));
                 return;
             }
+        }
+    }
+}
+
+fn serve_json(
+    mut reader: BufReader<&UnixStream>,
+    state_tx: &Sender<StateMsg>,
+    intake: &Intake,
+    can_shutdown: bool,
+) {
+    use proto::v2::{self, Answer, Call, Greeting, Reply};
+    use std::os::unix::ffi::OsStrExt;
+    let mut conn = *reader.get_ref();
+    let mut line = String::new();
+    let mut hello = true;
+    loop {
+        if !hello && proto::read_frame(&mut reader, &mut line, v2::LIMIT).is_err() {
+            return;
+        }
+        let start = Instant::now();
+        let request_id = v2::new_id();
+        let mut close = false;
+        let mut shutdown = false;
+        let commit = |id: String, event| {
+            if lifecycle_ack(state_tx, intake, event) == Response::Ack {
+                Answer::Ack { id: Some(id) }
+            } else {
+                Answer::error("unavailable")
+            }
+        };
+        let (op, body) = if hello {
+            hello = false;
+            ("HELLO", Answer::Hello(Greeting::new(can_shutdown)))
+        } else {
+            match Call::parse(&line) {
+                None => ("INVALID", Answer::error("malformed")),
+                Some(Call::Unknown) => ("UNKNOWN", Answer::error("unsupported")),
+                Some(Call::Version) => ("VERSION", Answer::Version(Greeting::new(can_shutdown))),
+                Some(Call::Status { path }) => (
+                    "STATUS",
+                    Answer::status(handle_status(
+                        Path::new(std::ffi::OsStr::from_bytes(&path)),
+                        state_tx,
+                    )),
+                ),
+                Some(Call::Prompt {
+                    path,
+                    wait_ms,
+                    after_cmd,
+                }) => (
+                    "PROMPT",
+                    Answer::status(handle_prompt_status(
+                        Path::new(std::ffi::OsStr::from_bytes(&path)),
+                        state_tx,
+                        Duration::from_millis(wait_ms).min(super::MAX_PROMPT_WAIT),
+                        after_cmd,
+                    )),
+                ),
+                Some(Call::CmdStart(e)) => {
+                    ("CMD_START", commit(e.id.clone(), LifecycleEvent::Start(e)))
+                }
+                Some(Call::CmdEnd(e)) => ("CMD_END", commit(e.id.clone(), LifecycleEvent::End(e))),
+                Some(Call::Quit) => {
+                    close = true;
+                    ("QUIT", Answer::Ack { id: None })
+                }
+                Some(Call::Shutdown) if can_shutdown => {
+                    shutdown = true;
+                    ("SHUTDOWN", Answer::Ack { id: None })
+                }
+                Some(Call::Shutdown) => ("SHUTDOWN", Answer::error("unsupported")),
+            }
+        };
+        let mut reply = Reply { request_id, body };
+        let Some(mut encoded) = v2::encode(&reply).or_else(|| {
+            reply.body = Answer::error("too_large");
+            v2::encode(&reply)
+        }) else {
+            return;
+        };
+        encoded.push('\n');
+        let sent = conn.write_all(encoded.as_bytes()).is_ok();
+        let outcome = match &reply.body {
+            _ if !sent => "write_failed",
+            Answer::Err { code } => code,
+            _ => "ok",
+        };
+        super::service_log::record(reply.request_id, op, outcome, start.elapsed());
+        if shutdown {
+            super::lifecycle::request_shutdown();
+        }
+        if !sent || shutdown || close {
+            return;
         }
     }
 }

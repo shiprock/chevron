@@ -1384,6 +1384,8 @@ impl DaemonGuard {
         let mut daemon_cmd = std::process::Command::cargo_bin("chevron").unwrap();
         daemon_cmd
             .args(["daemon", "serve"])
+            .env_remove("CHEVRON_LOG_DIR")
+            .env_remove("CHEVRON_STATE_DIR")
             .env("CHEVRON_SOCKET_DIR", dir.path())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1696,6 +1698,8 @@ fn daemon_idle_exit_retires_an_unused_daemon() {
         std::process::Command::cargo_bin("chevron")
             .unwrap()
             .args(["daemon", "serve"])
+            .env_remove("CHEVRON_LOG_DIR")
+            .env_remove("CHEVRON_STATE_DIR")
             .env("CHEVRON_SOCKET_DIR", dir.path())
             .env("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "200")
             .stdin(std::process::Stdio::null())
@@ -2163,24 +2167,36 @@ fn scripted_foreground_prompt(
     listener.set_nonblocking(true).unwrap();
     let start = std::time::Instant::now();
     let server = std::thread::spawn(move || {
-        let mut conn = None;
-        wait_until("the foreground prompt to connect", 3, || {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    conn = Some(stream);
-                    true
+        use std::io::Write as _;
+        let accept = || {
+            let mut conn = None;
+            wait_until("the foreground prompt to connect", 3, || {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        conn = Some(stream);
+                        true
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+                    Err(err) => panic!("scripted daemon accept failed: {err}"),
                 }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => false,
-                Err(err) => panic!("scripted daemon accept failed: {err}"),
-            }
-        });
-        eprintln!(
-            "accepted after {:?} from launch, git_wait_ms={git_wait_ms}, timeout_ms={timeout_ms}",
-            start.elapsed()
-        );
-        let conn = conn.unwrap();
-        conn.set_nonblocking(false).unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            });
+            eprintln!(
+                "accepted after {:?} from launch, git_wait_ms={git_wait_ms}, timeout_ms={timeout_ms}",
+                start.elapsed()
+            );
+            let conn = conn.unwrap();
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            conn
+        };
+        let mut first = BufReader::new(accept());
+        assert_eq!(read_socket_line(&mut first), "HELLO 2\n");
+        first
+            .get_mut()
+            .write_all(b"ERR unsupported%20version\n")
+            .unwrap();
+        drop(first);
+        let conn = accept();
         serve(&mut BufReader::new(conn));
     });
 
@@ -3393,6 +3409,17 @@ fn capture_publishes_lifecycle_when_daemon_handshake_is_slow() {
     let server = std::thread::spawn(move || {
         let mut events = Vec::new();
         for _ in 0..2 {
+            let mut first = BufReader::new(listener.accept().unwrap().0);
+            first
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(read_socket_line(&mut first), "HELLO 2\n");
+            first
+                .get_mut()
+                .write_all(b"ERR unsupported%20version\n")
+                .unwrap();
+            drop(first);
             let (mut conn, _) = listener.accept().unwrap();
             if conn.set_read_timeout(Some(Duration::from_secs(5))).is_err() {
                 continue;
@@ -4365,4 +4392,176 @@ fn weather_never_caches_in_the_working_directory() {
             .success();
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
+}
+
+#[cfg(feature = "daemon")]
+// Exercise the real socket and the logging boundary without using a developer daemon.
+#[test]
+fn json_control_stream_correlates_replies_and_redacts_service_logs() {
+    use serde_json::Value;
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let log_dir = TempDir::new().unwrap();
+    std::fs::set_permissions(
+        log_dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let daemon =
+        DaemonGuard::start_with_env(&[("CHEVRON_LOG_DIR", log_dir.path().to_str().unwrap())]);
+    let mut socket = UnixStream::connect(daemon.socket_dir().join("chevrond.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    let mut ids = std::collections::HashSet::new();
+    for (request, expected) in [
+        ("HELLO 2", "HELLO"),
+        (r#"{"op":"VERSION"}"#, "VERSION"),
+        (r#"{"op":"VERSION","request_id":"fake-secret"}"#, "VERSION"),
+        (r#"{"op":"something-secret"}"#, "ERR"),
+        (r#"{"op":"SHUTDOWN","extra":1,"\u0065xtra":2}"#, "ERR"),
+        (r#"{"op":"STATUS","path":"/bad\u0000path"}"#, "ERR"),
+        (
+            r#"{"op":"PROMPT","path":"/","wait_ms":-1,"after_cmd":true}"#,
+            "ERR",
+        ),
+        (
+            r#"{"op":"PROMPT","path":"/","wait_ms":0,"after_cmd":false}"#,
+            "GIT",
+        ),
+        (
+            r#"{"op":"CMD_START","id":"cmd1","session":"sess1","host":"test","cwd":"/hidden-secret","started_at":10,"cmd":"echo hidden-secret"}"#,
+            "ACK",
+        ),
+        (
+            r#"{"op":"CMD_END","id":"cmd1","finished_at":20,"duration_ms":10,"exit":0}"#,
+            "ACK",
+        ),
+        (r#"{"op":"VERSION"}"#, "VERSION"),
+    ] {
+        writeln!(socket, "{request}").unwrap();
+        let line = read_socket_line(&mut reader);
+        let reply: Value =
+            serde_json::from_str(&line).unwrap_or_else(|_| panic!("expected JSON, got {line}"));
+        assert_eq!(reply["op"], expected, "{line}");
+        let id = reply["request_id"].as_str().unwrap();
+        assert!(ulid::Ulid::from_string(id).is_ok());
+        assert!(ids.insert(id.to_owned()));
+        if expected == "ACK" {
+            assert_eq!(reply["id"], "cmd1");
+        }
+        if expected == "VERSION" {
+            assert_eq!(reply["proto"], 2);
+        }
+    }
+    wait_until("all JSON service records", 5, || {
+        let log = std::fs::read_to_string(log_dir.path().join("chevrond.log")).unwrap_or_default();
+        assert!(!log.contains("secret"));
+        let mut seen = std::collections::HashSet::new();
+        for record in log
+            .lines()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            let id = record["request_id"].as_str().unwrap();
+            if ids.contains(id) {
+                assert!(record["latency_us"].is_u64());
+                assert!(record["op"].is_string() && record["outcome"].is_string());
+                assert!(seen.insert(id.to_owned()));
+            }
+        }
+        seen == ids
+    });
+    let v = daemon.cmd().args(["daemon", "version"]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&v.stdout)
+            .lines()
+            .any(|line| line.starts_with("chevron daemon:") && line.contains("proto=2"))
+    );
+}
+
+#[test]
+fn ambiguous_greeting_or_rejection_after_dispatch_never_reconnects() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let listener = UnixListener::bind(dir.path().join("chevrond.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for reply in [
+        "",
+        "HELLO 1\n",
+        "ERR busy\n",
+        "ERR unsupported%20version \n",
+        "{}\n",
+        "{\"op\":\"HELLO\",\"request_id\":\"01HW4ZAA00000000000000TEST\",\"instance\":\"d\",\"proto\":2,\"binary\":\"test\",\"schema\":\"2\",\"build\":\"test\",\"caps\":[]}\n",
+    ] {
+        let child = cmd()
+            .args(["daemon", "version"])
+            .env("CHEVRON_SOCKET_DIR", dir.path())
+            .env("CHEVRON_DAEMON_TIMEOUT_MS", "1000")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut conn = None;
+        wait_until("negotiation", 3, || {
+            conn = listener.accept().ok();
+            conn.is_some()
+        });
+        let mut sock = BufReader::new(conn.unwrap().0);
+        sock.get_ref().set_nonblocking(false).unwrap();
+        sock.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(read_socket_line(&mut sock), "HELLO 2\n");
+        sock.get_mut().write_all(reply.as_bytes()).unwrap();
+        if reply.contains("instance") {
+            assert_eq!(read_socket_line(&mut sock), "{\"op\":\"VERSION\"}\n");
+            sock.get_mut()
+                .write_all(b"ERR unsupported%20version\n")
+                .unwrap();
+        }
+        drop(sock);
+        let out = child.wait_with_output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("not running"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{reply:?}"
+        );
+    }
+}
+
+#[test]
+fn oversized_json_history_replays_the_complete_command() {
+    // Let the watchdog ingest the legacy spool promptly even on a live daemon.
+    let daemon = DaemonGuard::start_with_env(&[("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "4000")]);
+    let command = "\x1b".repeat(4096);
+    let out = daemon
+        .cmd()
+        .args(["event", "cmd-start", "session", "/tmp", &command])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let id = String::from_utf8(out.stdout).unwrap();
+    daemon
+        .cmd()
+        .args(["event", "cmd-end", id.trim(), "7", "42"])
+        .assert()
+        .success();
+    let db = rusqlite::Connection::open(daemon.socket_dir().join("commands.db")).unwrap();
+    wait_until("oversized command and corresponding end", 8, || {
+        db.query_row(
+            "SELECT cmd, exit_status FROM commands WHERE id = ?1",
+            [id.trim()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?)),
+        )
+        .is_ok_and(|(cmd, exit)| cmd == command && exit == 7)
+    });
 }

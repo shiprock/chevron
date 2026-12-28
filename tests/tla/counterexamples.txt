@@ -115,3 +115,8 @@ RepositoryIdentity CheckDriver INVARIANT NoFalseClean
 RepositoryIdentity CheckWorktree INVARIANT NoFalseClean
 RepositoryIdentity CheckMode INVARIANT NoFalseClean
 ForegroundPrompt CheckHelloDeadline INVARIANT NoLateHello
+WireProtocol ExplicitOnly INVARIANT ExplicitRejection
+WireProtocol FreshSocket INVARIANT SeparateStreams
+WireProtocol FreshId INVARIANT UniqueIds
+WireProtocol MatchLog INVARIANT Correlated
+WireProtocol KeepBudget INVARIANT OriginalDeadline

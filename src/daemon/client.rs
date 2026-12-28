@@ -103,7 +103,7 @@ pub fn connect() -> io::Result<UnixStream> {
 
 /// The effective uid of the process on the other end of `conn`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(conn: &UnixStream) -> io::Result<u32> {
+pub(super) fn peer_uid(conn: &UnixStream) -> io::Result<u32> {
     use std::os::fd::AsRawFd;
     let mut cred = libc::ucred {
         pid: 0,
@@ -131,7 +131,7 @@ fn peer_uid(conn: &UnixStream) -> io::Result<u32> {
 
 /// The effective uid of the process on the other end of `conn`.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn peer_uid(conn: &UnixStream) -> io::Result<u32> {
+pub(super) fn peer_uid(conn: &UnixStream) -> io::Result<u32> {
     use std::os::fd::AsRawFd;
     let mut uid = 0;
     let mut gid = 0;
@@ -231,6 +231,47 @@ fn request_response(
     timeout: Duration,
     deadline: Option<Instant>,
 ) -> Option<proto::Response> {
+    use proto::v2::{self, Answer, Call};
+    let deadline = deadline.or_else(|| Instant::now().checked_add(timeout));
+    let mut reader = BufReader::new(RequestSocket {
+        conn,
+        deadline,
+        read_timeout: Some(timeout),
+        write_timeout: timeout,
+    });
+    let call = Call::from_request(request)?;
+    let hello = exchange_frame(&mut reader, "HELLO 2", v2::LIMIT)?;
+    if hello == "ERR unsupported%20version\n" {
+        // Only an explicit rejection before any application bytes allows a
+        // fresh v1 connection. V1 would lossy-convert a non-UTF-8 path.
+        match request {
+            proto::Request::Status(path) | proto::Request::PromptStatusWait { path, .. } => {
+                path.to_str()?;
+            }
+            proto::Request::CmdStart(e) => {
+                e.cwd.to_str()?;
+            }
+            _ => {}
+        }
+        time_left(timeout, deadline)?;
+        return request_response_v1(&connect().ok()?, request, timeout, deadline);
+    }
+    let Answer::Hello(greeting) = Answer::parse(&hello)? else {
+        return None;
+    };
+    if !greeting.supports(&call) {
+        return None;
+    }
+    let line = exchange_frame(&mut reader, &v2::encode(&call)?, v2::LIMIT)?;
+    Answer::parse(&line)?.response(&call)
+}
+
+fn request_response_v1(
+    conn: &UnixStream,
+    request: &proto::Request,
+    timeout: Duration,
+    deadline: Option<Instant>,
+) -> Option<proto::Response> {
     let mut reader = handshake(conn, timeout, deadline)?;
     // Use new wire opcodes so earlier daemons cannot acknowledge a history
     // event before commit. Spool files keep the original interoperable format.
@@ -305,9 +346,17 @@ pub(crate) fn subscribe(
 }
 
 fn exchange(reader: &mut BufReader<RequestSocket<'_>>, request: &str) -> Option<proto::Response> {
+    proto::decode_response(&exchange_frame(reader, request, proto::RESPONSE_LIMIT)?).ok()
+}
+
+fn exchange_frame(
+    reader: &mut BufReader<RequestSocket<'_>>,
+    request: &str,
+    limit: u64,
+) -> Option<String> {
     let mut line = String::new();
     write_line(reader.get_mut(), request).ok()?;
-    proto::read_frame(reader, &mut line, proto::RESPONSE_LIMIT).ok()?;
+    proto::read_frame(reader, &mut line, limit).ok()?;
     if reader
         .get_ref()
         .deadline
@@ -315,7 +364,7 @@ fn exchange(reader: &mut BufReader<RequestSocket<'_>>, request: &str) -> Option<
     {
         return None;
     }
-    proto::decode_response(&line).ok()
+    Some(line)
 }
 
 /// Apply the remaining request deadline on each syscall. A socket timeout
@@ -353,7 +402,7 @@ impl Write for RequestSocket<'_> {
 pub(super) fn request_shutdown(conn: &UnixStream, deadline: Instant) -> bool {
     let timeout = Duration::from_secs(2);
     matches!(
-        request_response(conn, &proto::Request::Shutdown, timeout, Some(deadline)),
+        request_response_v1(conn, &proto::Request::Shutdown, timeout, Some(deadline)),
         Some(proto::Response::Ack)
     )
 }
@@ -409,7 +458,7 @@ pub(crate) fn restart_advice(binary: &str) -> &'static str {
 pub fn print_version() -> i32 {
     let cli_binary = env!("CARGO_PKG_VERSION");
     let cli_build = env!("CHEVRON_BUILD_ID");
-    let cli_proto = proto::PROTO_VERSION;
+    let cli_proto = proto::v2::VERSION;
 
     crate::cli_print!("chevron cli:    {cli_binary} ({cli_build}, proto={cli_proto})\n");
 
@@ -442,7 +491,7 @@ pub fn print_version() -> i32 {
         );
         mismatch = true;
     }
-    if v.proto != cli_proto {
+    if v.proto != cli_proto && v.proto != proto::PROTO_VERSION {
         eprintln!();
         eprintln!(
             "WARNING: daemon proto ({}) differs from CLI ({}) — protocol drift.",

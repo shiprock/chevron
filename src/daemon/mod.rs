@@ -20,7 +20,7 @@
 //! ## Wire protocol
 //!
 //! See [`proto`] for the full spec. Line-oriented text over a Unix domain
-//! socket, kv-encoded responses with percent-escaping for string fields. This
+//! socket with V1 percent-encoded fields and V2 JSON Lines. This
 //! keeps the protocol debuggable with `socat - UNIX-CONNECT:…/chevrond.sock`.
 //!
 #[cfg(feature = "daemon")]
@@ -36,6 +36,8 @@ pub mod listener;
 pub mod paths;
 #[cfg(feature = "daemon")]
 pub mod proto;
+#[cfg(feature = "daemon")]
+mod service_log;
 #[cfg(feature = "daemon")]
 pub mod spool;
 #[cfg(feature = "daemon")]

@@ -165,9 +165,8 @@ developer pane B (optional):  stress.py watch  ->  read-only client of <root>/t
   `rename-window` on every prompt when `$TMUX` is set
   (`src/shell.rs:538-544`, `:603-609`).
 - **Daemon, started by the harness.** An auto-spawned daemon has stdin,
-  stdout and stderr on `/dev/null` (`src/daemon/client.rs:535-537`), and
-  `log_path()` has no production caller (`src/daemon/paths.rs:138`), so a
-  panic in an auto-spawned daemon leaves no message. Starting
+  stdout and stderr on `/dev/null`. The optional [V2 service log](../README.md#daemon-request-logs)
+  contains request metadata only. Starting
   `chevron daemon serve` as a child captures stderr and the exit status,
   as `scripts/bench-prompt.py:172-186` already does.
 - **Journal hooks.** Three functions registered after

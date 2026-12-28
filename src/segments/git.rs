@@ -6,10 +6,12 @@ use crate::color::{ARROW, BRANCH_ICON, RST, arrow, bg, fg};
 
 /// In-flight repository state (rebase, merge, cherry-pick, bisect).
 /// Rendered as a yellow chip immediately after the branch when dirty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OpState {
     Rebasing,
     Merging,
+    #[serde(rename = "cherry")]
     CherryPick,
     Bisect,
 }
@@ -35,13 +37,14 @@ impl OpState {
 /// render time. This is the data type the chevrond daemon caches and
 /// serves in later phases; the inline-fallback path and daemon path both
 /// produce `RepoStatus` from identical code, so they cannot drift.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct RepoStatus {
     pub repo_name: String,
     /// Either the branch shorthand ("master", "feature/foo"), the 7-char
     /// detached HEAD SHA, or the literal "HEAD" if neither is resolvable.
     pub branch: String,
     pub detached: bool,
+    #[serde(rename = "operation", skip_serializing_if = "Option::is_none")]
     pub state: Option<OpState>,
     pub staged: u32,
     pub modified: u32,
