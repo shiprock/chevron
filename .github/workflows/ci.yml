@@ -101,8 +101,12 @@ jobs:
         run: |
           cargo install --locked kani-verifier --version '=0.69.0'
           cargo kani setup
-      - name: Verify the V2 path codec
+      - name: Verify V2 percent decoding
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
+      - name: Exhaust V2 path byte strings up to length three
+        run: >-
+          cargo test --lib --locked --no-default-features --features daemon,vendored-libgit2
+          -- --ignored --exact daemon::proto::v2::tests::path_bytes_round_trip_exhaustively
 
   # Unit + integration tests on both target platforms.
   test:

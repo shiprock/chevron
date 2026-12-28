@@ -433,16 +433,18 @@ shows how to run selected models and inspect TLC action coverage. Proptest
 exercises the Rust cache transitions against a reference model,
 and feeds the daemon protocol generated messages, damaged lines and raw bytes.
 
-### Kani proofs
+### V2 path verification
 
 [Kani](https://model-checking.github.io/kani/) checks the
-[V2 percent codec](src/daemon/proto/v2.rs) directly. For every byte string
-of length zero through three, escaping produces printable non-space ASCII,
-expands the input by at most a factor of three, and decodes to the original
-bytes. This also rules out collisions within that bound. A second harness
-checks every one- to three-byte UTF-8 string starting with `%` and requires
-exactly two hexadecimal digits for success. The bounds apply to these
-helpers. The Rust codec tests cover JSON framing and the 16 KiB limit.
+[V2 percent decoder](src/daemon/proto/v2.rs) on every one- to three-byte
+UTF-8 string starting with `%`. It proves that two hexadecimal digits
+decode to exactly the byte they represent and all other tokens fail.
+
+The same CI job runs an exhaustive Rust test over all 16,843,009 byte
+strings of length zero through three. It checks that escaping produces
+printable non-space ASCII, expands the input by at most a factor of three,
+and decodes to the original bytes. This rules out collisions within that
+bound. Separate codec tests cover JSON framing and the 16 KiB limit.
 
 With rustup installed, these commands run the same checks as CI.
 
@@ -450,4 +452,6 @@ With rustup installed, these commands run the same checks as CI.
 cargo install --locked kani-verifier --version '=0.69.0'
 cargo kani setup
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
+cargo test --lib --locked --no-default-features --features daemon,vendored-libgit2 \
+  -- --ignored --exact daemon::proto::v2::tests::path_bytes_round_trip_exhaustively
 ```

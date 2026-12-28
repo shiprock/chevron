@@ -393,33 +393,28 @@ pub(super) fn unescape(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(kani)]
 mod proofs {
-    use super::{escape, unescape};
+    use super::unescape;
 
-    // Three input bytes include literal runs, adjacent escapes and mixtures
-    // of both. Decoding consumes at most nine encoded bytes.
+    // One percent token, including both possible truncations.
     #[kani::proof]
-    #[kani::unwind(12)]
-    fn path_bytes_round_trip() {
-        let bytes: [u8; 3] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        let input = &bytes[..len];
-        let encoded = escape(input);
-        assert!(encoded.len() <= 3 * len);
-        assert!(encoded.bytes().all(|b| b.is_ascii_graphic()));
-        assert!(unescape(&encoded).as_deref() == Some(input));
-    }
-
-    #[kani::proof]
-    #[kani::unwind(12)]
-    fn percent_escape_requires_two_hex_digits() {
+    #[kani::unwind(4)]
+    fn percent_escape_decodes_exactly_two_hex_digits() {
         let [hi, lo]: [u8; 2] = kani::any();
         let bytes = [b'%', hi, lo];
         let len: usize = kani::any();
         kani::assume((1..=3).contains(&len));
         if let Ok(token) = std::str::from_utf8(&bytes[..len]) {
-            let valid = len == 3 && hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit();
-            assert!(unescape(token).is_some() == valid);
+            let decoded = unescape(token);
+            match (
+                len,
+                char::from(hi).to_digit(16),
+                char::from(lo).to_digit(16),
+            ) {
+                (3, Some(high), Some(low)) => {
+                    assert!(decoded.as_deref() == Some(&[(high * 16 + low) as u8][..]));
+                }
+                _ => assert!(decoded.is_none()),
+            }
         }
     }
 }
@@ -427,6 +422,22 @@ mod proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Enumerating this small domain is cheaper than symbolically executing
+    // String growth. Three bytes cover adjacent escapes and mixed literals.
+    #[test]
+    #[ignore = "exhaustive byte enumeration runs in the Kani CI job"]
+    fn path_bytes_round_trip_exhaustively() {
+        for len in 0..=3 {
+            for n in 0..(1_u32 << (8 * len)) {
+                let input = &n.to_le_bytes()[..len];
+                let encoded = escape(input);
+                assert!(encoded.len() <= 3 * len, "{input:?}");
+                assert!(encoded.bytes().all(|b| b.is_ascii_graphic()), "{input:?}");
+                assert_eq!(unescape(&encoded).as_deref(), Some(input));
+            }
+        }
+    }
 
     #[test]
     fn numeric_tags_cannot_select_a_variant_by_index() {
