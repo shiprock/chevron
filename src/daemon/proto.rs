@@ -1712,3 +1712,6 @@ mod tests {
 
 #[cfg(test)]
 mod property_tests;
+
+#[cfg(test)]
+mod wire_spike;

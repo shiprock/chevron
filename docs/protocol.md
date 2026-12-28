@@ -24,6 +24,85 @@ migration and generic probe cache are independent decisions. None is required
 to roll out the base protocol. Measure CLI launch, socket setup, repository
 validation and scan latency separately before optimizing the wire.
 
+## JSON Lines experiment
+
+**Recommendation for review.** Prefer compact JSON Lines for v2 application
+frames if the same tradeoff holds on Linux. Keep the numeric greeting, v1
+connections and spool as they are. The keyed examples below remain the
+comparison design. No v2 codec has shipped. A listener must select one
+encoding for a version before dispatch, without guessing from the payload.
+
+The [test-only spike](../src/daemon/proto/wire_spike.rs) uses the same
+owned Rust messages with a handwritten keyed codec and Serde's internally
+tagged JSON enum. Adding a field to that enum gives JSON both directions
+of the mapping. Keyed text requires separate encoder and parser changes.
+Here are equivalent requests, each terminated by LF.
+
+```text
+PROMPT path=/Users/dev/src/chevron wait_ms=300 after_cmd=false
+{"op":"PROMPT","path":"/Users/dev/src/chevron","wait_ms":300,"after_cmd":false}
+```
+
+### Results on Apple M5 Max
+
+Medians of 25 release runs on macOS 27.2.1, Rust 1.95.0 and serde_json
+1.0.157. Sizes include LF. Timing columns show elapsed nanoseconds per
+operation, with encode and decode measured separately. Each run alternates
+codec order and takes the median of 30 warmed batches.
+
+| Fixture | Keyed bytes | JSON bytes | Keyed encode / decode (ns) | JSON encode / decode (ns) |
+|---|---:|---:|---:|---:|
+| Prompt | 63 | 80 | 49 / 104 | 56 / 144 |
+| Full Git reply | 168 | 211 | 149 / 354 | 165 / 488 |
+| Git event | 60 | 83 | 68 / 140 | 60 / 189 |
+| Prompt with non-UTF-8 path | 66 | 91 | 94 / 102 | 127 / 268 |
+| Quoted multiline command | 252 | 238 | 300 / 371 | 143 / 448 |
+| 3,328 plain ASCII command bytes | 3,472 | 3,503 | 1,121 / 3,155 | 1,023 / 1,700 |
+| 3,328 command bytes with quotes, spaces, newlines and Japanese text | 7,568 | 3,887 | 9,325 / 6,592 | 2,223 / 5,215 |
+
+The socket test sends the prompt and returns the full Git record over a
+connected Unix stream between threads. Both directions encode, write, read
+through the bounded frame reader and decode. Each run alternates 20 blocks
+per codec with 50 warmups and 500 measured exchanges per block. This isolates
+the wire cost. It excludes connecting, handshake, CLI startup, Git, cache
+work and rendering.
+
+| Round trip | Keyed | JSON Lines | Median paired difference (JSON minus keyed) |
+|---|---:|---:|---:|
+| p50 | 8.375 µs | 8.750 µs | +0.374 µs |
+| p95 | 11.958 µs | 12.666 µs | +0.667 µs |
+| p99 | 27.917 µs | 24.583 µs | +0.292 µs |
+
+The first two columns summarize each codec separately. The last takes
+the difference within each run first. Keyed text won p50 in all 25 pairs.
+Its p99 won only 15 pairs. Across runs p99 ranged from about 14 to 175 µs.
+Treat the tail as inconclusive. The small median cost buys typed decoding
+and readable Unicode. These synthetic samples cannot predict prompt latency.
+
+### Adoption requirements
+
+- Keep the 16 KiB encoded frame limit. JSON encodes an ESC byte as
+  `\u001b`. A 4 KiB command of ESC bytes fits keyed text and exceeds
+  the JSON limit. A 6 KiB command of repeated `界` does the opposite.
+  Check final sizes, spool complete oversized history and re-evaluate
+  [probe size bounds](#size-and-compatibility-gates) before adoption.
+- Use a JSON string for UTF-8 paths and a tagged object such as
+  `{"pct":"/work/%FF"}` for other bytes. A literal `"/work/%FF"` is a
+  different path. Keep the codec inside Rust so shell callbacks need no
+  JSON parser.
+- Both prototypes reject the tested malformed fields and duplicate known keys.
+  Before adoption enforce the full field and nesting limits, reject duplicate
+  unknown keys, check numeric ranges and define byte payloads for probes.
+  Repeat on Linux with those checks enabled. Verify mixed versions and
+  shell handoff separately.
+
+Run one sample with the correctness checks, then repeat the timing test
+with the same release binary for paired comparisons.
+
+```sh
+cargo test --locked --release --lib daemon::proto::wire_spike -- --include-ignored --nocapture --test-threads=1
+```
+
 ## Compatibility and connection state
 
 Each accepted stream starts in the greeting state. The only client greeting
