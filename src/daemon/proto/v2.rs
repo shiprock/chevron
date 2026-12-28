@@ -391,6 +391,39 @@ pub(super) fn unescape(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::{escape, unescape};
+
+    // Three input bytes include literal runs, adjacent escapes and mixtures
+    // of both. Decoding consumes at most nine encoded bytes.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn path_bytes_round_trip() {
+        let bytes: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let input = &bytes[..len];
+        let encoded = escape(input);
+        assert!(encoded.len() <= 3 * len);
+        assert!(encoded.bytes().all(|b| b.is_ascii_graphic()));
+        assert!(unescape(&encoded).as_deref() == Some(input));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn percent_escape_requires_two_hex_digits() {
+        let [hi, lo]: [u8; 2] = kani::any();
+        let bytes = [b'%', hi, lo];
+        let len: usize = kani::any();
+        kani::assume((1..=3).contains(&len));
+        if let Ok(token) = std::str::from_utf8(&bytes[..len]) {
+            let valid = len == 3 && hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit();
+            assert!(unescape(token).is_some() == valid);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

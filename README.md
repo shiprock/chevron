@@ -432,3 +432,22 @@ daemon ownership, command history, and shell prompt behavior. The guide
 shows how to run selected models and inspect TLC action coverage. Proptest
 exercises the Rust cache transitions against a reference model,
 and feeds the daemon protocol generated messages, damaged lines and raw bytes.
+
+### Kani proofs
+
+[Kani](https://model-checking.github.io/kani/) checks the
+[V2 percent codec](src/daemon/proto/v2.rs) directly. For every byte string
+of length zero through three, escaping produces printable non-space ASCII,
+expands the input by at most a factor of three, and decodes to the original
+bytes. This also rules out collisions within that bound. A second harness
+checks every one- to three-byte UTF-8 string starting with `%` and requires
+exactly two hexadecimal digits for success. The bounds apply to these
+helpers. The Rust codec tests cover JSON framing and the 16 KiB limit.
+
+With rustup installed, these commands run the same checks as CI.
+
+```sh
+cargo install --locked kani-verifier --version '=0.69.0'
+cargo kani setup
+cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
+```

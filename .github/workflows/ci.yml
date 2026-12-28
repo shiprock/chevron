@@ -19,7 +19,7 @@ env:
 # Rust is pinned to 1.98.1 (not floating `stable`) in every
 # dtolnay/rust-toolchain@1.98.1 ref below, so a new stable release can't red
 # the build on newly-enforced clippy lints (1.96 surfaced two that 1.95
-# didn't). Bump all four refs together when adopting a newer compiler.
+# didn't). Bump all refs together when adopting a newer compiler.
 jobs:
   # Scan Cargo.lock against the RustSec advisory database. Fails on any
   # known CVE in a transitive dependency. Dependabot opens PRs to upgrade;
@@ -89,6 +89,20 @@ jobs:
             | sha256sum --check
           bash scripts/check-tla.sh "$jar"
           bash scripts/check-tla.sh "$jar" --counterexamples
+
+  kani:
+    name: Kani proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version '=0.69.0'
+          cargo kani setup
+      - name: Verify the V2 path codec
+        run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
 
   # Unit + integration tests on both target platforms.
   test:
@@ -223,7 +237,7 @@ jobs:
   # caught on PRs/master too; publishing is deferred to `publish` below.
   release:
     name: Release / ${{ matrix.target }}
-    needs: [audit, test, live-e2e, nix-build, tla]
+    needs: [audit, test, live-e2e, nix-build, tla, kani]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
