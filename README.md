@@ -433,9 +433,20 @@ shows how to run selected models and inspect TLC action coverage. Proptest
 exercises the Rust cache transitions against a reference model,
 and feeds the daemon protocol generated messages, damaged lines and raw bytes.
 
-### V2 path verification
+### Kani verification
 
 [Kani](https://model-checking.github.io/kani/) checks the
+[prompt wait calculation](src/daemon/state.rs) against an independent
+calculation in nanoseconds. It covers every remaining budget from zero
+through one second and optional scan estimates and elapsed times that fit
+in a `u64` count of nanoseconds. A running scan's remaining time counts
+toward admission. With no history or no safe cached counts, an admitted
+scan gets the full budget. Otherwise the wait is 150% of the expected
+time, rounded down to nanoseconds, with a 100 ms floor and the caller's
+limit taking precedence. The [deadline model](tests/tla/PromptDeadline.tla)
+checks queueing and timeout ordering separately.
+
+Kani also checks the
 [V2 percent decoder](src/daemon/proto/v2.rs) on every one- to three-byte
 UTF-8 string starting with `%`. It proves that two hexadecimal digits
 decode to exactly the byte they represent and all other tokens fail.
@@ -452,6 +463,7 @@ With rustup installed, these commands run the same checks as CI.
 cargo install --locked kani-verifier --version '=0.69.0'
 cargo kani setup
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
+cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
 cargo test --lib --locked --no-default-features --features daemon,vendored-libgit2 \
   -- --ignored --exact daemon::proto::v2::tests::path_bytes_round_trip_exhaustively
 ```

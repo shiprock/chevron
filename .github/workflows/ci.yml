@@ -103,6 +103,8 @@ jobs:
           cargo kani setup
       - name: Verify V2 percent decoding
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
+      - name: Verify prompt scan admission and wait budgets
+        run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
       - name: Exhaust V2 path byte strings up to length three
         run: >-
           cargo test --lib --locked --no-default-features --features daemon,vendored-libgit2

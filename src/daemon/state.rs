@@ -137,6 +137,32 @@ impl ScanHistory {
     }
 }
 
+/// A running scan started too early to answer, so its remainder comes first.
+/// Without history, give the first scan the entire remaining budget.
+fn scan_wait_budget(
+    limit: Duration,
+    estimate: Option<Duration>,
+    running_for: Option<Duration>,
+    needs_counts: bool,
+) -> Option<Duration> {
+    if limit.is_zero() {
+        return None;
+    }
+    let Some(estimate) = estimate else {
+        return Some(limit);
+    };
+    let remaining = running_for.map_or(Duration::ZERO, |elapsed| estimate.saturating_sub(elapsed));
+    let expected = estimate + remaining;
+    if expected > limit {
+        return None;
+    }
+    // Only shorten the wait when there are counts to fall back to.
+    if needs_counts {
+        return Some(limit);
+    }
+    Some((expected * 3 / 2).clamp(PROMPT_WAIT_FLOOR.min(limit), limit))
+}
+
 /// Modification times and inodes of the Git metadata that prompt counts
 /// derive from: HEAD, the index, operation markers, config, packed-refs, the
 /// stash, and the directories holding the branch ref and its upstream ref.
@@ -623,21 +649,19 @@ impl State {
         let status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
         let needs_counts = status == Response::Refreshing(None);
         let refresh = needs_counts || matches!(status, Response::Recent(_));
-        let wait_until = refresh
-            .then(|| {
-                let limit = deadline.saturating_duration_since(requested);
-                self.wait_budget(&workdir, &git_dir, limit, requested)
-            })
-            .flatten()
-            // Only shorten the wait when there are counts to fall back to.
-            // A branch switch in another shell also rules out the snapshot.
-            .map(|budget| {
-                if needs_counts {
-                    deadline
-                } else {
-                    requested + budget
-                }
-            });
+        // Skip history lookups for callers whose scan budget has expired.
+        let wait_until = if refresh && requested < deadline {
+            self.wait_budget(
+                &workdir,
+                &git_dir,
+                deadline - requested,
+                requested,
+                needs_counts,
+            )
+            .map(|budget| requested + budget)
+        } else {
+            None
+        };
         // A prompt shown without counts is repainted by the next install.
         // One that waits reports a miss itself (`PromptFellBack`), so a scan
         // that answers it in time does not repaint every live shell.
@@ -688,34 +712,24 @@ impl State {
     }
 
     /// How long a prompt may wait for a scan that starts after its request,
-    /// or `None` when that scan is not expected within `limit`. A running
-    /// scan started too early to answer, so its remainder comes first.
-    /// Without history the prompt waits the whole limit once.
+    /// or `None` when that scan is not expected within `limit`.
     fn wait_budget(
         &self,
         workdir: &Path,
         git_dir: &Path,
         limit: Duration,
         now: Instant,
+        needs_counts: bool,
     ) -> Option<Duration> {
-        if limit.is_zero() {
-            return None;
-        }
-        let Some(estimate) = self
+        let estimate = self
             .scan_history
             .get(workdir)
-            .and_then(|history| history.estimate(git_dir))
-        else {
-            return Some(limit);
-        };
-        let running = self
+            .and_then(|history| history.estimate(git_dir));
+        let running_for = self
             .scan_started
             .get(workdir)
-            .map_or(Duration::ZERO, |started| {
-                estimate.saturating_sub(now.saturating_duration_since(*started))
-            });
-        let expected = estimate + running;
-        (expected <= limit).then(|| (expected * 3 / 2).clamp(PROMPT_WAIT_FLOOR.min(limit), limit))
+            .map(|started| now.saturating_duration_since(*started));
+        scan_wait_budget(limit, estimate, running_for, needs_counts)
     }
 
     /// Treat a cached scan whose metadata stamp differs from the request's as
@@ -1858,6 +1872,45 @@ pub(super) fn spawn_no_watcher(
     spawn_inner(ttl, db, false, Arc::new(git_scan::compute))
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::{Duration, scan_wait_budget};
+    use crate::daemon::MAX_PROMPT_WAIT;
+
+    #[kani::proof]
+    fn prompt_scan_admission_and_wait() {
+        let limit_ns: u64 = kani::any();
+        kani::assume(u128::from(limit_ns) <= MAX_PROMPT_WAIT.as_nanos());
+        let estimate: Option<u64> = kani::any();
+        let elapsed: Option<u64> = kani::any();
+        let needs_counts = kani::any();
+        let wait = scan_wait_budget(
+            Duration::from_nanos(limit_ns),
+            estimate.map(Duration::from_nanos),
+            elapsed.map(Duration::from_nanos),
+            needs_counts,
+        );
+
+        // Compare Duration arithmetic with integer nanoseconds. An absent
+        // running scan is equivalent to one that has already finished.
+        let limit = u128::from(limit_ns);
+        let scan = u128::from(estimate.unwrap_or(0));
+        let spent = u128::from(elapsed.unwrap_or(u64::MAX));
+        let required = 2 * scan - spent.min(scan);
+        assert_eq!(wait.is_some(), limit > 0 && required <= limit);
+        if let Some(wait) = wait {
+            let wait = wait.as_nanos();
+            assert!(wait > 0 && wait <= limit);
+            if needs_counts || estimate.is_none() {
+                assert_eq!(wait, limit);
+            } else {
+                let padded = required + required / 2;
+                assert_eq!(wait, padded.max(100_000_000).min(limit));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod model_tests;
 
@@ -2224,7 +2277,8 @@ mod tests {
         let workdir = PathBuf::from("/repo");
         let git_dir = workdir.join(".git");
         let now = Instant::now();
-        let budget = |state: &State, limit| state.wait_budget(&workdir, &git_dir, limit, now);
+        let budget =
+            |state: &State, limit| state.wait_budget(&workdir, &git_dir, limit, now, false);
         // No history: wait the whole limit once. No limit: never wait.
         assert_eq!(budget(&state, ms(300)), Some(ms(300)));
         assert_eq!(budget(&state, Duration::ZERO), None);
@@ -2250,7 +2304,9 @@ mod tests {
             .scan_started
             .insert(workdir.clone(), now.checked_sub(ms(20)).unwrap());
         assert_eq!(budget(&state, ms(300)), Some(ms(300)));
-        assert_eq!(budget(&state, ms(200)), None);
+        // The running scan has 100 ms left before the new 120 ms scan.
+        assert_eq!(budget(&state, ms(220)), Some(ms(220)));
+        assert_eq!(budget(&state, Duration::from_nanos(219_999_999)), None);
         state
             .scan_started
             .insert(workdir.clone(), now.checked_sub(ms(500)).unwrap());
