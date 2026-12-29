@@ -3544,6 +3544,20 @@ fn history_grep_output_finds_color_wrapped_match() {
 }
 
 #[test]
+fn history_grep_output_matches_across_charset_and_incomplete_escapes() {
+    let dir = TempDir::new().unwrap();
+    seed_outputs(dir.path());
+    std::fs::write(dir.path().join("outputs/b.log"), "FAI\x1b(BLED caf\x1bé").unwrap();
+    let out = cmd()
+        .args(["history", "--grep-output", "FAILED café", "--format", "ids"])
+        .env("CHEVRON_STATE_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"b\n");
+}
+
+#[test]
 fn history_grep_output_skips_rows_with_no_capture() {
     // Only rows "b" and "d" have output files; the other seed rows
     // don't. --grep-output for a pattern not in either file returns

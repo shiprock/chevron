@@ -739,58 +739,56 @@ fn show_output(id: &str) -> i32 {
         .map_or_else(|error| crate::output::error_code(&error), |()| 0)
 }
 
-/// Strip ANSI control sequences (CSI: `ESC [ … letter`) and OSC
-/// (`ESC ] … BEL` or `… ST`) so substring search isn't fooled by
-/// color escapes around the user's literal text. Hand-rolled because
-/// pulling in a dep for this would be silly — the grammar is tiny.
-fn strip_ansi(s: &str) -> String {
-    // Bytes in, bytes out: the kept text may be multibyte UTF-8.
-    let mut out = Vec::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'[' => {
-                    // CSI: skip until a final byte in @–~ (0x40–0x7E).
-                    i += 2;
-                    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1; // consume the final byte
-                    }
-                    continue;
-                }
-                b']' => {
-                    // OSC: skip until BEL (0x07) or ST (ESC \).
-                    i += 2;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                _ => {
-                    // Other ESC sequence (e.g. ESC = for keypad mode).
-                    // Skip ESC + next byte and keep going.
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
+/// Strip terminal escapes for substring search, keeping the original UTF-8
+/// between them. An incomplete escape must not eat the next character.
+fn strip_ansi(mut s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    while let Some((plain, rest)) = s.split_once('\x1b') {
+        out.push_str(plain);
+        s = &rest[escape_len(rest.as_bytes())..];
     }
-    // Lossy: a two-byte ESC sequence can swallow a multibyte lead byte.
-    String::from_utf8_lossy(&out).into_owned()
+    out.push_str(s);
+    out
+}
+
+/// Bytes to skip after ESC. Only OSC can consume non-ASCII bytes, and it
+/// always ends after an ASCII terminator or at the end of the input.
+fn escape_len(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    if bytes.first() == Some(&b']') {
+        // OSC payloads may contain UTF-8. Stop only at BEL, ST or EOF.
+        i += 1;
+        while i < bytes.len() {
+            if bytes[i] == 0x07 {
+                i += 1;
+                break;
+            }
+            if bytes[i..].starts_with(b"\x1b\\") {
+                i += 2;
+                break;
+            }
+            i += 1;
+        }
+    } else {
+        // CSI has optional parameters and a narrower final-byte range.
+        // Both forms allow intermediate bytes, as in ESC ( B.
+        let final_min = if bytes.first() == Some(&b'[') {
+            i += 1;
+            while matches!(bytes.get(i), Some(0x30..=0x3f)) {
+                i += 1;
+            }
+            0x40
+        } else {
+            0x30
+        };
+        while matches!(bytes.get(i), Some(0x20..=0x2f)) {
+            i += 1;
+        }
+        if bytes.get(i).is_some_and(|b| (final_min..=0x7e).contains(b)) {
+            i += 1;
+        }
+    }
+    i
 }
 
 // ── output formatting ───────────────────────────────────────────────────────
@@ -1182,6 +1180,42 @@ Examples:
   chevron history -f '{cmd}' --unique        unique cmds, one per line
 "
     .to_string()
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::escape_len;
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn escape_consumes_intermediates_and_final() {
+        let [a, b, end, next]: [u8; 4] = kani::any();
+        kani::assume((b' '..=b'/').contains(&a));
+        kani::assume((b' '..=b'/').contains(&b));
+        kani::assume((b'0'..=b'~').contains(&end));
+        assert_eq!(escape_len(&[a, end, next]), 2);
+        assert_eq!(escape_len(&[a, b, end, next]), 3);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn escape_preserves_utf8_boundaries() {
+        // Include truncated escapes and arbitrary bytes, even invalid UTF-8.
+        let bytes: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let input = &bytes[..len];
+        let skipped = &input[..escape_len(input)];
+        if input.first() == Some(&b']') {
+            assert!(
+                skipped.len() == len || skipped.ends_with(b"\x07") || skipped.ends_with(b"\x1b\\")
+            );
+        } else {
+            // A malformed escape cannot take a UTF-8 lead byte, a newline
+            // or the ESC that starts the next sequence.
+            assert!(skipped.iter().all(|b| (b' '..=b'~').contains(b)));
+        }
+    }
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -1832,6 +1866,19 @@ mod tests {
             strip_ansi("error: \x1b[1;31mpanic\x1b[0m at line 5"),
             "error: panic at line 5"
         );
+    }
+
+    #[test]
+    fn strip_ansi_consumes_intermediates_and_the_final_byte() {
+        assert_eq!(strip_ansi("FAI\x1b(BLED"), "FAILED");
+        assert_eq!(strip_ansi("A\x1b$)CB\x1b=C"), "ABC");
+    }
+
+    #[test]
+    fn strip_ansi_preserves_text_after_incomplete_escapes() {
+        assert_eq!(strip_ansi("caf\x1bé"), "café");
+        assert_eq!(strip_ansi("a\x1b(雪\x1b[31𐐀b"), "a雪𐐀b");
+        assert_eq!(strip_ansi("a\x1b\x1b[0mb\x1b"), "ab");
     }
 
     #[test]

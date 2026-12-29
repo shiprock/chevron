@@ -490,6 +490,13 @@ successful deletion counts toward the reported number removed. Other errors
 leave the bytes in the budget. Filesystem tests cover timestamp boundaries,
 future timestamps and file selection.
 
+For [captured output search](src/history.rs), Kani checks every input of
+up to eight bytes after ESC. The parser stays within the input and preserves
+UTF-8 boundaries, even for incomplete escapes. For ESC sequences with one
+or two intermediate bytes, Kani also checks that the parser consumes the
+final byte and leaves the next byte untouched. A CLI test checks that
+`history --grep-output` finds text across both kinds of escape.
+
 For the [PTY input queue](src/pty.rs) shared by capture and host, Kani
 checks a write and its immediate retry for every queue up to eight bytes.
 Short writes leave exactly the unsent bytes in order. An interrupt retries
@@ -517,6 +524,7 @@ cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harn
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness spool::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness capture::proofs
+cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness history::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness pty::proofs
 cargo test --lib --locked --no-default-features --features daemon,vendored-libgit2 \
   -- --ignored --exact daemon::proto::v2::tests::path_bytes_round_trip_exhaustively
