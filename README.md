@@ -181,12 +181,20 @@ Subscriptions follow directory changes (including symlinked paths).
 `--shell-cwd PATH` selects events from that physical directory or its ancestors.
 Older daemons fall back to shell-side filtering until restarted.
 
+Shells in different subdirectories of the same Git worktree share a status
+cache and scan history. Other repos and linked worktrees get separate
+entries. Leaving a directory keeps its entry available. The daemon tracks
+up to 64 worktrees, evicting the least recently queried one without a
+running refresh. It combines duplicate refresh requests and runs up to
+four refreshes at once, taking queued work in arrival order.
+
 Interactive prompts show the Git branch on the first paint. When the cached
 counts may be out of date, the prompt waits for a scan that starts after it
 asks, for as long as that scan can be expected to finish within the prompt's
-Git wait (300 ms by default). The daemon keeps the durations of each
-worktree's last eight scans and expects the second slowest, so one cold or
-loaded scan does not decide. If the scan is expected to fit and there are
+Git wait (300 ms by default). All repo sizes use the cache. The daemon
+estimates scan time from the slowest of the first three scans. From the
+fourth scan on, it uses the second slowest of up to eight recent scans
+so one outlier has less influence. If the scan is expected to fit and there are
 no safe cached counts, the prompt gives it the full remaining Git wait and
 returns as soon as the counts arrive. This includes the first prompt after
 a command or a branch switch in another shell. With cached counts to fall
@@ -447,6 +455,13 @@ scan gets the full budget. Otherwise the wait is 150% of the expected
 time, rounded down to nanoseconds, with a 100 ms floor and the caller's
 limit taking precedence. The [deadline model](tests/tla/PromptDeadline.tla)
 checks queueing and timeout ordering separately.
+
+Kani checks one update of the eight-scan history from every valid length
+and cursor position, with arbitrary durations. It verifies that a full
+window replaces its oldest sample and a change of Git directory starts
+a new window. A separate proof checks every ordering of up to eight
+samples, including ties, using eight distinct duration values. It counts
+the samples above and at the estimated duration to verify the rank.
 
 For [Git cache admission](src/daemon/state.rs), Kani checks every ordering
 of scan start times and optional cutoffs using symbolic `u64` ticks.

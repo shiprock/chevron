@@ -103,7 +103,7 @@ jobs:
           cargo kani setup
       - name: Verify V2 percent decoding
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
-      - name: Verify Git cache admission, freshness, fallback and prompt wait budgets
+      - name: Verify Git cache admission, freshness, fallback, scan estimates and prompt wait budgets
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
       - name: Verify spool capacity and reservation accounting
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness spool::proofs

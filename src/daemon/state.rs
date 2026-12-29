@@ -1903,10 +1903,89 @@ pub(super) fn spawn_no_watcher(
 #[cfg(kani)]
 mod proofs {
     use super::{
-        Duration, RepoStatus, Response, TTL, cache_is_fresh, cached_prompt, can_install_scan,
-        scan_after, scan_wait_budget, snapshot_revoked,
+        Duration, RepoStatus, Response, ScanHistory, TTL, cache_is_fresh, cached_prompt,
+        can_install_scan, scan_after, scan_wait_budget, snapshot_revoked,
     };
     use crate::daemon::MAX_PROMPT_WAIT;
+    use std::path::Path;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn scan_history_keeps_the_last_eight() {
+        // Before the ring fills, next is the first free slot. Once full,
+        // next is the oldest sample and can be at any position.
+        let len: usize = kani::any();
+        let next: usize = kani::any();
+        kani::assume(len <= 8 && next < 8 && (len == 8 || next == len));
+        let duration = || {
+            let nanos: u32 = kani::any();
+            kani::assume(nanos < 1_000_000_000);
+            Duration::new(kani::any(), nanos)
+        };
+        let samples = std::array::from_fn(|_| duration());
+        let mut history = ScanHistory {
+            git_dir: "a".into(),
+            samples,
+            len,
+            next,
+        };
+        let elapsed = duration();
+        if kani::any() {
+            history.record(Path::new("b"), elapsed);
+            assert_eq!(history.git_dir.as_os_str(), "b");
+            assert_eq!(history.len, 1);
+            assert_eq!(history.next, 1);
+            assert_eq!(history.samples[0], elapsed);
+        } else {
+            history.record(Path::new("a"), elapsed);
+            assert_eq!(history.git_dir.as_os_str(), "a");
+            assert_eq!(history.len, if len == 8 { 8 } else { len + 1 });
+            assert_eq!(history.next, if next == 7 { 0 } else { next + 1 });
+            assert_eq!(history.samples[next], elapsed);
+            for i in 0..len {
+                if i != next {
+                    assert_eq!(history.samples[i], samples[i]);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn scan_history_ranks_recent_samples() {
+        // Give the verifier a concrete slice length for each sort.
+        for len in 0..=8 {
+            // Eight ranks represent every ordering of eight durations, including
+            // ties. Unused slots are arbitrary so reading them can change the result.
+            let ranks: [u8; 8] = kani::any();
+            let history = ScanHistory {
+                git_dir: "a".into(),
+                samples: ranks.map(|r| Duration::from_secs(u64::from(r & 7))),
+                len,
+                next: if len == 8 {
+                    kani::any::<usize>() % 8
+                } else {
+                    len
+                },
+            };
+            assert_eq!(history.estimate(Path::new("b")), None);
+            let estimate = history.estimate(Path::new("a"));
+            if len == 0 {
+                assert_eq!(estimate, None);
+                continue;
+            }
+            // Characterize the rank by counting, independently of selection.
+            let value = estimate.unwrap();
+            let mut slower = 0;
+            let mut at_least = 0;
+            for &sample in &history.samples[..len] {
+                slower += usize::from(sample > value);
+                at_least += usize::from(sample >= value);
+            }
+            let rank = if len < 4 { 1 } else { 2 };
+            assert!(slower < rank && rank <= at_least);
+        }
+    }
 
     #[kani::proof]
     fn git_cache_admission() {
@@ -2388,6 +2467,35 @@ mod tests {
         history.record(other, ms(5));
         assert_eq!(history.estimate(git), None);
         assert_eq!(history.estimate(other), Some(ms(5)));
+    }
+
+    #[test]
+    fn scan_history_wraps_independently_for_each_worktree() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let a = Path::new("/a");
+        let b = Path::new("/b");
+        let record = |state: &mut State, root: &Path, elapsed| {
+            state
+                .scan_history
+                .entry(root.into())
+                .or_default()
+                .record(&root.join(".git"), elapsed);
+        };
+        let budget = |state: &State, root: &Path| {
+            state.wait_budget(root, &root.join(".git"), ms(300), now, false)
+        };
+        for elapsed in [600, 600, 20, 20, 20, 20, 20, 20] {
+            record(&mut state, a, ms(elapsed));
+            record(&mut state, b, ms(120));
+        }
+        // Both tied slow samples count until the ninth scan displaces one.
+        assert_eq!(budget(&state, a), None);
+        assert_eq!(budget(&state, b), Some(ms(180)));
+        record(&mut state, a, ms(20));
+        assert_eq!(budget(&state, a), Some(PROMPT_WAIT_FLOOR));
+        assert_eq!(budget(&state, b), Some(ms(180)));
     }
 
     #[test]
