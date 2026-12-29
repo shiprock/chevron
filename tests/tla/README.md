@@ -614,8 +614,10 @@ with data still available.
 | `PeerHangsUp`, `ReadOutput` | The loop reads on `POLLIN` or `POLLHUP`. It copies every output chunk to the terminal and saves only the prefix permitted by the file cap. |
 | `Finish` | After child exit, a poll with no buffered output lets the loop return even if a descendant still holds the slave open. |
 
-The model checks input order, the exact captured prefix and truncation
-flag, complete draining before exit, and eventual return after the direct
+On each read the model uses the file's remaining budget and marks truncation
+if the chunk loses bytes. `CaptureKeepsPrefix` checks the result against
+the entire stream displayed so far. The model also checks input order,
+complete draining before exit, and eventual return after the direct
 child exits. The progress check assumes output stops arriving after exit
 and that terminal and file writes can complete. The socketpair regression
 stages 20,000 bytes of output after the input direction fills, then reports

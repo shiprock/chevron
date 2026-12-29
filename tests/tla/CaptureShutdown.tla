@@ -56,10 +56,11 @@ ReadOutput ==
     /\ phase # "done" /\ Len(displayed) < emitted
     /\ (hangup # "hup-only" \/ ReadHup)
     /\ LET last == Min(Len(displayed) + ReadSize, emitted)
-           fileLast == IF RespectCap THEN Min(last, Cap) ELSE last
-       IN /\ displayed' = displayed \o SubSeq(Output, Len(displayed) + 1, last)
-          /\ captured' = captured \o SubSeq(Output, Len(displayed) + 1, fileLast)
-          /\ truncated' = (last > Cap)
+           chunk == SubSeq(Output, Len(displayed) + 1, last)
+           keep == IF RespectCap THEN Min(Len(chunk), Cap - Len(captured)) ELSE Len(chunk)
+       IN /\ displayed' = displayed \o chunk
+          /\ captured' = captured \o SubSeq(chunk, 1, keep)
+          /\ truncated' = (truncated \/ keep < Len(chunk))
     /\ UNCHANGED <<phase, hangup, inputQueued, pending, sent, emitted>>
 
 Finish ==

@@ -3479,74 +3479,47 @@ fn capture_publishes_lifecycle_when_daemon_handshake_is_slow() {
 
 #[test]
 fn capture_runs_command_and_creates_output_file() {
-    // End-to-end: spawn daemon, run `chevron capture echo hi`, verify
-    // the output file lands in $SOCKET_DIR/outputs and the DB row
-    // records output_bytes.
     let daemon = DaemonGuard::start();
-    // Hermetic cwd: capture publishes its cwd to the daemon, and the
-    // inherited test-runner cwd (the chevron checkout) drags the dev
-    // repo into the daemon's world — see the lifecycle e2e test.
-    let out = daemon
-        .cmd()
-        .args(["capture", "echo", "phase-4-echo-test"])
-        .current_dir(daemon.socket_dir())
-        .env_remove("XDG_RUNTIME_DIR")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "capture exit: {:?}", out.status);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("phase-4-echo-test"),
-        "stdout should still show the echo output: {stdout}"
-    );
-
-    // Flush actor before reading the DB (same trick as Phase 1's
-    // lifecycle e2e test, hermetic cwd for the same reason).
-    daemon
-        .cmd()
-        .arg("git")
-        .current_dir(daemon.socket_dir())
-        .assert()
-        .success();
-
     let db = rusqlite::Connection::open(daemon.socket_dir().join("commands.db")).unwrap();
-    let (cmd_text, output_bytes, output_truncated): (String, i64, i64) =
-        query_row_eventually("capture commands row", || {
-            db.query_row(
-                "SELECT cmd, output_bytes, output_truncated FROM commands \
-                 WHERE cmd LIKE 'echo phase-4-echo-test%' AND finished_at IS NOT NULL \
-                 ORDER BY started_at DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-        });
-    assert_eq!(cmd_text, "echo phase-4-echo-test");
-    // Echo's output is "phase-4-echo-test\r\n" (the PTY adds the \r)
-    // and nothing else: the slack once allowed here "for terminal
-    // noise" hid four junk bytes capture itself put into every run
-    // whose stdin was not a terminal.
-    assert_eq!(output_bytes, 19);
-    assert_eq!(out.stdout, b"phase-4-echo-test\r\n");
-    assert_eq!(output_truncated, 0);
+    for (message, limit) in [
+        ("phase-4-echo-test", None),
+        ("empty-log", Some("0")),
+        ("four-gib", Some("4096")),
+    ] {
+        let mut cmd = daemon.cmd();
+        // Capture publishes its cwd, so keep it inside the fixture.
+        cmd.args(["capture", "echo", message])
+            .current_dir(daemon.socket_dir())
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("CHEVRON_CAPTURE_MAX_MB");
+        if let Some(mb) = limit {
+            cmd.env("CHEVRON_CAPTURE_MAX_MB", mb);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "capture exit: {:?}", out.status);
+        // Require exactly the echo and PTY line ending. A previous bug
+        // added four junk bytes when stdin was not a terminal.
+        let expected = format!("{message}\r\n");
+        assert_eq!(out.stdout, expected.as_bytes());
 
-    // Look up the id and verify the file exists.
-    let id: String = db
-        .query_row(
-            "SELECT id FROM commands WHERE cmd = 'echo phase-4-echo-test' ORDER BY started_at DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let log_path = daemon
-        .socket_dir()
-        .join("outputs")
-        .join(format!("{id}.log"));
-    let bytes = std::fs::read(&log_path).expect("output file should exist");
-    assert!(
-        String::from_utf8_lossy(&bytes).contains("phase-4-echo-test"),
-        "log content: {:?}",
-        String::from_utf8_lossy(&bytes)
-    );
+        let (id, written, truncated): (String, i64, bool) =
+            query_row_eventually("capture commands row", || {
+                db.query_row(
+                    "SELECT id, output_bytes, output_truncated FROM commands \
+                     WHERE cmd = ?1 AND finished_at IS NOT NULL",
+                    [format!("echo {message}")],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            });
+        let prefix = if limit == Some("0") { "" } else { &expected };
+        assert_eq!(written, i64::try_from(prefix.len()).unwrap());
+        assert_eq!(truncated, prefix.len() < expected.len());
+        let log = daemon
+            .socket_dir()
+            .join("outputs")
+            .join(format!("{id}.log"));
+        assert_eq!(std::fs::read(log).unwrap(), prefix.as_bytes());
+    }
 }
 
 #[test]

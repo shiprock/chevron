@@ -473,6 +473,14 @@ that cleanup stops once the request fits and that a matching end replaces
 its marker even at capacity. The [spool models](tests/tla/README.md#spool-reservations)
 cover competing writers, crashes, and reservation expiry.
 
+For [command capture](src/capture.rs), Kani checks one read from every
+valid byte count and truncation state, for every `u64` file limit and
+`usize` chunk length on the verification target. Each read saves exactly
+the prefix that fits, without overflowing the count. Filling the file
+exactly leaves the truncation flag clear until another byte arrives.
+A zero per-file limit saves no bytes. The [capture model](tests/tla/README.md#capture-pty-shutdown)
+checks that output still reaches the terminal during shutdown.
+
 Kani also checks the
 [V2 percent decoder](src/daemon/proto/v2.rs) on every one- to three-byte
 UTF-8 string starting with `%`. It proves that two hexadecimal digits
@@ -492,6 +500,7 @@ cargo kani setup
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness spool::proofs
+cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness capture::proofs
 cargo test --lib --locked --no-default-features --features daemon,vendored-libgit2 \
   -- --ignored --exact daemon::proto::v2::tests::path_bytes_round_trip_exhaustively
 ```

@@ -290,6 +290,24 @@ fn run_pty(
     ))
 }
 
+#[derive(Default)]
+struct CaptureProgress {
+    written: u64,
+    truncated: bool,
+}
+
+impl CaptureProgress {
+    /// Account for one read and return the prefix to save. If the remaining
+    /// budget exceeds `usize::MAX`, the entire chunk fits, even on 32-bit hosts.
+    fn record(&mut self, len: usize, max_bytes: u64) -> usize {
+        let remaining = max_bytes - self.written;
+        let keep = len.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        self.written += keep as u64;
+        self.truncated |= keep < len;
+        keep
+    }
+}
+
 /// `poll()` loop that:
 ///   - `master_fd` readable → read bytes, write to `stdout` AND
 ///     `output_file` (capped at `max_bytes`)
@@ -315,8 +333,7 @@ fn pty_io_loop(
     max_bytes: u64,
     mut child_exited: impl FnMut() -> std::io::Result<bool>,
 ) -> std::io::Result<(u64, bool)> {
-    let mut total_written: u64 = 0;
-    let mut truncated = false;
+    let mut capture = CaptureProgress::default();
     let mut buf = [0u8; 8192];
     // Never a blocking write towards the child: see `PendingInput`.
     set_nonblocking(master)?;
@@ -423,19 +440,8 @@ fn pty_io_loop(
                     // Always to terminal (use direct syscall to avoid any
                     // stdlib buffering between us and the user).
                     let _ = write_all(terminal, bytes);
-                    // Conditionally to capture file (cap at max_bytes).
-                    if total_written < max_bytes {
-                        let remaining = max_bytes - total_written;
-                        #[allow(clippy::cast_possible_truncation)]
-                        let to_write = std::cmp::min(bytes.len(), remaining as usize);
-                        output_file.write_all(&bytes[..to_write])?;
-                        total_written += to_write as u64;
-                        if bytes.len() > to_write {
-                            truncated = true;
-                        }
-                    } else {
-                        truncated = true;
-                    }
+                    let keep = capture.record(bytes.len(), max_bytes);
+                    output_file.write_all(&bytes[..keep])?;
                     // HUP can accompany readable data. Keep reading until
                     // EOF/EIO so an exiting child cannot truncate its output
                     // at one buffer (or lose it on a HUP-only notification).
@@ -458,7 +464,7 @@ fn pty_io_loop(
     }
 
     output_file.flush()?;
-    Ok((total_written, truncated))
+    Ok((capture.written, capture.truncated))
 }
 
 // ── retention ───────────────────────────────────────────────────────────────
@@ -605,6 +611,33 @@ fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::CaptureProgress;
+
+    #[kani::proof]
+    fn capture_keeps_exact_prefix() {
+        let cap: u64 = kani::any();
+        let written: u64 = kani::any();
+        let truncated: bool = kani::any();
+        let len: usize = kani::any();
+        // Every reachable state, including the empty initial state.
+        kani::assume(written <= cap);
+        kani::assume(!truncated || written == cap);
+        let mut capture = CaptureProgress { written, truncated };
+        let keep = capture.record(len, cap);
+
+        // Once truncated, one extra byte represents any amount of discarded
+        // output. Widen the stream length before adding the next chunk.
+        let seen = u128::from(written) + u128::from(truncated) + len as u128;
+        let expected = seen.min(u128::from(cap));
+        assert!(keep <= len);
+        assert_eq!(keep as u128, expected - u128::from(written));
+        assert_eq!(u128::from(capture.written), expected);
+        assert_eq!(capture.truncated, seen > u128::from(cap));
+    }
 }
 
 #[cfg(test)]
@@ -861,26 +894,30 @@ mod tests {
         // A socket pair deterministically queues more than one read buffer
         // before HUP. A live PTY child could exit before or after the read,
         // hiding the POLLIN + POLLHUP case depending on scheduling.
-        let (master, mut peer) = buffered_capture_socket_pair();
-        let expected = vec![b'x'; 20_000];
-        peer.write_all(&expected).unwrap();
-        drop(peer);
-        let (winch_r, _winch_w) = crate::pty::pipe_cloexec_nonblocking().unwrap();
-        let output = tempfile::NamedTempFile::new().unwrap();
-        let terminal = File::options().write(true).open("/dev/null").unwrap();
-        let (written, truncated) = pty_io_loop(
-            master.as_fd(),
-            None,
-            winch_r.as_fd(),
-            terminal.as_fd(),
-            output.reopen().unwrap(),
-            30_000,
-            || Ok(false),
-        )
-        .unwrap();
-        assert_eq!(written, 20_000);
-        assert!(!truncated);
-        assert_eq!(std::fs::read(output.path()).unwrap(), expected);
+        let expected: Vec<u8> = (0..=255).cycle().take(20_000).collect();
+        for cap in [0, 8192, 19_999, 20_000, 30_000, 1 << 32, u64::MAX] {
+            let (master, mut peer) = buffered_capture_socket_pair();
+            peer.write_all(&expected).unwrap();
+            drop(peer);
+            let (winch_r, _winch_w) = crate::pty::pipe_cloexec_nonblocking().unwrap();
+            let output = tempfile::NamedTempFile::new().unwrap();
+            let terminal = tempfile::NamedTempFile::new().unwrap();
+            let (written, truncated) = pty_io_loop(
+                master.as_fd(),
+                None,
+                winch_r.as_fd(),
+                terminal.as_file().as_fd(),
+                output.reopen().unwrap(),
+                cap,
+                || Ok(false),
+            )
+            .unwrap();
+            assert_eq!(written, cap.min(20_000), "cap {cap}");
+            assert_eq!(truncated, cap < 20_000, "cap {cap}");
+            let kept = usize::try_from(written).unwrap();
+            assert_eq!(std::fs::read(output.path()).unwrap(), expected[..kept]);
+            assert_eq!(std::fs::read(terminal.path()).unwrap(), expected);
+        }
     }
 
     #[test]
