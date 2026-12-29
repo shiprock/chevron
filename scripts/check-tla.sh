@@ -46,7 +46,7 @@ counterexample() {
     case "$kind" in
         INVARIANT) expected=12; message="Error: Invariant $property is violated\." ;;
         # TLC 1.7 leaves the property unnamed. It is the only one in the variant.
-        PROPERTY) expected=13; message="Error: Temporal propert(y $property was|ies were) violated\." ;;
+        PROPERTY) expected=13; message="Error: (Temporal propert(y $property was|ies were)|Action property $property is) violated\." ;;
         *) echo "Invalid TLC check type: $kind" >&2; return 2 ;;
     esac
     awk -v constant="$constant" '

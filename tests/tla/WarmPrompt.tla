@@ -11,6 +11,7 @@
 EXTENDS Naturals
 
 CONSTANTS Deadline, Hopeless, WaitForScan, RequireRequestOrder, DropInvalidated,
+          ReuseShared, CheckSharedStamp,
           CheckStamp, BranchAfterCommand, KeepCommandBarrier, RetryJoinedScan, StampUpstream,
           StampExcludes, StampFileMode, ResolveDefaultExcludes, StampHeadOid, StampUpstreamOid
 VARIABLES change, fresh, cmdRan, repeat, refill, clock, repo, notified, scan, scanAfter, scanOutdated,
@@ -85,14 +86,27 @@ Request ==
                  ELSE /\ phase' = "waiting" /\ UNCHANGED <<outcome, shown>>
     /\ UNCHANGED <<change, fresh, cmdRan, repeat, clock, repo, notified, scan, scanAfter>>
 
+\* Another shell dispatches a worker after the command but before its
+\* prompt arrives. A second metadata change can make the worker's stamp
+\* differ from the prompt's even in the absence of a cached snapshot.
+SharedScan ==
+    /\ phase = "request" /\ cmdRan /\ ~repeat /\ scan = "none"
+    /\ scan' \in {"new", "mismatch"}
+    /\ scanAfter' = FALSE /\ scanOutdated' = FALSE
+    /\ UNCHANGED <<change, fresh, cmdRan, repeat, refill, clock, repo, notified, phase,
+                   invalidAtRequest, fallback, outcome, shown>>
+
 StartScan ==
     /\ phase = "waiting" /\ scan = "none"
     /\ scan' = repo /\ scanAfter' = TRUE /\ scanOutdated' = FALSE
     /\ UNCHANGED <<change, fresh, cmdRan, repeat, refill, clock, repo, notified, phase, invalidAtRequest,
                    fallback, outcome, shown>>
 
-\* An installed scan answers the waiting prompt only if it started after the
-\* request. Otherwise the prompt keeps waiting for a rescan.
+\* A shared worker can answer only when it covers the command and its
+\* metadata agrees with the request. Empty Enter retains request ordering.
+SharedEligible == cmdRan /\ ~repeat /\ scan # "old"
+                  /\ (scan = "new" \/ ~CheckSharedStamp)
+
 FinishScan ==
     /\ scan # "none"
     \* A command that joined an older scan still needs a replacement
@@ -101,7 +115,7 @@ FinishScan ==
     /\ scanAfter' = (scan' = "new") /\ scanOutdated' = FALSE
     /\ refill' = (refill /\ scan # "new")
     /\ IF /\ phase = "waiting" /\ ~scanOutdated
-          /\ (scanAfter \/ ~RequireRequestOrder)
+          /\ (scanAfter \/ (ReuseShared /\ SharedEligible) \/ ~RequireRequestOrder)
            THEN /\ phase' = "done" /\ outcome' = "scan" /\ shown' = scan
            ELSE UNCHANGED <<phase, outcome, shown>>
     /\ UNCHANGED <<change, fresh, cmdRan, repeat, clock, repo, notified, invalidAtRequest,
@@ -134,12 +148,17 @@ Enter ==
                    invalidAtRequest, fallback>>
 
 Next ==
-    \/ Command \/ Enter \/ Notify \/ Request \/ StartScan \/ FinishScan \/ Tick \/ Expire
+    \/ Command \/ Enter \/ Notify \/ Request \/ SharedScan \/ StartScan \/ FinishScan \/ Tick \/ Expire
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Command) /\ WF_vars(Request) /\ WF_vars(StartScan)
     /\ WF_vars(FinishScan) /\ WF_vars(Tick) /\ WF_vars(Expire)
 
+\* If this worker completes while the command caller still waits, a
+\* matching post-command result must satisfy it in that same transition.
+ShareEligibleScan == [][(phase = "waiting" /\ cmdRan /\ ~repeat /\ scan = "new"
+                         /\ ~scanAfter /\ ~scanOutdated /\ scan' = "none")
+                        => outcome' = "scan"]_vars
 JoinedScanReplaced == refill ~> ~refill
 PromptCompletes == []<> (phase = "done")
 \* Counts from a scan always reflect the command.

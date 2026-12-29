@@ -306,13 +306,14 @@ fn serve_json(
                     path,
                     wait_ms,
                     after_cmd,
+                    end_us,
                 }) => (
                     "PROMPT",
-                    Answer::status(handle_prompt_status(
+                    Answer::status(prompt_status_since(
                         Path::new(std::ffi::OsStr::from_bytes(&path)),
                         state_tx,
                         Duration::from_millis(wait_ms).min(super::MAX_PROMPT_WAIT),
-                        after_cmd,
+                        after_cmd.then_some(end_us.unwrap_or_default()),
                     )),
                 ),
                 Some(Call::CmdStart(e)) => {
@@ -446,6 +447,15 @@ pub(super) fn handle_prompt_status(
     wait: Duration,
     after_command: bool,
 ) -> Response {
+    prompt_status_since(cwd, state_tx, wait, after_command.then_some(0))
+}
+
+fn prompt_status_since(
+    cwd: &Path,
+    state_tx: &Sender<StateMsg>,
+    wait: Duration,
+    command_end_us: Option<u64>,
+) -> Response {
     let asked = Instant::now();
     let deadline = asked + wait;
     // A zero scan wait still permits the cache lookup within the client's
@@ -463,7 +473,7 @@ pub(super) fn handle_prompt_status(
     let branch = RepoStatus::branch_only(&repo);
     // Report a countless answer after a wait so the next install repaints
     // it. Without a wait the actor already counted it.
-    let fell_back = |workdir: PathBuf, branch: RepoStatus| {
+    let fell_back = |workdir: PathBuf, branch: RepoStatus, asked| {
         let _ = state_tx.send(StateMsg::PromptFellBack { workdir, asked });
         Response::Branch(branch)
     };
@@ -476,7 +486,7 @@ pub(super) fn handle_prompt_status(
             branch: branch.branch.clone(),
             detached: branch.detached,
             stamp,
-            after_command,
+            command_end_us,
             reply,
             snapshot_ready,
             deadline,
@@ -487,7 +497,7 @@ pub(super) fn handle_prompt_status(
             response.recv_timeout(lookup_deadline.saturating_duration_since(Instant::now()))
         && Instant::now() < lookup_deadline
     {
-        // Wait for a scan that started after this request, as long as the
+        // Wait for a scan covering this prompt, as long as the
         // worktree's scan history allows. An expired snapshot is only the
         // fallback if that scan misses.
         let cached = match status {
@@ -509,11 +519,11 @@ pub(super) fn handle_prompt_status(
         // The fallback may have been revoked during the wait, even if
         // the scan failed. Read the current HEAD before showing a branch.
         if wait.generation.strong_count() == 0 {
-            return fell_back(workdir, RepoStatus::branch_only(&repo));
+            return fell_back(workdir, RepoStatus::branch_only(&repo), wait.cutoff);
         }
-        return cached.map_or_else(|| fell_back(workdir, branch), Response::Recent);
+        return cached.map_or_else(|| fell_back(workdir, branch, wait.cutoff), Response::Recent);
     }
-    fell_back(workdir, branch)
+    fell_back(workdir, branch, asked)
 }
 
 /// Schedule the initial worktree scan without holding up daemon startup.
@@ -915,6 +925,7 @@ mod tests {
                 };
                 let generation = Arc::new(());
                 let wait = state::PromptWait {
+                    cutoff: Instant::now(),
                     deadline,
                     generation: Arc::downgrade(&generation),
                 };
@@ -977,6 +988,7 @@ mod tests {
                 };
                 let generation = Arc::new(());
                 let wait = state::PromptWait {
+                    cutoff: Instant::now(),
                     deadline,
                     generation: Arc::downgrade(&generation),
                 };

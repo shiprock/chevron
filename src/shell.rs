@@ -538,7 +538,7 @@ _chevron_precmd() {
     (( _chevron_async_gen++ ))
     # Live events can refresh in the background. Always render the
     # foreground prompt with the current command and environment.
-    chevron_output="$(CHEVRON_CMD_RAN=$cmd_ran chevron prompt 20 $exit_status $duration_ms $job_count)"
+    chevron_output="$(CHEVRON_CMD_RAN=$cmd_ran CHEVRON_CMD_END=$_chevron_cmd_end chevron prompt 20 $exit_status $duration_ms $job_count)"
     _chevron_make_prompt "${chevron_output%%$'\n'*}"
     PROMPT="$REPLY"
     # Transient stub for accept-line. Rendered neutrally (no green/red)
@@ -988,14 +988,14 @@ _chevron_precmd() {
     local exit_status=$?
     # OSC 133 D: previous command finished with $exit_status.
     [[ "${CHEVRON_OSC133:-1}" != "0" ]] && printf '\e]133;D;%d\a' $exit_status
-    local duration_ms=0 cmd_ran=0
+    local duration_ms=0 cmd_ran=0 cmd_end=
     # Set, if empty before bash 5: this prompt follows a command, whose
     # effects the daemon's cached Git counts may not include yet.
     if [[ -n "${_chevron_cmd_start+x}" ]]; then
         cmd_ran=1
         if [[ -n "$_chevron_cmd_start" ]]; then
-            local _chevron_now=${_chevron_cmd_end:-${EPOCHREALTIME-}}
-            _chevron_now=${_chevron_now/[.,]/}
+            cmd_end=${_chevron_cmd_end:-${EPOCHREALTIME-}}
+            local _chevron_now=${cmd_end/[.,]/}
             duration_ms=$(( (_chevron_now - _chevron_cmd_start) / 1000 ))
         fi
         unset _chevron_cmd_start _chevron_cmd_end
@@ -1036,7 +1036,7 @@ _chevron_precmd() {
         job_count=$(( ${#_chevron_jobs} + 1 ))
     fi
     local chevron_output
-    chevron_output="$(CHEVRON_SHELL=bash CHEVRON_CMD_RAN=$cmd_ran chevron prompt 20 "$exit_status" "$duration_ms" "$job_count")"
+    chevron_output="$(CHEVRON_SHELL=bash CHEVRON_CMD_RAN=$cmd_ran CHEVRON_CMD_END=$cmd_end chevron prompt 20 "$exit_status" "$duration_ms" "$job_count")"
     # Wrap PS1 in OSC 133 A/B markers when enabled. The `\[…\]` brackets
     # tell bash's prompt-width tracker that the escape bytes are
     # zero-width; without them, line editing miscounts columns.
@@ -2260,7 +2260,7 @@ mod tests {
         let precmd = body_of(&out, "_chevron_precmd() {");
         assert!(
             precmd.contains(
-                "chevron_output=\"$(CHEVRON_CMD_RAN=$cmd_ran chevron prompt 20 $exit_status $duration_ms $job_count)\""
+                "chevron_output=\"$(CHEVRON_CMD_RAN=$cmd_ran CHEVRON_CMD_END=$_chevron_cmd_end chevron prompt 20 $exit_status $duration_ms $job_count)\""
             ),
             "precmd must render synchronously every cycle"
         );

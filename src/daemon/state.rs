@@ -153,12 +153,73 @@ fn can_install_scan<T: Copy + Ord>(
     !git_dir_changed && scan_after(started, invalidated) && cached.is_none_or(|at| started >= at)
 }
 
-/// A running scan started too early to answer, so its remainder comes first.
+fn unix_us() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+}
+
+/// Bracket the wall sample so scheduling delays can only make reuse harder.
+struct ScanStart {
+    before: Instant,
+    wall_us: u128,
+    dispatched: Instant,
+}
+
+impl ScanStart {
+    fn now() -> Self {
+        Self {
+            before: Instant::now(),
+            wall_us: unix_us(),
+            dispatched: Instant::now(),
+        }
+    }
+
+    fn follows(&self, end_us: u64) -> bool {
+        let now_us = unix_us();
+        command_before_dispatch(
+            end_us.into(),
+            self.wall_us,
+            now_us,
+            self.before.elapsed().as_micros(),
+        )
+    }
+}
+
+/// Both wall samples must place the command before dispatch. Allow 1 ms
+/// for clock precision and skew. A backwards step across the command can
+/// fool the first comparison, but then the monotonic interval is too long.
+fn command_before_dispatch(end: u128, dispatch: u128, now: u128, elapsed: u128) -> bool {
+    let age = now.saturating_sub(end);
+    dispatch.saturating_sub(end) > 1_000
+        && age <= TTL.as_micros()
+        && age.saturating_sub(elapsed) > 1_000
+}
+
+/// Delayed prompts must never roll back a newer command or watcher event.
+fn advance_barrier<T: Ord + Copy>(previous: Option<T>, at: T) -> T {
+    previous.map_or(at, |last| last.max(at))
+}
+
+/// An installed scan already passed the worktree's invalidation barrier.
+/// For an earlier start, require the command caller's metadata as well.
+fn covers_prompt<T: Ord + Copy, S: Eq>(
+    started: T,
+    requested: T,
+    stamp: &S,
+    join_stamp: Option<&S>,
+) -> bool {
+    started >= requested || join_stamp == Some(stamp)
+}
+
+/// A usable running scan only costs its remaining time. Otherwise budget
+/// for a complete scan after the current one.
 /// Without history, give the first scan the entire remaining budget.
 fn scan_wait_budget(
     limit: Duration,
     estimate: Option<Duration>,
-    running_for: Option<Duration>,
+    running: Option<(Duration, bool)>,
     needs_counts: bool,
 ) -> Option<Duration> {
     if limit.is_zero() {
@@ -167,8 +228,14 @@ fn scan_wait_budget(
     let Some(estimate) = estimate else {
         return Some(limit);
     };
-    let remaining = running_for.map_or(Duration::ZERO, |elapsed| estimate.saturating_sub(elapsed));
-    let expected = estimate + remaining;
+    let expected = running.map_or(estimate, |(elapsed, reusable)| {
+        let remaining = estimate.saturating_sub(elapsed);
+        if reusable {
+            remaining
+        } else {
+            estimate + remaining
+        }
+    });
     if expected > limit {
         return None;
     }
@@ -305,12 +372,12 @@ type AfterScan = Arc<dyn Fn(&Path) + Send + Sync>;
 
 type GitScan = Arc<dyn Fn(&Path, &Path) -> Option<RepoStatus> + Send + Sync>;
 
-/// A prompt waiting for a scan that reflects the repository as of its
-/// request. A scan that started earlier may predate the command the user
-/// just ran, so it cannot satisfy the caller.
+/// A running scan may cover the command but predate metadata observed by
+/// the caller. Only a matching stamp permits that caller to join it.
 struct ColdWaiter {
     deadline: Instant,
     requested: Instant,
+    join_stamp: Option<MetadataStamp>,
     reply: Sender<RepoStatus>,
 }
 
@@ -363,6 +430,7 @@ pub struct Subscriber {
 /// The watch owns the only strong reference. A waiting listener can
 /// detect an invalidation without a second trip through the actor queue.
 pub struct PromptWait {
+    pub cutoff: Instant,
     pub deadline: Instant,
     pub generation: std::sync::Weak<()>,
 }
@@ -379,7 +447,7 @@ pub enum StateMsg {
     /// A prompt that waited for a scan was shown without counts.
     PromptFellBack {
         workdir: PathBuf,
-        /// When the caller asked; a scan started since then has the counts
+        /// The caller’s cutoff. A scan started since then has the counts
         /// the prompt lacked.
         asked: Instant,
     },
@@ -389,11 +457,10 @@ pub enum StateMsg {
         branch: String,
         detached: bool,
         stamp: MetadataStamp,
-        /// The shell ran a command since its last prompt, so a snapshot
-        /// may predate the command's effects.
-        after_command: bool,
+        /// None for an empty Enter, zero for a command without a timestamp.
+        command_end_us: Option<u64>,
         /// The answer, and until when the caller may wait on
-        /// `snapshot_ready` for a scan that started after the request.
+        /// `snapshot_ready` for an eligible scan.
         reply: Sender<(Response, Option<PromptWait>)>,
         snapshot_ready: Sender<RepoStatus>,
         /// The latest the caller accepts an answer.
@@ -523,7 +590,7 @@ struct State {
     /// `workdir → recent scan durations`. Sets how long a prompt waits.
     scan_history: HashMap<PathBuf, ScanHistory>,
     /// `workdir → start of its running scan`.
-    scan_started: HashMap<PathBuf, Instant>,
+    scan_started: HashMap<PathBuf, ScanStart>,
 }
 
 impl State {
@@ -651,7 +718,7 @@ impl State {
             branch,
             detached,
             stamp,
-            after_command,
+            command_end_us,
             reply,
             snapshot_ready,
             deadline,
@@ -671,15 +738,28 @@ impl State {
             watches.observe(workdir.clone(), replan);
         }
         self.observe_stamp(&workdir, &stamp, requested);
-        if after_command && let Some(watch) = self.watches.get_mut(&workdir) {
-            // A later Enter or live redraw must not revive the old counts.
-            // Reject older in-flight scans too, without broadcasting on
-            // every command when the new counts are identical.
-            watch.last_command = Some(requested);
-            watch.generation = Arc::new(());
-            self.last_invalidated.insert(workdir.clone(), requested);
+        // Only relax the barrier to the dispatch of a known running
+        // worker. No cached scan predating that dispatch can answer.
+        let joined = command_end_us.and_then(|end| {
+            self.scan_started
+                .get(&workdir)
+                .filter(|start| start.follows(end))
+                .map(|start| start.dispatched)
+        });
+        let cutoff = joined.unwrap_or(requested);
+        if command_end_us.is_some() {
+            self.observe_git_dir(&git_dir, &workdir, requested);
+            if let Some(watch) = self.watches.get_mut(&workdir) {
+                watch.last_command = Some(advance_barrier(watch.last_command, cutoff));
+                watch.generation = Arc::new(());
+            }
+            let last = advance_barrier(self.last_invalidated.get(&workdir).copied(), cutoff);
+            self.last_invalidated.insert(workdir.clone(), last);
         }
-        let status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
+        let mut status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
+        if command_end_us.is_some() && matches!(status, Response::Recent(_)) {
+            status = Response::Refreshing(None);
+        }
         let needs_counts = status == Response::Refreshing(None);
         let refresh = needs_counts || matches!(status, Response::Recent(_));
         // Skip history lookups for callers whose scan budget has expired.
@@ -690,6 +770,7 @@ impl State {
                 deadline - requested,
                 requested,
                 needs_counts,
+                joined.is_some(),
             )
             .map(|budget| requested + budget)
         } else {
@@ -705,11 +786,13 @@ impl State {
         let snapshot_ready = wait_until.map(|deadline| ColdWaiter {
             deadline,
             requested,
+            join_stamp: joined.map(|_| stamp),
             reply: snapshot_ready,
         });
         let wait = wait_until.map(|deadline| {
             self.observe_git_dir(&git_dir, &workdir, requested);
             PromptWait {
+                cutoff,
                 deadline,
                 generation: Arc::downgrade(&self.watches[&workdir].generation),
             }
@@ -728,7 +811,7 @@ impl State {
     }
 
     /// Repaint a prompt that fell back to the branch without counts: now if a
-    /// scan started since its request already installed, otherwise with the
+    /// scan covering its cutoff already installed, otherwise with the
     /// next install.
     fn prompt_fell_back(&mut self, workdir: PathBuf, asked: Instant) {
         if !self.watches.contains_key(&workdir) {
@@ -744,7 +827,7 @@ impl State {
         }
     }
 
-    /// How long a prompt may wait for a scan that starts after its request,
+    /// How long a prompt may wait for an eligible scan,
     /// or `None` when that scan is not expected within `limit`.
     fn wait_budget(
         &self,
@@ -753,16 +836,21 @@ impl State {
         limit: Duration,
         now: Instant,
         needs_counts: bool,
+        joined: bool,
     ) -> Option<Duration> {
         let estimate = self
             .scan_history
             .get(workdir)
             .and_then(|history| history.estimate(git_dir));
-        let running_for = self
-            .scan_started
-            .get(workdir)
-            .map(|started| now.saturating_duration_since(*started));
-        scan_wait_budget(limit, estimate, running_for, needs_counts)
+        let running = self.scan_started.get(workdir).map(|started| {
+            let reusable = joined
+                && self
+                    .last_invalidated
+                    .get(workdir)
+                    .is_none_or(|at| *at <= started.dispatched);
+            (now.saturating_duration_since(started.dispatched), reusable)
+        });
+        scan_wait_budget(limit, estimate, running, needs_counts)
     }
 
     /// Treat a cached scan whose metadata stamp differs from the request's as
@@ -816,6 +904,9 @@ impl State {
             let scan = Arc::clone(&self.scan);
             #[cfg(test)]
             let after_scan = self.after_scan.clone();
+            // A lower bound for estimating reuse. Admission at completion
+            // uses the actual worker start, recorded before reading metadata.
+            let dispatched = ScanStart::now();
             let worker = std::thread::Builder::new()
                 .name("chevrond-git-refresh".into())
                 .spawn(move || {
@@ -836,8 +927,7 @@ impl State {
                     });
                 });
             if worker.is_ok() {
-                self.scan_started
-                    .insert(refresh_key.clone(), Instant::now());
+                self.scan_started.insert(refresh_key.clone(), dispatched);
                 self.refreshing.insert(refresh_key);
             } else {
                 self.refresh_waiters.remove(&refresh_key);
@@ -847,7 +937,7 @@ impl State {
 
     /// Install a finished scan and answer the callers it satisfies. Returns
     /// the callers that still need a newer scan before their deadline: the
-    /// scan predates their request, or an invalidation outdated it.
+    /// scan missed their cutoff, metadata changed or an invalidation won.
     fn finish_refresh(
         &mut self,
         workdir: PathBuf,
@@ -887,7 +977,14 @@ impl State {
         let mut pending = Vec::new();
         for waiter in waiters.into_iter().filter(|waiter| waiter.deadline > now) {
             match current {
-                Some(entry) if entry.computed_at >= waiter.requested => {
+                Some(entry)
+                    if covers_prompt(
+                        entry.computed_at,
+                        waiter.requested,
+                        &entry.stamp,
+                        waiter.join_stamp.as_ref(),
+                    ) =>
+                {
                     let _ = waiter.reply.send(entry.status.clone());
                 }
                 _ => pending.push(waiter),
@@ -1903,8 +2000,9 @@ pub(super) fn spawn_no_watcher(
 #[cfg(kani)]
 mod proofs {
     use super::{
-        Duration, RepoStatus, Response, ScanHistory, TTL, cache_is_fresh, cached_prompt,
-        can_install_scan, scan_after, scan_wait_budget, snapshot_revoked,
+        Duration, RepoStatus, Response, ScanHistory, TTL, advance_barrier, cache_is_fresh,
+        cached_prompt, can_install_scan, command_before_dispatch, covers_prompt, scan_after,
+        scan_wait_budget, snapshot_revoked,
     };
     use crate::daemon::MAX_PROMPT_WAIT;
     use std::path::Path;
@@ -2044,6 +2142,81 @@ mod proofs {
     }
 
     #[kani::proof]
+    fn command_clock_rejects_pre_command_dispatch() {
+        // The command ended at or after the wall sample at dispatch.
+        // Model one clock step of either sign, before or after the command.
+        // In the first case the command-to-request interval is reliable;
+        // in the second, the dispatch-to-command interval is reliable.
+        let sample = || u128::from(kani::any::<u64>());
+        let end = sample();
+        let dispatch = sample();
+        let now = sample();
+        let elapsed = sample();
+        let joins = command_before_dispatch(end, dispatch, now, elapsed);
+        let before_step = dispatch <= end + 1_000;
+        let after_step = now <= end + elapsed + 1_000;
+        if before_step || after_step {
+            assert!(!joins);
+        }
+        assert_eq!(
+            joins,
+            dispatch > end + 1_000 && now > end + elapsed + 1_000 && now <= end + 100_000
+        );
+    }
+
+    #[kani::proof]
+    fn shared_scan_respects_command_and_metadata() {
+        // A later arrival may describe an earlier command. The actor has
+        // also seen zero or more independent watcher events.
+        let command: u64 = kani::any();
+        let previous: Option<u64> = kani::any();
+        let event: Option<u64> = kani::any();
+        let started: u64 = kani::any();
+        let requested: u64 = kani::any();
+        kani::assume(command <= requested);
+        let stamp: u8 = kani::any();
+        let observed: u8 = kani::any();
+        let last = advance_barrier(previous.max(event), command);
+        let accepted = can_install_scan(started, Some(last), None, false)
+            && covers_prompt(started, requested, &stamp, Some(&observed));
+        let after_commands = started > command && previous.is_none_or(|t| started > t);
+        let valid = after_commands && event.is_none_or(|t| started > t);
+        assert_eq!(
+            accepted,
+            valid && (started >= requested || stamp == observed)
+        );
+        assert_eq!(
+            scan_after(started, Some(advance_barrier(previous, command))),
+            after_commands
+        );
+        // A caller without a command marker still needs request ordering.
+        assert_eq!(
+            covers_prompt(started, requested, &stamp, None),
+            started >= requested
+        );
+    }
+
+    #[kani::proof]
+    fn shared_prompt_scan_admission_and_wait() {
+        let limit_ns: u64 = kani::any();
+        kani::assume(u128::from(limit_ns) <= MAX_PROMPT_WAIT.as_nanos());
+        let limit = Duration::from_nanos(limit_ns);
+        let duration = || {
+            let nanos: u32 = kani::any();
+            kani::assume(nanos < 1_000_000_000);
+            Duration::new(kani::any(), nanos)
+        };
+        let estimate = kani::any::<bool>().then(duration);
+        let elapsed = duration();
+        // Only command prompts can join. They have no fallback counts,
+        // so a worker that fits gets the full remaining budget. Compare
+        // the subtraction in production with addition, including overflow.
+        let wait = scan_wait_budget(limit, estimate, Some((elapsed, true)), true);
+        let fits = estimate.is_none_or(|scan| scan <= elapsed.saturating_add(limit));
+        assert_eq!(wait, (limit_ns > 0 && fits).then_some(limit));
+    }
+
+    #[kani::proof]
     fn prompt_scan_admission_and_wait() {
         let limit_ns: u64 = kani::any();
         kani::assume(u128::from(limit_ns) <= MAX_PROMPT_WAIT.as_nanos());
@@ -2053,7 +2226,7 @@ mod proofs {
         let wait = scan_wait_budget(
             Duration::from_nanos(limit_ns),
             estimate.map(Duration::from_nanos),
-            elapsed.map(Duration::from_nanos),
+            elapsed.map(|ns| (Duration::from_nanos(ns), false)),
             needs_counts,
         );
 
@@ -2352,7 +2525,7 @@ mod tests {
                 branch: "main".into(),
                 detached: false,
                 stamp: MetadataStamp::default(),
-                after_command: false,
+                command_end_us: None,
                 reply,
                 snapshot_ready: mpsc::channel().0,
                 deadline: Instant::now(),
@@ -2418,6 +2591,7 @@ mod tests {
                     tx: tx.clone(),
                 },
                 Some(ColdWaiter {
+                    join_stamp: None,
                     deadline: Instant::now() + Duration::from_secs(5),
                     requested: Instant::now(),
                     reply,
@@ -2484,7 +2658,7 @@ mod tests {
                 .record(&root.join(".git"), elapsed);
         };
         let budget = |state: &State, root: &Path| {
-            state.wait_budget(root, &root.join(".git"), ms(300), now, false)
+            state.wait_budget(root, &root.join(".git"), ms(300), now, false, false)
         };
         for elapsed in [600, 600, 20, 20, 20, 20, 20, 20] {
             record(&mut state, a, ms(elapsed));
@@ -2506,7 +2680,7 @@ mod tests {
         let git_dir = workdir.join(".git");
         let now = Instant::now();
         let budget =
-            |state: &State, limit| state.wait_budget(&workdir, &git_dir, limit, now, false);
+            |state: &State, limit| state.wait_budget(&workdir, &git_dir, limit, now, false, false);
         // No history: wait the whole limit once. No limit: never wait.
         assert_eq!(budget(&state, ms(300)), Some(ms(300)));
         assert_eq!(budget(&state, Duration::ZERO), None);
@@ -2528,16 +2702,39 @@ mod tests {
         // A scan that cannot land within the limit is not waited for.
         assert_eq!(budget(&state, ms(100)), None);
         // A running scan started too early to answer: its remainder counts.
-        state
-            .scan_started
-            .insert(workdir.clone(), now.checked_sub(ms(20)).unwrap());
+        state.scan_started.insert(
+            workdir.clone(),
+            ScanStart {
+                dispatched: now.checked_sub(ms(20)).unwrap(),
+                ..ScanStart::now()
+            },
+        );
         assert_eq!(budget(&state, ms(300)), Some(ms(300)));
+        // A command with a cutoff before dispatch needs only the remainder.
+        state
+            .last_invalidated
+            .insert(workdir.clone(), now.checked_sub(ms(21)).unwrap());
+        assert_eq!(
+            state.wait_budget(&workdir, &git_dir, ms(100), now, true, true),
+            Some(ms(100))
+        );
+        state
+            .last_invalidated
+            .insert(workdir.clone(), now.checked_sub(ms(19)).unwrap());
+        assert_eq!(
+            state.wait_budget(&workdir, &git_dir, ms(100), now, true, true),
+            None
+        );
         // The running scan has 100 ms left before the new 120 ms scan.
         assert_eq!(budget(&state, ms(220)), Some(ms(220)));
         assert_eq!(budget(&state, Duration::from_nanos(219_999_999)), None);
-        state
-            .scan_started
-            .insert(workdir.clone(), now.checked_sub(ms(500)).unwrap());
+        state.scan_started.insert(
+            workdir.clone(),
+            ScanStart {
+                dispatched: now.checked_sub(ms(500)).unwrap(),
+                ..ScanStart::now()
+            },
+        );
         assert_eq!(budget(&state, ms(300)), Some(ms(180)));
     }
 
@@ -2591,7 +2788,7 @@ mod tests {
             .or_default()
             .record(&git_dir, Duration::from_millis(20));
         let deadline = Instant::now() + Duration::from_millis(300);
-        let ask = |state: &mut State, branch: &str, after_command| {
+        let ask = |state: &mut State, branch: &str, after_command: bool| {
             let (reply, response) = mpsc::channel();
             let (tx, _rx) = mpsc::channel();
             state.request_prompt_status(
@@ -2601,7 +2798,7 @@ mod tests {
                     branch: branch.into(),
                     detached: false,
                     stamp: MetadataStamp::default(),
-                    after_command,
+                    command_end_us: after_command.then_some(0),
                     reply,
                     snapshot_ready: mpsc::channel().0,
                     deadline,
@@ -2877,6 +3074,105 @@ mod tests {
         changed(&stamp);
     }
 
+    /// Drive a real v2 connection and control the worker timeline relative
+    /// to the handler's deadline. No sleeps or racing shell processes.
+    #[test]
+    fn shared_prompt_reuses_only_a_matching_post_command_scan() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = crate::segments::testutil::init_repo(&root);
+        let git_dir = repo.path();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handler = std::thread::spawn(move || {
+            crate::daemon::listener::handle_connection(
+                server,
+                &tx,
+                &Arc::new(AtomicUsize::new(0)),
+                &Intake::default(),
+                false,
+            );
+        });
+        let mut lines = BufReader::new(client.try_clone().unwrap()).lines();
+        writeln!(client, "HELLO 2").unwrap();
+        assert!(lines.next().unwrap().unwrap().contains("HELLO"));
+        for (age_ms, changed, edited, timed, reuse) in [
+            (5, false, false, true, true),
+            (10, false, false, true, false), // tied with the cutoff
+            (15, false, false, true, false),
+            (5, true, false, true, false),
+            (5, false, true, true, false),
+            (5, false, false, false, false), // older v2 client
+        ] {
+            let mut request = serde_json::json!({
+                "op": "PROMPT", "path": root, "wait_ms": 1000, "after_cmd": true
+            });
+            let wall = unix_us();
+            if timed {
+                request["end_us"] = u64::try_from(wall - 10_000).unwrap().into();
+            }
+            writeln!(client, "{request}").unwrap();
+            let msg = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let StateMsg::GetPromptStatus {
+                deadline,
+                ref branch,
+                ref stamp,
+                ..
+            } = msg
+            else {
+                panic!("expected a prompt");
+            };
+            let asked = deadline.checked_sub(Duration::from_secs(1)).unwrap();
+            let started = asked.checked_sub(Duration::from_millis(age_ms)).unwrap();
+            let mut scan_stamp = stamp.clone();
+            if changed {
+                scan_stamp.file_mode = !scan_stamp.file_mode;
+            }
+            let status = fixture(branch);
+            let mut state = State::new(None, open_memory_db().unwrap());
+            state.ensure_watch(git_dir, &root, started);
+            state.refreshing.insert(root.clone());
+            state.refresh_waiters.insert(root.clone(), Vec::new());
+            state.scan_started.insert(
+                root.clone(),
+                ScanStart {
+                    before: started.checked_sub(Duration::from_micros(2)).unwrap(),
+                    wall_us: wall - u128::from(age_ms) * 1000,
+                    dispatched: started.checked_sub(Duration::from_micros(1)).unwrap(),
+                },
+            );
+            if edited {
+                state.worktree_edited(root.clone(), asked);
+            }
+            state.request_prompt_status(msg, TTL);
+            let pending =
+                state.finish_refresh(root.clone(), git_dir, started, scan_stamp, Some(status));
+            assert_eq!(
+                pending.is_empty(),
+                reuse,
+                "{request}, age={age_ms}, changed={changed}, edited={edited}"
+            );
+            // Without a replacement the listener must show only the branch.
+            drop(pending);
+            let response: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(response["state"], if reuse { "fresh" } else { "branch" });
+            if !reuse {
+                assert!(matches!(
+                    rx.recv().unwrap(),
+                    StateMsg::PromptFellBack { .. }
+                ));
+            }
+        }
+        drop(lines);
+        drop(client);
+        handler.join().unwrap();
+    }
+
     /// A scan that began before a prompt's request can predate the command
     /// the user just ran, such as a push. It must not answer that prompt.
     #[test]
@@ -2893,6 +3189,7 @@ mod tests {
         state.refresh_waiters.insert(
             workdir.clone(),
             vec![ColdWaiter {
+                join_stamp: None,
                 deadline: Instant::now() + Duration::from_secs(5),
                 requested,
                 reply,
@@ -2939,6 +3236,7 @@ mod tests {
         state.refresh_waiters.insert(
             workdir.clone(),
             vec![ColdWaiter {
+                join_stamp: None,
                 deadline: requested + Duration::from_secs(5),
                 requested,
                 reply,
@@ -2994,6 +3292,7 @@ mod tests {
             workdir.clone(),
             (0..MAX_COLD_WAITERS)
                 .map(|_| ColdWaiter {
+                    join_stamp: None,
                     deadline: expired,
                     requested: Instant::now(),
                     reply: mpsc::channel().0,
@@ -3008,6 +3307,7 @@ mod tests {
                 tx,
             },
             Some(ColdWaiter {
+                join_stamp: None,
                 deadline: expired + Duration::from_secs(5),
                 requested: Instant::now(),
                 reply,
@@ -3068,6 +3368,7 @@ mod tests {
             &mut state,
             &quiet,
             Some(ColdWaiter {
+                join_stamp: None,
                 deadline: Instant::now() + Duration::from_secs(10),
                 requested: Instant::now(),
                 reply: waiter,
@@ -4319,7 +4620,7 @@ mod tests {
                 branch: repo.head().unwrap().shorthand().unwrap().into(),
                 detached: false,
                 stamp: MetadataStamp::of(&repo),
-                after_command: true,
+                command_end_us: Some(0),
                 reply: mpsc::channel().0,
                 snapshot_ready: mpsc::channel().0,
                 deadline: Instant::now(),
@@ -4436,6 +4737,7 @@ mod tests {
                     tx: tx.clone(),
                 },
                 Some(ColdWaiter {
+                    join_stamp: None,
                     deadline: Instant::now() + Duration::from_secs(5),
                     requested: Instant::now(),
                     reply: snapshot,

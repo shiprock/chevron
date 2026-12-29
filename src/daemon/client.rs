@@ -225,6 +225,19 @@ fn branch_only(cwd: &Path) -> Option<RepoStatus> {
     Some(RepoStatus::branch_only(&repo))
 }
 
+/// Zsh and Bash expose EPOCHREALTIME with a locale-dependent separator.
+/// Keep integer microseconds and reject coarse or malformed samples.
+fn command_end_us(value: &str) -> Option<u64> {
+    let (secs, fraction) = value.split_once(['.', ','])?;
+    if fraction.len() < 6 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    secs.parse::<u64>()
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(fraction[..6].parse().ok()?)
+}
+
 fn request_response(
     conn: &UnixStream,
     request: &proto::Request,
@@ -239,7 +252,17 @@ fn request_response(
         read_timeout: Some(timeout),
         write_timeout: timeout,
     });
-    let call = Call::from_request(request)?;
+    let mut call = Call::from_request(request)?;
+    if let Call::Prompt {
+        after_cmd: true,
+        end_us,
+        ..
+    } = &mut call
+    {
+        *end_us = std::env::var("CHEVRON_CMD_END")
+            .ok()
+            .and_then(|s| command_end_us(&s));
+    }
     let hello = exchange_frame(&mut reader, "HELLO 2", v2::LIMIT)?;
     if hello == "ERR unsupported%20version\n" {
         // Only an explicit rejection before any application bytes allows a
@@ -659,6 +682,29 @@ mod tests {
     /// of parallel tests compete for CPU. The production `QUERY_TIMEOUT`
     /// (10 ms) is deliberately tight; tests must not depend on it.
     const TEST_TIMEOUT: Duration = Duration::from_millis(500);
+
+    #[test]
+    fn command_clock_accepts_shell_fractions_without_float_rounding() {
+        assert_eq!(
+            command_end_us("1798572039.0494248867"),
+            Some(1_798_572_039_049_424)
+        );
+        assert_eq!(
+            command_end_us("1798572039,000012"),
+            Some(1_798_572_039_000_012)
+        );
+        for invalid in [
+            "",
+            "12",
+            "12.345",
+            "12.123456x",
+            "12.12345é",
+            "-1.000000",
+            "18446744073710.000000",
+        ] {
+            assert_eq!(command_end_us(invalid), None);
+        }
+    }
 
     #[test]
     fn subscribe_preserves_first_buffered_event() {

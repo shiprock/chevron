@@ -224,6 +224,15 @@ policy](../src/daemon/mod.rs) and [actor ordering](../src/daemon/state.rs).
 Clamp the requested scan wait to 1,000 ms. Start its clock at handler entry.
 Zero permits discovery, metadata validation and scheduling with no scan
 wait. The client's independent transport allowance still bounds the lookup.
+For `after_cmd=true`, optional `end_us` gives the shell's command completion
+time in Unix microseconds. The daemon compares it with a running worker's
+dispatch time and checks the result against monotonic elapsed time. Both
+comparisons must show a gap over 1 ms and the command must have ended
+within 100 ms. The actor can then use that dispatch as the command barrier.
+The scan must still pass invalidation and Git metadata checks. With no
+usable timestamp the barrier stays at request processing time. Older
+daemons ignore the field.
+
 Standalone `{"op":"STATUS","path":"/src/app"}` may compute on a miss within its own
 deadline. It can also return `branch` when no stable snapshot is available. Never
 fall through to standalone computation on a v2 prompt timeout.
@@ -249,9 +258,8 @@ different published result. Advance the invalidation generation even on a
 miss. Reject old completions even when the new branch has the same name.
 Recheck a fallback after any wait. Never serve a known invalidated result.
 
-`after_cmd=true` establishes a barrier for that worktree when the actor
-processes the request. Counts must come from a scan started after the
-barrier. If unavailable, return branch only or an error. A later empty Enter
+Counts must come from a scan started after the command barrier. If
+unavailable, return branch only or an error. A later empty Enter
 must not revive pre-command counts. On a lost reply retain the need for a
 barrier until the actor confirms it. A local branch fallback cannot confirm
 it. The shell must retain this pending flag across one-shot CLI invocations.

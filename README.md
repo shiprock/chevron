@@ -241,6 +241,14 @@ deadline, the prompt shows the branch without counts. Pressing Enter again
 or receiving a live redraw cannot bring back pre-command counts. A branch
 switch observed during the wait also cancels the old fallback.
 
+Several shells in one worktree can share a running scan. Zsh and Bash
+with `EPOCHREALTIME` pass the command's finish time to Chevron. Within
+100 ms of that time, the daemon can use a worker dispatched after the
+command if its Git metadata matches the prompt and no newer invalidation
+supersedes it. The wait estimate then includes only the remaining scan time.
+Fish, older shell hooks and requests without a usable timestamp keep the
+stricter rule that a scan must start after the prompt request.
+
 After an empty Enter, a valid snapshot younger than 100 ms is fresh.
 If the scan misses its deadline, the prompt can reuse counts younger than
 30 seconds. A working-tree edit triggers a refresh but still permits this
@@ -450,8 +458,11 @@ and feeds the daemon protocol generated messages, damaged lines and raw bytes.
 calculation in nanoseconds. It covers every remaining budget from zero
 through one second and optional scan estimates and elapsed times that fit
 in a `u64` count of nanoseconds. A running scan's remaining time counts
-toward admission. With no history or no safe cached counts, an admitted
-scan gets the full budget. Otherwise the wait is 150% of the expected
+toward admission. A second scan is budgeted only if the running scan cannot
+answer. For a shared scan, Kani also checks all Rust `Duration` values
+for the estimate and elapsed time against the sum of elapsed time and
+the remaining budget. With no history or no safe cached counts, an
+admitted scan gets the full budget. Otherwise the wait is 150% of the expected
 time, rounded down to nanoseconds, with a 100 ms floor and the caller's
 limit taking precedence. The [deadline model](tests/tla/PromptDeadline.tla)
 checks queueing and timeout ordering separately.
@@ -470,6 +481,14 @@ existing Git directory watch. A standalone scan must also start after the
 last eviction. Tracked refreshes keep their watches through unrelated
 evictions. A result can replace a cached scan with the same start time,
 so the last completion wins a tie.
+
+For shared scans, Kani checks the dispatch decision over three unsigned
+64-bit wall timestamps and a monotonic interval in microseconds. Reuse
+requires both measurements to put dispatch more than 1 ms after command
+completion. This tolerates a clock step on either side of the command
+provided the other interval is accurate within 1 ms. The proof assumes
+a truthful shell timestamp. A separate proof checks delayed commands,
+watcher invalidations, ties and metadata agreement before a shared reply.
 
 For a snapshot matching the Git directory and HEAD, Kani checks the
 standalone freshness decision and the prompt's choice of fresh counts,

@@ -83,6 +83,8 @@ CaptureShutdown KeepBlockedInput INVARIANT InputInOrder
 CaptureShutdown RespectCap INVARIANT CaptureKeepsPrefix
 WarmPrompt WaitForScan INVARIANT SnapshotOnlyAtDeadline
 WarmPrompt RequireRequestOrder INVARIANT ScanReplyIsCurrent
+WarmPrompt ReuseShared PROPERTY ShareEligibleScan
+WarmPrompt CheckSharedStamp INVARIANT ScanReplyIsCurrent
 WarmPrompt DropInvalidated INVARIANT NoKnownStaleCounts
 WarmPrompt CheckStamp INVARIANT MetadataChangeNeverShowsOldCounts
 WarmPrompt.slow CheckStamp INVARIANT MetadataChangeNeverShowsOldCounts

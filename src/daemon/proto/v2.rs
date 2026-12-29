@@ -125,6 +125,8 @@ pub(crate) enum Call {
         path: Vec<u8>,
         wait_ms: u64,
         after_cmd: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end_us: Option<u64>,
     },
     CmdStart(CmdStartEvent),
     CmdEnd(CmdEndEvent),
@@ -177,6 +179,7 @@ impl Call {
                 path: path.as_os_str().as_bytes().to_vec(),
                 wait_ms: wait.as_millis().try_into().ok()?,
                 after_cmd: *after_command,
+                end_us: None,
             },
             Request::CmdStart(e) => Self::CmdStart(e.clone()),
             Request::CmdEnd(e) => Self::CmdEnd(e.clone()),
