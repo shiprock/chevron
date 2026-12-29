@@ -230,7 +230,8 @@ proptest! {
                 }
                 Event::MoveGitDir { worktree } => {
                     let repo = &mut worktrees[worktree];
-                    repo.git_dir += 1;
+                    // Return to a previously observed path on every second move.
+                    repo.git_dir ^= 1;
                     repo.generation += 1;
                     state.register_watch(&gitdir(worktree, repo.git_dir), &paths[worktree], now);
                 }

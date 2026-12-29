@@ -60,6 +60,7 @@ WatchCoverage Replan PROPERTY NewDirEventuallyWatched
 WatchCoverage CompareListing PROPERTY NewDirEventuallyWatched
 WatchReplacement KeepDiscovery INVARIANT WatchTracksDiscovery
 WatchReplacement VerifyEpoch INVARIANT NoObsoleteSnapshot
+WatchReplacement DropSnapshot INVARIANT NoObsoleteSnapshot
 StalledRefresh ShareRequests INVARIANT UniqueRefresh
 StalledRefresh HonorBudget PROPERTY CallerEventuallyGetsReply
 RefreshRecovery HasTimeout PROPERTY HealthyRepoRecovers

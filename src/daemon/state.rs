@@ -1139,6 +1139,9 @@ impl State {
         self.watches.insert(workdir.to_path_buf(), new);
         if let Some(old) = old {
             if old.git_dir != git_dir {
+                // The original path can return before another scan installs.
+                // Its old counts must not become a fallback again.
+                self.cache.remove(workdir);
                 self.last_invalidated.insert(workdir.to_path_buf(), now);
             }
             self.unwatch_unused(&old);
@@ -1981,6 +1984,25 @@ mod tests {
             state
                 .get(workdir, &workdir.join("new.git"), test_ttl())
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn restoring_a_git_directory_does_not_revive_fallback_counts() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let workdir = Path::new("/repo");
+        let original = workdir.join("old.git");
+        let started = Instant::now();
+        assert!(state.insert(workdir, &original, fixture("main"), started));
+        // The two discoveries can have identical metadata stamps. No
+        // filesystem notification or new scan has arrived in between.
+        let switched = started + Duration::from_millis(1);
+        state.observe_git_dir(&workdir.join("new.git"), workdir, switched);
+        let restored = switched + Duration::from_millis(1);
+        state.observe_git_dir(&original, workdir, restored);
+        assert_eq!(
+            state.prompt_status_at(workdir, &original, ("main", false), TTL, restored),
+            Response::Refreshing(None)
         );
     }
 

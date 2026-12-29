@@ -585,7 +585,9 @@ when the filesystem event from an A → B → A checkout has reached the cache
 actor. `WatchReplacement.tla` and the Rust
 reference test cover moving or replacing the Git directory. A late scan
 cannot restore the previous watch or install after two observed
-replacements have restored the original pathname.
+replacements have restored the original pathname. Replacing the watch
+also discards the cached snapshot. Disabling `DropSnapshot` retains counts
+that could be served as a fallback when the original pathname returns.
 
 `LiveCache.tla` also covers replacement of a live worktree's watch set.
 An edit between dropping the old watch and installing the replacement

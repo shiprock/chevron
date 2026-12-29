@@ -1,6 +1,6 @@
 ---- MODULE WatchReplacement ----
 EXTENDS Integers
-CONSTANTS KeepDiscovery, VerifyEpoch
+CONSTANTS KeepDiscovery, VerifyEpoch, DropSnapshot
 VARIABLES epoch, watched, scan, cached
 vars == <<epoch, watched, scan, cached>>
 
@@ -10,7 +10,8 @@ DiscoverReplacement ==
     /\ epoch < 2
     /\ epoch' = epoch + 1
     \* The second replacement can restore the original directory path.
-    /\ watched' = epoch' % 2 /\ cached' = -1
+    /\ watched' = epoch' % 2
+    /\ cached' = IF DropSnapshot THEN -1 ELSE cached
     /\ UNCHANGED scan
 
 Start ==
