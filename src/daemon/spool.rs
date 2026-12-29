@@ -90,23 +90,17 @@ fn spool_event_in(dir: &Path, req: &proto::Request, cap: usize, now: SystemTime)
         Err(error) if error.kind() == io::ErrorKind::NotFound => kind == "begin",
         Err(_) => return false,
     };
-    let needed = 1 + usize::from(extra_reservation);
     let Ok(files) = read_entries(dir) else {
         return false;
     };
-    let mut occupied = files.len();
-    if occupied.saturating_add(needed) > cap {
-        for path in &files {
-            if path != &slot && expire_reservation(path, now) {
-                occupied -= 1;
-            }
-            if occupied.saturating_add(needed) <= cap {
-                break;
-            }
-        }
-        if occupied.saturating_add(needed) > cap {
-            return false;
-        }
+    let shortage = slots_to_reclaim(files.len(), cap, extra_reservation);
+    let reclaimed = files
+        .iter()
+        .filter(|&path| path != &slot && expire_reservation(path, now))
+        .take(shortage)
+        .count();
+    if reclaimed < shortage {
+        return false;
     }
 
     // Publish the reservation first. A process crash between renames can
@@ -128,6 +122,13 @@ fn spool_event_in(dir: &Path, req: &proto::Request, cap: usize, now: SystemTime)
         }
         false
     }
+}
+
+/// A new request needs one entry, plus a marker for an unreserved start.
+/// An end replacing its own marker bypasses the capacity check.
+fn slots_to_reclaim(occupied: usize, cap: usize, extra_reservation: bool) -> usize {
+    let needed = 1 + usize::from(extra_reservation);
+    occupied.saturating_add(needed).saturating_sub(cap)
 }
 
 fn reservation_path(dir: &Path, id: &str) -> PathBuf {
@@ -295,6 +296,34 @@ fn read_entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::slots_to_reclaim;
+
+    #[kani::proof]
+    fn reclaim_only_the_slots_needed_for_publication() {
+        let occupied: usize = kani::any();
+        let cap: usize = kani::any();
+        let reclaimable: usize = kani::any();
+        let extra_reservation = kani::any();
+        // The writer counts entries in a Vec<PathBuf>.
+        kani::assume(occupied <= isize::MAX as usize);
+        kani::assume(reclaimable <= occupied);
+
+        let shortage = slots_to_reclaim(occupied, cap, extra_reservation);
+        let reclaimed = shortage.min(reclaimable);
+        let needed = if extra_reservation { 2 } else { 1 };
+        let fits = occupied - reclaimable + needed <= cap;
+        assert_eq!(reclaimed == shortage, fits);
+        if fits {
+            let published = occupied - reclaimed + needed;
+            assert!(published <= cap);
+            // If we removed anything, one fewer removal would overflow.
+            assert!(reclaimed == 0 || published == cap);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +608,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(duration, 1);
+    }
+
+    #[test]
+    fn a_new_start_reclaims_only_two_expired_markers_at_capacity() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("spool");
+        let now = SystemTime::now();
+        for id in ["a", "b", "c"] {
+            assert!(spool_event_in(&dir, &start_event(id), 6, now));
+        }
+        let later = SystemTime::now() + RESERVATION_LEASE + Duration::from_secs(1);
+        assert!(spool_event_in(&dir, &start_event("new"), 6, later));
+        let full = entries(&dir);
+        assert_eq!(full.len(), 6);
+        assert!(full.contains(&reservation_path(&dir, "new")));
+        // One more expired marker is available, but the end needs no space.
+        assert!(spool_event_in(&dir, &end_event("new"), 6, later));
+        assert_eq!(entries(&dir), full);
     }
 
     #[test]

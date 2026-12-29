@@ -446,6 +446,14 @@ time, rounded down to nanoseconds, with a 100 ms floor and the caller's
 limit taking precedence. The [deadline model](tests/tla/PromptDeadline.tla)
 checks queueing and timeout ordering separately.
 
+For the [history spool](src/daemon/spool.rs), Kani checks the minimum
+number of slots a writer must reclaim for a request and any new reservation.
+It covers every capacity and every possible directory entry count held in
+the writer's vector, including counts above the cap. Filesystem tests check
+that cleanup stops once the request fits and that a matching end replaces
+its marker even at capacity. The [spool models](tests/tla/README.md#spool-reservations)
+cover competing writers, crashes, and reservation expiry.
+
 Kani also checks the
 [V2 percent decoder](src/daemon/proto/v2.rs) on every one- to three-byte
 UTF-8 string starting with `%`. It proves that two hexadecimal digits
@@ -464,6 +472,7 @@ cargo install --locked kani-verifier --version '=0.69.0'
 cargo kani setup
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
+cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness spool::proofs
 cargo test --lib --locked --no-default-features --features daemon,vendored-libgit2 \
   -- --ignored --exact daemon::proto::v2::tests::path_bytes_round_trip_exhaustively
 ```
