@@ -446,6 +446,15 @@ time, rounded down to nanoseconds, with a 100 ms floor and the caller's
 limit taking precedence. The [deadline model](tests/tla/PromptDeadline.tla)
 checks queueing and timeout ordering separately.
 
+For [Git cache admission](src/daemon/state.rs), Kani checks every ordering
+of scan start times and optional cutoffs using symbolic `u64` ticks.
+A scan must start strictly after the last invalidation and match any
+existing Git directory watch. A standalone scan must also start after the
+last eviction. Tracked refreshes keep their watches through unrelated
+evictions. A result can replace a cached scan with the same start time,
+so the last completion wins a tie. The [Git cache models](tests/tla/README.md#git-cache)
+check sequences of actor events.
+
 For the [history spool](src/daemon/spool.rs), Kani checks the minimum
 number of slots a writer must reclaim for a request and any new reservation.
 It covers every capacity and every possible directory entry count held in

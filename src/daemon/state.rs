@@ -137,6 +137,22 @@ impl ScanHistory {
     }
 }
 
+/// A tie cannot establish that a scan began after an invalidation or eviction.
+fn scan_after<T: Copy + Ord>(started: T, cutoff: Option<T>) -> bool {
+    cutoff.is_none_or(|at| started > at)
+}
+
+/// Completions may arrive out of order. Equal scan start times can replace
+/// each other, but a completion must never move the actor's watch.
+fn can_install_scan<T: Copy + Ord>(
+    started: T,
+    invalidated: Option<T>,
+    cached: Option<T>,
+    git_dir_changed: bool,
+) -> bool {
+    !git_dir_changed && scan_after(started, invalidated) && cached.is_none_or(|at| started >= at)
+}
+
 /// A running scan started too early to answer, so its remainder comes first.
 /// Without history, give the first scan the entire remaining budget.
 fn scan_wait_budget(
@@ -939,7 +955,7 @@ impl State {
         stamp: MetadataStamp,
         now: Instant,
     ) -> bool {
-        if self.last_eviction.is_some_and(|at| computed_at <= at) {
+        if !scan_after(computed_at, self.last_eviction) {
             return false;
         }
         self.install_at(workdir, git_dir, status, computed_at, stamp, now)
@@ -955,23 +971,15 @@ impl State {
         now: Instant,
     ) -> bool {
         self.last_query.insert(workdir.to_path_buf(), now);
-        // Computes run off-thread, so results arrive out of order with
-        // FS events and with each other. Keep only a result that is
-        // newer than both the last invalidation and the cached entry, and
-        // never let a completion change the actor's Git directory mapping.
-        let outdated = self
-            .watches
-            .get(workdir)
-            .is_some_and(|watch| watch.git_dir != git_dir)
-            || self
-                .last_invalidated
+        let accepted = can_install_scan(
+            computed_at,
+            self.last_invalidated.get(workdir).copied(),
+            self.cache.get(workdir).map(|entry| entry.computed_at),
+            self.watches
                 .get(workdir)
-                .is_some_and(|inv| *inv >= computed_at)
-            || self
-                .cache
-                .get(workdir)
-                .is_some_and(|e| e.computed_at > computed_at);
-        if !outdated {
+                .is_some_and(|watch| watch.git_dir != git_dir),
+        );
+        if accepted {
             self.ensure_watch(git_dir, workdir, now);
             self.cache.insert(
                 workdir.to_path_buf(),
@@ -983,7 +991,7 @@ impl State {
                 },
             );
         }
-        !outdated
+        accepted
     }
 
     fn ensure_watch(&mut self, git_dir: &Path, workdir: &Path, now: Instant) {
@@ -1874,8 +1882,32 @@ pub(super) fn spawn_no_watcher(
 
 #[cfg(kani)]
 mod proofs {
-    use super::{Duration, scan_wait_budget};
+    use super::{Duration, can_install_scan, scan_after, scan_wait_budget};
     use crate::daemon::MAX_PROMPT_WAIT;
+
+    #[kani::proof]
+    fn git_cache_admission() {
+        // Only ordering matters. Symbolic ticks cover all orderings of
+        // Instant values, including ties, without reading a system clock.
+        let started: u64 = kani::any();
+        let invalidated: Option<u64> = kani::any();
+        let cached: Option<u64> = kani::any();
+        let evicted: Option<u64> = kani::any();
+        let git_dir_changed = kani::any();
+        let tracked = can_install_scan(started, invalidated, cached, git_dir_changed);
+        let standalone = scan_after(started, evicted) && tracked;
+
+        // Compute the earliest admissible tick independently. Widen before
+        // adding one so even a cutoff at u64::MAX has a successor.
+        let after = |cutoff: Option<u64>| cutoff.map_or(0, |at| u128::from(at) + 1);
+        let earliest = after(invalidated).max(u128::from(cached.unwrap_or(0)));
+        let start = u128::from(started);
+        assert_eq!(tracked, !git_dir_changed && start >= earliest);
+        assert_eq!(
+            standalone,
+            !git_dir_changed && start >= earliest.max(after(evicted))
+        );
+    }
 
     #[kani::proof]
     fn prompt_scan_admission_and_wait() {
@@ -3651,19 +3683,45 @@ mod tests {
         state.insert(&workdir, &git_dir, fixture("master"), Instant::now());
 
         let compute_started = Instant::now();
-        state.invalidate_for_event_paths(&[git_dir.join("index")]);
-        state.insert(&workdir, &git_dir, fixture("stale"), compute_started);
+        let invalidated = compute_started + Duration::from_nanos(1);
+        state.invalidate_at(&[git_dir.join("index")], invalidated);
+        assert!(!state.insert(&workdir, &git_dir, fixture("stale"), compute_started));
         assert!(
             state.get(&workdir, &git_dir, test_ttl()).is_none(),
             "a result computed before the invalidation must not be cached"
         );
 
-        // A compute started after the invalidation is current.
-        state.insert(&workdir, &git_dir, fixture("fresh"), Instant::now());
+        assert!(!state.insert(&workdir, &git_dir, fixture("tied"), invalidated));
+        let after = invalidated + Duration::from_nanos(1);
+        assert!(state.insert(&workdir, &git_dir, fixture("fresh"), after));
         assert_eq!(
             state.get(&workdir, &git_dir, test_ttl()).unwrap().branch,
             "fresh"
         );
+    }
+
+    #[test]
+    fn tracked_scan_can_replace_a_tied_entry_unless_invalidated() {
+        let workdir = PathBuf::from("/r");
+        let git_dir = workdir.join(".git");
+        for invalidate in [false, true] {
+            let mut state = State::new(None, open_memory_db().unwrap());
+            let started = Instant::now();
+            state.refreshing.insert(workdir.clone());
+            assert!(state.insert(&workdir, &git_dir, fixture("standalone"), started));
+            if invalidate {
+                state.invalidate_at(&[git_dir.join("HEAD")], started);
+            }
+            state.finish_refresh(
+                workdir.clone(),
+                &git_dir,
+                started,
+                MetadataStamp::default(),
+                Some(fixture("tracked")),
+            );
+            let expected = if invalidate { "standalone" } else { "tracked" };
+            assert_eq!(state.cache[&workdir].status, fixture(expected));
+        }
     }
 
     /// Two concurrent handlers: the slower one started first and must

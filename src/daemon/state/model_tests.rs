@@ -114,7 +114,11 @@ fn a_scan_from_before_eviction_does_not_resurrect_invalidated_counts() {
         !state.cache.contains_key(&worktree),
         "a completion from before eviction installed an invalidated snapshot"
     );
-    let after_eviction = state.last_eviction.unwrap() + Duration::from_nanos(1);
+    let evicted = state.last_eviction.unwrap();
+    assert!(!state.insert(&worktree, &directory, old.status(), evicted));
+    assert!(!state.last_query.contains_key(&worktree));
+    assert!(!state.watches.contains_key(&worktree));
+    let after_eviction = evicted + Duration::from_nanos(1);
     let new = Scan {
         started: after_eviction,
         id: 2,
