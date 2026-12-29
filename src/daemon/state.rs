@@ -314,9 +314,29 @@ struct ColdWaiter {
     reply: Sender<RepoStatus>,
 }
 
-impl CacheEntry {
-    fn is_fresh(&self, now: Instant, ttl: Duration) -> bool {
-        now.duration_since(self.computed_at) < ttl
+fn cache_is_fresh(age: Duration, ttl: Duration, invalidated: bool) -> bool {
+    age < ttl && !invalidated
+}
+
+fn snapshot_revoked<T: Copy + Ord>(started: T, metadata: Option<T>, command: Option<T>) -> bool {
+    !scan_after(started, metadata) || !scan_after(started, command)
+}
+
+/// A working-tree edit forces a refresh but permits a bounded fallback.
+/// Only look up metadata and command barriers when a fallback is possible.
+fn cached_prompt(
+    status: &RepoStatus,
+    age: Duration,
+    ttl: Duration,
+    invalidated: bool,
+    revoked: impl FnOnce() -> bool,
+) -> Response {
+    if cache_is_fresh(age, ttl, invalidated) {
+        Response::Status(Some(status.clone()))
+    } else if age < MAX_STALE_AGE && !revoked() {
+        Response::Recent(status.clone())
+    } else {
+        Response::Refreshing(None)
     }
 }
 
@@ -544,7 +564,14 @@ impl State {
         self.last_query.insert(workdir.to_path_buf(), now);
         self.cache
             .get(workdir)
-            .filter(|e| e.git_dir == git_dir && self.is_fresh(workdir, e, now, ttl))
+            .filter(|e| {
+                e.git_dir == git_dir
+                    && cache_is_fresh(
+                        now.duration_since(e.computed_at),
+                        ttl,
+                        self.was_invalidated(workdir, e),
+                    )
+            })
             .map(|e| e.status.clone())
     }
 
@@ -561,25 +588,21 @@ impl State {
         self.observe_git_dir(git_dir, workdir, observed);
     }
 
-    fn is_fresh(&self, workdir: &Path, entry: &CacheEntry, now: Instant, ttl: Duration) -> bool {
-        entry.is_fresh(now, ttl) && !self.was_invalidated(workdir, entry)
-    }
-
     fn was_invalidated(&self, workdir: &Path, entry: &CacheEntry) -> bool {
-        self.last_invalidated
-            .get(workdir)
-            .is_some_and(|at| *at >= entry.computed_at)
+        !scan_after(
+            entry.computed_at,
+            self.last_invalidated.get(workdir).copied(),
+        )
     }
 
     fn snapshot_invalidated(&self, workdir: &Path, entry: &CacheEntry) -> bool {
-        self.last_metadata_change
-            .get(workdir)
-            .is_some_and(|at| *at >= entry.computed_at)
-            || self
-                .watches
+        snapshot_revoked(
+            entry.computed_at,
+            self.last_metadata_change.get(workdir).copied(),
+            self.watches
                 .get(workdir)
-                .and_then(|watch| watch.last_command)
-                .is_some_and(|at| at >= entry.computed_at)
+                .and_then(|watch| watch.last_command),
+        )
     }
 
     fn prompt_status(
@@ -600,26 +623,20 @@ impl State {
         ttl: Duration,
         now: Instant,
     ) -> Response {
-        let entry = self.cache.get(workdir).filter(|entry| {
+        let Some(entry) = self.cache.get(workdir).filter(|entry| {
             entry.git_dir == git_dir
                 && (entry.status.branch.as_str(), entry.status.detached) == head
-        });
-        if let Some(entry) = entry {
-            self.last_query.insert(workdir.to_path_buf(), now);
-            if self.is_fresh(workdir, entry, now, ttl) {
-                return Response::Status(Some(entry.status.clone()));
-            }
-        }
-        // A bounded-age snapshot is a fallback while the caller waits for a
-        // newer scan. One that predates a Git metadata change is known to be
-        // wrong, such as ahead counts after a push, and is never served. A
-        // working-tree edit leaves it servable until the refresh repaints.
-        match entry.filter(|entry| {
-            entry.is_fresh(now, MAX_STALE_AGE) && !self.snapshot_invalidated(workdir, entry)
-        }) {
-            Some(entry) => Response::Recent(entry.status.clone()),
-            None => Response::Refreshing(None),
-        }
+        }) else {
+            return Response::Refreshing(None);
+        };
+        self.last_query.insert(workdir.to_path_buf(), now);
+        cached_prompt(
+            &entry.status,
+            now.duration_since(entry.computed_at),
+            ttl,
+            self.was_invalidated(workdir, entry),
+            || self.snapshot_invalidated(workdir, entry),
+        )
     }
 
     /// Answer a prompt from the cache and queue a refresh when the answer is
@@ -1885,7 +1902,10 @@ pub(super) fn spawn_no_watcher(
 
 #[cfg(kani)]
 mod proofs {
-    use super::{Duration, can_install_scan, scan_after, scan_wait_budget};
+    use super::{
+        Duration, RepoStatus, Response, TTL, cache_is_fresh, cached_prompt, can_install_scan,
+        scan_after, scan_wait_budget, snapshot_revoked,
+    };
     use crate::daemon::MAX_PROMPT_WAIT;
 
     #[kani::proof]
@@ -1910,6 +1930,38 @@ mod proofs {
             standalone,
             !git_dir_changed && start >= earliest.max(after(evicted))
         );
+    }
+
+    #[kani::proof]
+    fn cache_freshness_and_fallback() {
+        let seconds: u64 = kani::any();
+        let nanos: u32 = kani::any();
+        kani::assume(nanos < 1_000_000_000);
+        let age = Duration::new(seconds, nanos);
+        let started: u64 = kani::any();
+        let edit: Option<u64> = kani::any();
+        let metadata: Option<u64> = kani::any();
+        let command: Option<u64> = kani::any();
+
+        // The actor records all three events in last_invalidated. Metadata
+        // and commands also have individual barriers against fallback.
+        let last = edit.max(metadata).max(command);
+        let invalidated = !scan_after(started, last);
+        let response = cached_prompt(&RepoStatus::default(), age, TTL, invalidated, || {
+            snapshot_revoked(started, metadata, command)
+        });
+
+        // Check the production windows in integer nanoseconds and classify
+        // each event independently, including events tied with scan start.
+        let elapsed = u128::from(seconds) * 1_000_000_000 + u128::from(nanos);
+        let since_scan = |event: Option<u64>| event.is_some_and(|at| at >= started);
+        let safe = !since_scan(metadata) && !since_scan(command);
+        let fresh = safe && !since_scan(edit) && elapsed < 100_000_000;
+        let usable = safe && elapsed < 30_000_000_000;
+        assert_eq!(cache_is_fresh(age, TTL, invalidated), fresh);
+        assert_eq!(matches!(response, Response::Status(Some(_))), fresh);
+        assert_eq!(matches!(response, Response::Recent(_)), usable && !fresh);
+        assert_eq!(matches!(response, Response::Refreshing(None)), !usable);
     }
 
     #[kani::proof]
@@ -2051,7 +2103,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_only_reuses_snapshots_for_the_same_gitdir() {
+    fn prompt_only_reuses_snapshots_for_the_same_gitdir_and_head() {
         let mut state = State::new(None, open_memory_db().unwrap());
         let workdir = PathBuf::from("/repo");
         let git_dir = workdir.join(".git");
@@ -2066,10 +2118,8 @@ mod tests {
             state.prompt_status(&workdir, &git_dir, ("other", false), test_ttl()),
             Response::Refreshing(None)
         );
-        state.invalidate_for_event_paths(&[git_dir.join("HEAD")]);
-        assert!(state.get(&workdir, &git_dir, test_ttl()).is_none());
         assert_eq!(
-            state.prompt_status(&workdir, &git_dir, ("main", false), test_ttl()),
+            state.prompt_status(&workdir, &git_dir, ("main", true), Duration::ZERO),
             Response::Refreshing(None)
         );
         assert_eq!(
@@ -2077,18 +2127,21 @@ mod tests {
                 &workdir,
                 &workdir.join("other.git"),
                 ("main", false),
-                test_ttl()
+                Duration::ZERO
             ),
+            Response::Refreshing(None)
+        );
+        state.invalidate_for_event_paths(&[git_dir.join("HEAD")]);
+        assert!(state.get(&workdir, &git_dir, test_ttl()).is_none());
+        assert_eq!(
+            state.prompt_status(&workdir, &git_dir, ("main", false), test_ttl()),
             Response::Refreshing(None)
         );
         assert!(!state.insert(&workdir, &git_dir, fixture("outdated"), started));
     }
 
-    /// Age alone never changes the reply: an entry older than a second is
-    /// served as-is (it used to come back STALE and paint a `~` that the
-    /// live repaint then removed, shifting the prompt).
     #[test]
-    fn aged_snapshot_is_served_as_recent() {
+    fn prompt_freshness_and_fallback_end_at_their_exact_cutoffs() {
         let mut state = State::new(None, open_memory_db().unwrap());
         let workdir = PathBuf::from("/repo");
         let git_dir = workdir.join(".git");
@@ -2102,16 +2155,25 @@ mod tests {
             MetadataStamp::default(),
             stored
         ));
-        assert_eq!(
-            state.prompt_status_at(
-                &workdir,
-                &git_dir,
-                ("main", false),
-                TTL,
-                stored + Duration::from_secs(2)
+        let tick = Duration::from_nanos(1);
+        for (age, expected) in [
+            (
+                TTL.checked_sub(tick).unwrap(),
+                Response::Status(Some(status.clone())),
             ),
-            Response::Recent(status)
-        );
+            (TTL, Response::Recent(status.clone())),
+            (
+                MAX_STALE_AGE.checked_sub(tick).unwrap(),
+                Response::Recent(status),
+            ),
+            (MAX_STALE_AGE, Response::Refreshing(None)),
+        ] {
+            assert_eq!(
+                state.prompt_status_at(&workdir, &git_dir, ("main", false), TTL, stored + age),
+                expected,
+                "age {age:?}"
+            );
+        }
     }
 
     /// A refresh that reproduces the served counts must not wake live
@@ -2167,18 +2229,22 @@ mod tests {
             MetadataStamp::default(),
             stored
         ));
-        let later = stored + Duration::from_millis(1);
-        state.worktree_edited(workdir.clone(), later);
+        state.worktree_edited(workdir.clone(), stored);
+        assert!(state.get(&workdir, &git_dir, test_ttl()).is_none());
         let aged = stored + TTL + Duration::from_millis(1);
-        assert_eq!(
-            state.prompt_status_at(&workdir, &git_dir, ("main", false), TTL, aged),
-            Response::Recent(status)
-        );
-        state.invalidate_worktree(workdir.clone(), later);
-        assert_eq!(
-            state.prompt_status_at(&workdir, &git_dir, ("main", false), TTL, aged),
-            Response::Refreshing(None)
-        );
+        for now in [stored, aged] {
+            assert_eq!(
+                state.prompt_status_at(&workdir, &git_dir, ("main", false), TTL, now),
+                Response::Recent(status.clone())
+            );
+        }
+        state.invalidate_worktree(workdir.clone(), stored);
+        for now in [stored, aged] {
+            assert_eq!(
+                state.prompt_status_at(&workdir, &git_dir, ("main", false), TTL, now),
+                Response::Refreshing(None)
+            );
+        }
     }
 
     /// A prompt that asked while the snapshot was invalidated showed the

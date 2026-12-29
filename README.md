@@ -233,9 +233,11 @@ deadline, the prompt shows the branch without counts. Pressing Enter again
 or receiving a live redraw cannot bring back pre-command counts. A branch
 switch observed during the wait also cancels the old fallback.
 
-After an empty Enter, a valid snapshot up to 100 ms old is current enough,
-and an older valid one is the fallback when the scan misses the wait. Edits
-made by other programs can show one prompt late. With live refresh on, the
+After an empty Enter, a valid snapshot younger than 100 ms is fresh.
+If the scan misses its deadline, the prompt can reuse counts younger than
+30 seconds. A working-tree edit triggers a refresh but still permits this
+fallback. Changing the worktree's Git directory discards the snapshot,
+even if the original path returns. With live refresh on, the
 prompt repaints when counts arrive. Otherwise they appear on the following
 prompt. Standalone Git queries still wait for a full result.
 
@@ -452,8 +454,16 @@ A scan must start strictly after the last invalidation and match any
 existing Git directory watch. A standalone scan must also start after the
 last eviction. Tracked refreshes keep their watches through unrelated
 evictions. A result can replace a cached scan with the same start time,
-so the last completion wins a tie. The [Git cache models](tests/tla/README.md#git-cache)
-check sequences of actor events.
+so the last completion wins a tie.
+
+For a snapshot matching the Git directory and HEAD, Kani checks the
+standalone freshness decision and the prompt's choice of fresh counts,
+fallback counts or a miss. It covers every Rust `Duration` for the snapshot
+age and every ordering of scan start, working-tree edit, metadata change
+and command. The proof assumes the actor records the most recent edit,
+metadata change or command as the invalidation time.
+The [Git cache models](tests/tla/README.md#git-cache)
+and Rust tests check event sequences, including revocation during a wait.
 
 For the [history spool](src/daemon/spool.rs), Kani checks the minimum
 number of slots a writer must reclaim for a request and any new reservation.
