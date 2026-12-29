@@ -481,6 +481,13 @@ exactly leaves the truncation flag clear until another byte arrives.
 A zero per-file limit saves no bytes. The [capture model](tests/tla/README.md#capture-pty-shutdown)
 checks that output still reaches the terminal during shutdown.
 
+For the [PTY input queue](src/pty.rs) shared by capture and host, Kani
+checks a write and its immediate retry for every queue up to eight bytes.
+Short writes leave exactly the unsent bytes in order. An interrupt retries
+the same bytes. A full PTY or a zero-byte write leaves them queued until
+the next poll. A broken pipe clears the queue. A nonblocking pipe test
+checks that a terminal reply stays behind typed input under backpressure.
+
 Kani also checks the
 [V2 percent decoder](src/daemon/proto/v2.rs) on every one- to three-byte
 UTF-8 string starting with `%`. It proves that two hexadecimal digits
@@ -501,6 +508,7 @@ cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harn
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness spool::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness capture::proofs
+cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness pty::proofs
 cargo test --lib --locked --no-default-features --features daemon,vendored-libgit2 \
   -- --ignored --exact daemon::proto::v2::tests::path_bytes_round_trip_exhaustively
 ```

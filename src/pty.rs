@@ -253,9 +253,6 @@ fn install_sigwinch_handler() {
 
 // ── IO write helper ─────────────────────────────────────────────────────────
 
-/// Write all of `buf` to `fd`, retrying on EINTR and short writes.
-/// Returns Ok(()) on full success, Err otherwise (caller may drop
-/// the error if best-effort is fine).
 /// Terminal input on its way into the child's PTY.
 ///
 /// A PTY queues only so much unread input. A blocking write of more — a
@@ -282,19 +279,25 @@ impl PendingInput {
 
     /// Hand the PTY as much as it takes now.
     pub(crate) fn flush(&mut self, master: BorrowedFd<'_>) {
+        self.flush_with(|bytes| {
+            // SAFETY: write from a live slice for its length.
+            let n = unsafe { libc::write(master.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+            usize::try_from(n).map_err(|_| std::io::Error::last_os_error().kind())
+        });
+    }
+
+    fn flush_with(&mut self, mut write: impl FnMut(&[u8]) -> Result<usize, std::io::ErrorKind>) {
+        use std::io::ErrorKind;
+
         while !self.0.is_empty() {
-            // SAFETY: write from a buffer we own, for its length.
-            let n =
-                unsafe { libc::write(master.as_raw_fd(), self.0.as_ptr().cast(), self.0.len()) };
-            if let Ok(n @ 1..) = usize::try_from(n) {
-                self.0.drain(..n);
-                continue;
-            }
-            match std::io::Error::last_os_error().kind() {
-                std::io::ErrorKind::Interrupted => {}
-                std::io::ErrorKind::WouldBlock => return,
+            match write(&self.0) {
+                Ok(0) | Err(ErrorKind::WouldBlock) => return,
+                Ok(n) => {
+                    self.0.drain(..n);
+                }
+                Err(ErrorKind::Interrupted) => {}
                 // The child's side is gone: nobody is left to read it.
-                _ => self.0.clear(),
+                Err(_) => self.0.clear(),
             }
         }
     }
@@ -302,6 +305,7 @@ impl PendingInput {
 
 pub(crate) use crate::process::set_nonblocking;
 
+/// Write all of `buf` to `fd`, retrying on EINTR and short writes.
 pub(crate) fn write_all(fd: BorrowedFd<'_>, mut buf: &[u8]) -> std::io::Result<()> {
     let fd = fd.as_raw_fd();
     while !buf.is_empty() {
@@ -324,10 +328,123 @@ pub(crate) fn write_all(fd: BorrowedFd<'_>, mut buf: &[u8]) -> std::io::Result<(
     Ok(())
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::PendingInput;
+    use std::io::ErrorKind;
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn pending_input_keeps_unsent_suffix() {
+        let input: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= input.len());
+        // Keep the allocation concrete while varying the logical length.
+        let mut pending = PendingInput(input.to_vec());
+        pending.0.truncate(len);
+        let n: usize = kani::any();
+        kani::assume(n <= len);
+        let result = match kani::any::<u8>() {
+            0 => Err(ErrorKind::Interrupted),
+            1 => Err(ErrorKind::WouldBlock),
+            2 => Err(ErrorKind::BrokenPipe),
+            _ => Ok(n),
+        };
+        let accepted = result.unwrap_or(0);
+        let suffix = &input[accepted..len];
+        let mut calls = 0;
+        // Check one arbitrary write from any queue in the bound. Block
+        // the next attempt to inspect the exact bytes offered on retry.
+        pending.flush_with(|bytes| {
+            calls += 1;
+            if calls == 1 {
+                assert!(bytes == &input[..len]);
+                result
+            } else {
+                assert!(bytes == suffix);
+                Err(ErrorKind::WouldBlock)
+            }
+        });
+        let retry = !suffix.is_empty() && (accepted > 0 || result == Err(ErrorKind::Interrupted));
+        assert_eq!(calls, usize::from(len > 0) + usize::from(retry));
+        if result == Err(ErrorKind::BrokenPipe) {
+            assert!(pending.is_empty());
+        } else {
+            assert!(pending.0 == suffix);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn partial_writes_retry_only_the_unsent_suffix() {
+        use std::io::ErrorKind::{Interrupted, WouldBlock};
+
+        let mut input = PendingInput(b"abcdef".to_vec());
+        let mut writes = [Ok(2), Err(Interrupted), Ok(1), Err(WouldBlock)].into_iter();
+        let mut received = Vec::new();
+        input.flush_with(|bytes| {
+            let n = writes.next().unwrap()?;
+            received.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        });
+        assert_eq!(received, b"abc");
+        assert_eq!(input.0, b"def");
+
+        let mut zero = Some(0);
+        input.flush_with(|_| Ok(zero.take().unwrap()));
+        assert_eq!(input.0, b"def");
+        input.flush_with(|bytes| {
+            received.push(bytes[0]);
+            Ok(1)
+        });
+        assert!(input.is_empty());
+        assert_eq!(received, b"abcdef");
+    }
+
+    #[test]
+    fn terminal_reply_follows_typed_input_after_backpressure() {
+        use std::fs::File;
+        use std::io::{ErrorKind, Read, Write};
+        use std::os::fd::AsFd;
+
+        let (read, write) = pipe_cloexec_nonblocking().unwrap();
+        let mut reader = File::from(read);
+        let mut writer = File::from(write);
+        // Fill the pipe without depending on the platform's pipe capacity.
+        let mut filled = 0;
+        loop {
+            match writer.write(&[0; 4096]) {
+                Ok(0) => panic!("pipe made no progress"),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let mut input = PendingInput::default();
+        let typed = [b'x'; 4096];
+        let reply = b"\x1b[2;5R";
+        input.push(writer.as_fd(), &typed);
+        assert!(!input.is_empty());
+        input.push(writer.as_fd(), reply);
+
+        let mut received = Vec::new();
+        while !input.is_empty() {
+            let err = reader.read_to_end(&mut received).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::WouldBlock);
+            let before = input.0.len();
+            input.flush(writer.as_fd());
+            assert!(input.0.len() < before);
+        }
+        drop(writer);
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(&received[filled..], [typed.as_slice(), reply].concat());
+    }
 
     #[test]
     fn openpty_returns_a_master_slave_pair_of_distinct_fds() {

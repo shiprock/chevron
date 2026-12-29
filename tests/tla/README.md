@@ -614,6 +614,13 @@ with data still available.
 | `PeerHangsUp`, `ReadOutput` | The loop reads on `POLLIN` or `POLLHUP`. It copies every output chunk to the terminal and saves only the prefix permitted by the file cap. |
 | `Finish` | After child exit, a poll with no buffered output lets the loop return even if a descendant still holds the slave open. |
 
+The master can accept any prefix of the pending input, including zero
+bytes. `InputInOrder` checks that the bytes sent followed by the bytes
+still queued reconstruct the entire original input. Disabling
+`KeepBlockedInput` loses the suffix when a write makes no progress.
+The model assumes a live input channel until shutdown. The Rust proof
+also checks how the queue handles a broken pipe.
+
 On each read the model uses the file's remaining budget and marks truncation
 if the chunk loses bytes. `CaptureKeepsPrefix` checks the result against
 the entire stream displayed so far. The model also checks input order,

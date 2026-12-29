@@ -109,6 +109,8 @@ jobs:
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness spool::proofs
       - name: Verify capture size limits and truncation
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness capture::proofs
+      - name: Verify PTY input ordering and retries
+        run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness pty::proofs
       - name: Exhaust V2 path byte strings up to length three
         run: >-
           cargo test --lib --locked --no-default-features --features daemon,vendored-libgit2

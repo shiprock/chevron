@@ -1,7 +1,8 @@
 ---- MODULE CaptureShutdown ----
 EXTENDS Naturals, Sequences
 
-CONSTANTS Cap, DrainAfterExit, ReadHup, StopWithoutHangup, PreserveWriteOrder, RespectCap
+CONSTANTS Cap, DrainAfterExit, ReadHup, StopWithoutHangup, PreserveWriteOrder,
+          KeepBlockedInput, RespectCap
 
 Input == <<"a", "b", "c">>
 Output == <<"one", "two", "three", "four", "five">>
@@ -24,13 +25,14 @@ QueueInput ==
     /\ inputQueued' = TRUE /\ pending' = Input
     /\ UNCHANGED <<phase, hangup, sent, emitted, displayed, captured, truncated>>
 
-\* The master may take one byte and leave the rest queued. Doing nothing
-\* when the master is full is stuttering. Output can progress independently.
+\* A short write accepts a prefix. Zero progress leaves the queue intact.
 WriteInput ==
     /\ phase \in {"running", "exited"} /\ Len(pending) > 0
-    /\ LET i == IF PreserveWriteOrder THEN 1 ELSE Len(pending)
-       IN /\ sent' = Append(sent, pending[i])
-          /\ pending' = SubSeq(pending, 1, i - 1) \o SubSeq(pending, i + 1, Len(pending))
+    /\ \E n \in 0..Len(pending):
+          /\ sent' = sent \o (IF PreserveWriteOrder THEN SubSeq(pending, 1, n)
+                              ELSE SubSeq(pending, Len(pending) - n + 1, Len(pending)))
+          /\ pending' = IF n = 0 /\ ~KeepBlockedInput THEN <<>>
+                        ELSE SubSeq(pending, n + 1, Len(pending))
     /\ UNCHANGED <<phase, hangup, inputQueued, emitted, displayed, captured, truncated>>
 
 EmitOutput ==
@@ -76,7 +78,7 @@ Next ==
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(ObserveExit) /\ WF_vars(ReadOutput) /\ WF_vars(Finish)
 
-InputInOrder == sent = SubSeq(Input, 1, Len(sent))
+InputInOrder == sent \o pending = (IF inputQueued THEN Input ELSE <<>>)
 CaptureKeepsPrefix ==
     /\ captured = SubSeq(displayed, 1, Min(Len(displayed), Cap))
     /\ truncated = (Len(displayed) > Cap)

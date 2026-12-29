@@ -79,6 +79,7 @@ CaptureShutdown DrainAfterExit INVARIANT DrainsBeforeExit
 CaptureShutdown ReadHup INVARIANT DrainsBeforeExit
 CaptureShutdown StopWithoutHangup PROPERTY ReturnsAfterChildExit
 CaptureShutdown PreserveWriteOrder INVARIANT InputInOrder
+CaptureShutdown KeepBlockedInput INVARIANT InputInOrder
 CaptureShutdown RespectCap INVARIANT CaptureKeepsPrefix
 WarmPrompt WaitForScan INVARIANT SnapshotOnlyAtDeadline
 WarmPrompt RequireRequestOrder INVARIANT ScanReplyIsCurrent
