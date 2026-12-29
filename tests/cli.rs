@@ -241,6 +241,101 @@ fn git_dirty_repo_shows_dirty_indicator() {
         .stdout(predicate::str::contains("+"));
 }
 
+#[cfg(all(feature = "daemon", target_os = "macos"))]
+#[test]
+fn standby_scanner_takes_the_next_repo_at_dispatch_and_is_reaped_on_shutdown() {
+    use chevron::daemon::{
+        listener,
+        proto::{self, Request, Response},
+        state,
+    };
+    use std::io::{Read, Write};
+    use std::os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixStream,
+    };
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let wrapper = root.join("scanner");
+    symlink(env!("CARGO_BIN_EXE_chevron"), root.join("real")).unwrap();
+    // Refuse a second cold launch so a successful second scan proves
+    // the first standby was actually used.
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+dir=${0%/*}
+if [ "$#" -eq 2 ] && [ "$2" = --standby-v1 ]; then
+    echo $$ >> "$dir/standbys"
+elif [ -e "$dir/standbys" ]; then
+    exit 1
+fi
+exec "$dir/real" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (tx, actor) =
+        state::spawn_with_scanner(state::TTL, state::open_db(root).unwrap(), false, wrapper)
+            .unwrap();
+    let scan = |path| {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        for request in [
+            Request::Hello(proto::PROTO_VERSION),
+            Request::PromptStatusWait {
+                path,
+                wait: Duration::from_secs(5),
+                after_command: true,
+            },
+            Request::Quit,
+        ] {
+            writeln!(client, "{}", proto::encode_request(&request)).unwrap();
+        }
+        listener::handle_connection(
+            server,
+            &tx,
+            &std::sync::Arc::default(),
+            &state::Intake::default(),
+            false,
+        );
+        let mut replies = String::new();
+        client.read_to_string(&mut replies).unwrap();
+        let Response::Status(Some(status)) =
+            proto::decode_response(replies.lines().nth(1).unwrap()).unwrap()
+        else {
+            panic!("missing scan result: {replies}");
+        };
+        status.untracked
+    };
+    let pids = || {
+        std::fs::read_to_string(root.join("standbys"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.parse::<i32>().ok())
+            .collect::<Vec<_>>()
+    };
+    let first = root.join("first");
+    init_repo(&first);
+    assert_eq!(scan(first), 0);
+    wait_until("first standby", 5, || !pids().is_empty());
+    let second = root.join("another repo");
+    init_repo(&second);
+    std::fs::write(second.join("edit"), "new").unwrap();
+    assert_eq!(scan(second), 1);
+    wait_until("replacement standby", 5, || pids().len() == 2);
+    tx.send(state::StateMsg::Shutdown).unwrap();
+    actor.join().unwrap();
+    for pid in pids() {
+        // SAFETY: signal zero only tests whether the child still exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+}
+
 #[test]
 fn zero_git_wait_serves_cached_counts_but_never_after_a_command() {
     let tmp = TempDir::new().unwrap();

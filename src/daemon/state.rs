@@ -1765,9 +1765,7 @@ pub fn spawn_with_scanner(
     watch: bool,
     executable: PathBuf,
 ) -> std::io::Result<(Sender<StateMsg>, JoinHandle<()>)> {
-    let scan = Arc::new(move |workdir: &Path, git_dir: &Path| {
-        git_scan::scan(&executable, workdir, git_dir)
-    });
+    let scan = Arc::new(git_scan::scanner(executable));
     spawn_inner(ttl, db, watch, scan)
 }
 

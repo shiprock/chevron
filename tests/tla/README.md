@@ -132,10 +132,17 @@ before reap.
 
 | Model action | Rust transition |
 |---|---|
-| `Dispatch` | The state actor takes the next FIFO request and starts a supervisor. |
+| `Prepare`, `Retire` | On macOS, one manager fills a shared standby slot after successful scans and reaps an unused child on idle expiry. The model allows a refill at any time to cover delayed signals from earlier scans. |
+| `Dispatch` | The state actor takes the next FIFO request and starts a supervisor. It claims the standby if available or launches a child. Only then does a scanner receive the repo paths. |
 | `Expire`, `Reap` | The supervisor terminates the child at its five-second deadline, discards any output and reaps it before reporting failure. |
 | `FinishQuiet` | The child emits its snapshot and exits successfully. The actor installs the result if it still passes the cache validity checks. |
 | `Tick` | The listener's independent 100 ms cold wait expires and returns branch information. |
+
+`BoundedScans` limits active scans to four. `BoundedChildren` includes the
+one additional idle process. Disabling `SingleStandby` lets two refills
+create separate children while all four slots are busy. The macOS CLI
+regression dispatches a standby to a repo created after launch and checks
+that shutdown reaps its replacement.
 
 The [supervisor](../../src/daemon/git_scan.rs) assumes the OS can kill and
 reap the child. A child blocked in uninterruptible kernel I/O retains its

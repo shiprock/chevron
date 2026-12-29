@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -31,40 +31,242 @@ pub(super) fn daemon_executable() -> io::Result<std::path::PathBuf> {
     }
 }
 
-pub(super) fn scan(executable: &Path, workdir: &Path, git_dir: &Path) -> Option<RepoStatus> {
-    let mut command = Command::new(executable);
-    command.arg(COMMAND).arg(workdir).arg(git_dir);
-    supervise(command, SCAN_TIMEOUT)
+pub(super) fn scanner(executable: PathBuf) -> impl Fn(&Path, &Path) -> Option<RepoStatus> {
+    #[cfg(target_os = "macos")]
+    let standby = standby::Standby::start(executable.clone(), Duration::from_secs(30));
+    move |workdir, git_dir| {
+        let mut command = Command::new(&executable);
+        command.arg(COMMAND).arg(workdir).arg(git_dir);
+        #[cfg(target_os = "macos")]
+        if let Some(standby) = &standby {
+            return standby.scan(command, workdir, git_dir);
+        }
+        supervise(command, SCAN_TIMEOUT)
+    }
 }
 
-pub(super) fn supervise(mut command: Command, timeout: Duration) -> Option<RepoStatus> {
-    let (parent, child_io) = UnixStream::pair().ok()?;
-    command
-        .stdin(OwnedFd::from(child_io.try_clone().ok()?))
-        .stdout(OwnedFd::from(child_io))
-        .stderr(Stdio::null());
+pub(super) fn supervise(command: Command, timeout: Duration) -> Option<RepoStatus> {
     let deadline = Instant::now() + timeout;
-    let mut child = crate::process::ChildGuard::spawn(&mut command).ok()?;
-    // The builder retains stdio descriptors for reuse. Close its copies
-    // so the parent can see EOF when the child exits.
-    drop(command);
+    Worker::spawn(command)?.finish(deadline)
+}
 
-    let result = read_result(&parent, deadline);
-    if result.is_some() {
+struct Worker {
+    child: crate::process::ChildGuard,
+    socket: UnixStream,
+}
+
+impl Worker {
+    fn spawn(mut command: Command) -> Option<Self> {
+        let (socket, child_io) = UnixStream::pair().ok()?;
+        command
+            .stdin(OwnedFd::from(child_io.try_clone().ok()?))
+            .stdout(OwnedFd::from(child_io))
+            .stderr(Stdio::null());
+        let child = crate::process::ChildGuard::spawn(&mut command).ok()?;
+        // Drop the builder's stdio copies so we can see EOF on child exit.
+        Some(Self { child, socket })
+    }
+
+    fn finish(mut self, deadline: Instant) -> Option<RepoStatus> {
+        let result = read_result(&self.socket, deadline)?;
         // EOF can become visible just before the kernel reports child exit.
         while let Some(remaining) = remaining(deadline) {
-            match child.try_wait() {
-                Ok(Some(status)) => return result.filter(|_| status.success()),
-                Ok(None) => std::thread::sleep(remaining.min(Duration::from_millis(1))),
-                Err(_) => break,
+            match self.child.try_wait().ok()? {
+                Some(status) => return status.success().then_some(result),
+                None => std::thread::sleep(remaining.min(Duration::from_millis(1))),
+            }
+        }
+        // On all failures ChildGuard kills and reaps before the supervisor
+        // returns its slot. No partial result can be published.
+        None
+    }
+}
+
+// Starting a new image dominates small scans on macOS. Keep one disposable
+// child off the critical path, independent of worktree and refresh slots.
+#[cfg(target_os = "macos")]
+mod standby {
+    use super::{COMMAND, SCAN_TIMEOUT, Worker, remaining};
+    use crate::segments::git::RepoStatus;
+    use std::ffi::OsString;
+    use std::io::{self, BufRead, Read, Write};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    pub(super) const ARG: &str = "--standby-v1";
+    const PATH_LIMIT: usize = libc::PATH_MAX as usize;
+
+    pub(super) struct Standby {
+        slot: Arc<Mutex<Option<Worker>>>,
+        refill: Option<mpsc::SyncSender<()>>,
+        manager: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Standby {
+        pub(super) fn start(executable: PathBuf, idle: Duration) -> Option<Self> {
+            let slot = Arc::new(Mutex::new(None));
+            let (tx, rx) = mpsc::sync_channel(1);
+            let shared = Arc::clone(&slot);
+            let manager = thread::Builder::new()
+                .name("chevron-scan-standby".into())
+                .spawn(move || maintain(&shared, &rx, &executable, idle))
+                .ok()?;
+            Some(Self {
+                slot,
+                refill: Some(tx),
+                manager: Some(manager),
+            })
+        }
+
+        pub(super) fn scan(
+            &self,
+            cold: Command,
+            workdir: &Path,
+            git_dir: &Path,
+        ) -> Option<RepoStatus> {
+            let deadline = Instant::now() + SCAN_TIMEOUT;
+            // Never wait for another supervisor, a spawn, or a reap under
+            // the lock. A failed handoff uses the original scan budget.
+            let ready = self
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let worker = ready
+                .filter(|worker| dispatch(&worker.socket, workdir, git_dir, deadline))
+                .or_else(|| remaining(deadline).and_then(|_| Worker::spawn(cold)))?;
+            let status = worker.finish(deadline)?;
+            if let Some(tx) = &self.refill {
+                let _ = tx.try_send(());
+            }
+            Some(status)
+        }
+    }
+
+    // Only this thread fills the slot. A burst of completions needs
+    // just one pending wakeup. After expiry, sleep until the next success.
+    fn maintain(
+        slot: &Mutex<Option<Worker>>,
+        rx: &mpsc::Receiver<()>,
+        executable: &Path,
+        idle: Duration,
+    ) {
+        let lock = || slot.lock().unwrap_or_else(PoisonError::into_inner);
+        while rx.recv().is_ok() {
+            loop {
+                if lock().is_none() {
+                    let mut command = Command::new(executable);
+                    command.arg(COMMAND).arg(ARG);
+                    let Some(worker) = Worker::spawn(command) else {
+                        break;
+                    };
+                    *lock() = Some(worker);
+                }
+                match rx.recv_timeout(idle) {
+                    Ok(()) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let expired = lock().take();
+                        drop(expired);
+                        break;
+                    }
+                }
             }
         }
     }
-    // Discard partial results and do not free the slot until the process
-    // is reaped. A timed-out attempt has no publication path after this.
-    let _ = child.kill();
-    let _ = child.wait();
-    None
+
+    impl Drop for Standby {
+        fn drop(&mut self) {
+            self.refill.take();
+            if let Some(manager) = self.manager.take() {
+                let _ = manager.join();
+            }
+        }
+    }
+
+    // Unix paths can contain newlines and arbitrary non-UTF-8 bytes. Use
+    // two NUL-terminated paths in a single bounded write. A short write
+    // cannot start Git and the caller discards the child.
+    fn dispatch(
+        mut socket: &UnixStream,
+        workdir: &Path,
+        git_dir: &Path,
+        deadline: Instant,
+    ) -> bool {
+        let Some(timeout) = remaining(deadline) else {
+            return false;
+        };
+        let mut request = Vec::new();
+        for path in [workdir, git_dir] {
+            let bytes = path.as_os_str().as_bytes();
+            if bytes.len() >= PATH_LIMIT {
+                return false;
+            }
+            request.extend_from_slice(bytes);
+            request.push(0);
+        }
+        socket.set_write_timeout(Some(timeout)).is_ok()
+            && socket.write(&request).ok() == Some(request.len())
+    }
+
+    pub(super) fn read_path(input: &mut impl BufRead) -> io::Result<OsString> {
+        let mut bytes = Vec::new();
+        input.take(PATH_LIMIT as u64).read_until(0, &mut bytes)?;
+        if bytes.pop() != Some(0) || !bytes.starts_with(b"/") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(OsString::from_vec(bytes))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn dispatch_preserves_raw_paths_and_rejects_incomplete_frames() {
+            let (parent, child) = UnixStream::pair().unwrap();
+            let workdir = Path::new(std::ffi::OsStr::from_bytes(b"/a\n\xff"));
+            let git_dir = Path::new("/elsewhere/.git/worktrees/b");
+            assert!(dispatch(
+                &parent,
+                workdir,
+                git_dir,
+                Instant::now() + SCAN_TIMEOUT
+            ));
+            drop(parent);
+            let mut input = io::BufReader::new(child);
+            assert_eq!(read_path(&mut input).unwrap(), workdir);
+            assert_eq!(read_path(&mut input).unwrap(), git_dir);
+            assert!(read_path(&mut input).is_err());
+            assert!(read_path(&mut b"/truncated".as_slice()).is_err());
+            assert!(read_path(&mut b"relative\0".as_slice()).is_err());
+            assert!(read_path(&mut [b'/'; PATH_LIMIT + 1].as_slice()).is_err());
+        }
+
+        #[test]
+        fn dispatched_child_that_never_reads_is_reaped_at_the_scan_deadline() {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "kill -STOP $$"]);
+            let worker = Worker::spawn(command).unwrap();
+            let pid = i32::try_from(worker.child.id()).unwrap();
+            let end = Instant::now() + Duration::from_millis(250);
+            assert!(dispatch(
+                &worker.socket,
+                Path::new("/a"),
+                Path::new("/b"),
+                end
+            ));
+            assert!(worker.finish(end).is_none());
+            // SAFETY: signal zero only tests for existence.
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        }
+    }
 }
 
 fn remaining(deadline: Instant) -> Option<Duration> {
@@ -103,13 +305,22 @@ pub(super) fn compute(workdir: &Path, git_dir: &Path) -> Option<RepoStatus> {
 /// and stdout. An engine call can block even when the supervisor goes away.
 #[doc(hidden)]
 pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let (Some(workdir), Some(git_dir), None) = (args.next(), args.next(), args.next()) else {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    let (workdir, git_dir) = match (args.next(), args.next(), args.next()) {
+        (Some(workdir), Some(git_dir), None) => (workdir, git_dir),
+        #[cfg(target_os = "macos")]
+        (Some(arg), None, None) if arg == standby::ARG => {
+            let mut input = io::stdin().lock();
+            (
+                standby::read_path(&mut input)?,
+                standby::read_path(&mut input)?,
+            )
+        }
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     std::thread::Builder::new()
         .name("chevron-scan-parent".into())
         .spawn(|| {
-            // No control bytes are sent. EOF means the daemon exited,
+            // Dispatch is complete. EOF means the daemon exited,
             // including when it was killed without a shutdown handler.
             let _ = io::stdin().read_exact(&mut [0]);
             // SAFETY: This private helper owns no persistent state. Exit

@@ -188,6 +188,12 @@ up to 64 worktrees, evicting the least recently queried one without a
 running refresh. It combines duplicate refresh requests and runs up to
 four refreshes at once, taking queued work in arrival order.
 
+On macOS, after a successful refresh the daemon prepares one scanner
+process for the next request across all repos. It receives the paths
+and starts reading Git only when a refresh gets a slot. It scans once
+and exits. The daemon retires an unused scanner after 30 idle seconds.
+If no scanner is ready, the refresh launches its own immediately.
+
 Interactive prompts show the Git branch on the first paint. When the cached
 counts may be out of date, the prompt waits for a scan that starts after it
 asks, for as long as that scan can be expected to finish within the prompt's
