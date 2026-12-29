@@ -107,7 +107,7 @@ jobs:
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
       - name: Verify spool capacity and reservation accounting
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness spool::proofs
-      - name: Verify capture size limits and truncation
+      - name: Verify capture size limits, truncation and retention
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness capture::proofs
       - name: Verify PTY input ordering and retries
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness pty::proofs

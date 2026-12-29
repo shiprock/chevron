@@ -519,36 +519,49 @@ pub fn prune_outputs(dir: &Path, now: SystemTime, policy: &RetentionPolicy) -> u
         return 0;
     };
     // `DirEntry::metadata` does not follow symlinks, so a link is not a file.
-    let mut logs: Vec<(SystemTime, u64, PathBuf)> = entries
+    let mut logs: Vec<_> = entries
         .filter_map(Result::ok)
         .filter(|entry| is_capture_log(&entry.file_name()))
         .filter_map(|entry| {
             let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
-            Some((meta.modified().ok()?, meta.len(), entry.path()))
+            // A modification time in the future reads as age zero.
+            let age = now
+                .duration_since(meta.modified().ok()?)
+                .unwrap_or_default();
+            Some((age, meta.len(), entry.path()))
         })
         .collect();
-    logs.sort_by_key(|&(modified, ..)| modified);
+    prune_logs(&mut logs, policy, |path| {
+        std::fs::remove_file(path).map_err(|e| e.kind())
+    })
+}
 
-    let mut total: u64 = logs.iter().map(|&(_, len, _)| len).sum();
+fn prune_logs<T>(
+    logs: &mut [(Duration, u64, T)],
+    policy: &RetentionPolicy,
+    mut remove: impl FnMut(&T) -> Result<(), std::io::ErrorKind>,
+) -> usize {
+    logs.sort_by_key(|&(age, ..)| std::cmp::Reverse(age));
+    // At most usize::MAX lengths of at most u64::MAX fit in u128.
+    // Saturation would lose bytes we still need to count after eviction.
+    let mut total: u128 = logs.iter().map(|&(_, len, _)| u128::from(len)).sum();
     let mut removed = 0;
     // Oldest first: once a log is too young to expire and the budget is
     // met, every later log is too.
-    for (modified, len, path) in &logs {
-        // A modification time in the future reads as age zero.
-        let age = now.duration_since(*modified).unwrap_or_default();
+    for &(age, len, ref path) in logs.iter() {
         let expired = policy.max_age.is_some_and(|max| age > max);
-        let over_budget = policy.max_total_bytes.is_some_and(|max| total > max);
+        let over_budget = policy
+            .max_total_bytes
+            .is_some_and(|max| total > u128::from(max));
         if age < PRUNE_GRACE || !(expired || over_budget) {
             break;
         }
-        match std::fs::remove_file(path) {
-            Ok(()) => {
-                removed += 1;
-                total -= len;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => total -= len,
-            Err(_) => {}
+        match remove(path) {
+            Ok(()) => removed += 1,
+            Err(std::io::ErrorKind::NotFound) => {}
+            Err(_) => continue,
         }
+        total -= u128::from(len);
     }
     removed
 }
@@ -615,7 +628,65 @@ fn now_unix_ms() -> i64 {
 
 #[cfg(kani)]
 mod proofs {
-    use super::CaptureProgress;
+    use super::{CaptureProgress, Duration, RetentionPolicy, prune_logs};
+    use std::io::ErrorKind;
+
+    fn duration() -> Duration {
+        let nanos: u32 = kani::any();
+        kani::assume(nanos < 1_000_000_000);
+        Duration::new(kani::any(), nanos)
+    }
+
+    fn outcome() -> Result<(), ErrorKind> {
+        if kani::any() {
+            Ok(())
+        } else if kani::any() {
+            Err(ErrorKind::NotFound)
+        } else {
+            Err(ErrorKind::PermissionDenied)
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn retention_evicts_oldest_until_limits_are_met() {
+        let policy = RetentionPolicy {
+            max_age: if kani::any() { Some(duration()) } else { None },
+            max_total_bytes: kani::any(),
+        };
+        let ages = [duration(), duration()];
+        let sizes: [u64; 2] = kani::any();
+        let results = [outcome(), outcome()];
+        let mut logs = [(ages[0], sizes[0], 0), (ages[1], sizes[1], 1)];
+        let mut attempts = [None; 2];
+        let mut count = 0;
+        let removed = prune_logs(&mut logs, &policy, |&id| {
+            attempts[count] = Some(id);
+            count += 1;
+            results[id]
+        });
+
+        // Check both candidates independently, even when the loop stopped.
+        // Recompute the size from the files still present after each attempt.
+        let order = if ages[0] >= ages[1] { [0, 1] } else { [1, 0] };
+        let mut remaining = sizes;
+        let mut successes = 0;
+        for (i, id) in order.into_iter().enumerate() {
+            let total = u128::from(remaining[0]) + u128::from(remaining[1]);
+            let within_age = policy.max_age.is_none_or(|max| ages[id] <= max);
+            let fits = total <= policy.max_total_bytes.map_or(u128::MAX, u128::from);
+            if ages[id].as_secs() < 3600 || (within_age && fits) {
+                assert_eq!(attempts[i], None);
+            } else {
+                assert_eq!(attempts[i], Some(id));
+                if results[id] != Err(ErrorKind::PermissionDenied) {
+                    remaining[id] = 0;
+                }
+                successes += usize::from(results[id].is_ok());
+            }
+        }
+        assert_eq!(removed, successes);
+    }
 
     #[kani::proof]
     fn capture_keeps_exact_prefix() {
@@ -666,6 +737,41 @@ mod tests {
             .set_modified(now - age)
             .unwrap();
         path
+    }
+
+    #[test]
+    fn prune_counts_logical_bytes_beyond_u64() {
+        let len = 1_u64 << 62;
+        let mut logs = [
+            (4 * HOUR, len, 0),
+            (3 * HOUR, len, 1),
+            (2 * HOUR, len, 2),
+            (HOUR, len, 3),
+        ];
+        let mut attempts = Vec::new();
+        let removed = prune_logs(&mut logs, &policy(None, Some(len)), |&id| {
+            attempts.push(id);
+            Ok(())
+        });
+        assert_eq!(attempts, [0, 1, 2]);
+        assert_eq!(removed, 3);
+    }
+
+    #[test]
+    fn prune_respects_exact_age_grace_and_size_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let now = UNIX_EPOCH + 20_000 * DAY;
+        let at_limit = log(tmp.path(), now, DAY, 10);
+        let at_grace = log(tmp.path(), now, HOUR, 10);
+        let recent = log(tmp.path(), now, Duration::from_secs(3599), 10);
+        assert_eq!(
+            prune_outputs(tmp.path(), now, &policy(Some(DAY), Some(30))),
+            0
+        );
+        assert_eq!(prune_outputs(tmp.path(), now, &policy(None, Some(10))), 2);
+        assert!(!at_limit.exists());
+        assert!(!at_grace.exists());
+        assert!(recent.exists());
     }
 
     #[test]

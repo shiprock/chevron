@@ -481,6 +481,15 @@ exactly leaves the truncation flag clear until another byte arrives.
 A zero per-file limit saves no bytes. The [capture model](tests/tla/README.md#capture-pty-shutdown)
 checks that output still reaches the terminal during shutdown.
 
+For capture retention, Kani checks the production pruning loop on two logs
+with arbitrary ages and `u64` lengths, including tied timestamps and totals
+above `u64::MAX`. It checks oldest-first attempts, the one-hour grace period,
+and when to stop for every combination of age and size limits. A successful
+deletion and a missing file both free their recorded bytes, but only a
+successful deletion counts toward the reported number removed. Other errors
+leave the bytes in the budget. Filesystem tests cover timestamp boundaries,
+future timestamps and file selection.
+
 For the [PTY input queue](src/pty.rs) shared by capture and host, Kani
 checks a write and its immediate retry for every queue up to eight bytes.
 Short writes leave exactly the unsent bytes in order. An interrupt retries
