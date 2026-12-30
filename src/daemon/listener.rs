@@ -886,9 +886,8 @@ mod tests {
         .unwrap();
         let connect = || {
             let stream = UnixStream::connect(&path).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            // A saturated listener can close before setsockopt on macOS.
+            super::super::bound_next_read(&stream, Duration::from_secs(2)).unwrap();
             stream
         };
         let mut held = Client::new(connect());
