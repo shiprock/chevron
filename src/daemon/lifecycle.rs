@@ -167,15 +167,7 @@ impl Jobs {
         name: &'static str,
         run: impl FnOnce(&Cancellation) + Send + 'static,
     ) -> io::Result<()> {
-        let mut index = 0;
-        while index < self.0.len() {
-            if self.0[index].1.is_finished() {
-                let (_, handle) = self.0.swap_remove(index);
-                let _ = handle.join();
-            } else {
-                index += 1;
-            }
-        }
+        crate::process::reap_finished(&mut self.0);
         let cancel = Arc::new(Cancellation::default());
         let token = Arc::clone(&cancel);
         let handle = spawn_named(name, move || run(&token))?;
@@ -205,10 +197,6 @@ pub(super) fn spawn_detached(
     spawn_named(name, run).map(drop)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "single spawn point for owned and explicitly detached daemon threads"
-)]
 fn spawn_named(
     name: &'static str,
     run: impl FnOnce() + Send + 'static,
@@ -216,13 +204,11 @@ fn spawn_named(
     // Register before spawn so a slow start cannot look like a clean shutdown.
     #[cfg(test)]
     let active = registry::Registration::new(name);
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            #[cfg(test)]
-            let _active = active;
-            run();
-        })
+    crate::process::spawn_thread(name, move || {
+        #[cfg(test)]
+        let _active = active;
+        run();
+    })
 }
 
 #[cfg(test)]
@@ -520,6 +506,8 @@ pub fn serve() -> io::Result<()> {
     // the lifecycle subcommand has no way to surface them later.
     let db = state::open_db(&state_dir)
         .map_err(|e| io::Error::other(format!("open commands.db: {e}")))?;
+    #[cfg(not(test))]
+    super::git_scan::enable_helpers()?;
     let (state_tx, state_join) = state::spawn(state::TTL, db)?;
 
     // Events queued while no daemon was running — also by a chevron

@@ -102,7 +102,7 @@ fn a_scan_from_before_eviction_does_not_resurrect_invalidated_counts() {
         id: 1,
         started: began,
     };
-    state.register_watch(&directory, &worktree, Instant::now());
+    state.register_watch(&directory, &worktree, Instant::now(), &directory);
     state.last_query.insert(worktree.clone(), began);
 
     state.invalidate_at(&[directory.join("HEAD")], began + Duration::from_nanos(1));
@@ -142,12 +142,17 @@ fn a_tracked_scan_installs_after_unrelated_evictions() {
     let quiet_git = quiet.join(".git");
     let began = Instant::now();
     state.refreshing.insert(quiet.clone());
-    state.register_watch(&quiet_git, &quiet, Instant::now());
+    state.register_watch(&quiet_git, &quiet, Instant::now(), &quiet_git);
     state.last_query.insert(quiet.clone(), began);
 
     for id in 0..3 {
         let other = PathBuf::from(format!("/other/{id}"));
-        state.register_watch(&other.join(".git"), &other, Instant::now());
+        state.register_watch(
+            &other.join(".git"),
+            &other,
+            Instant::now(),
+            &other.join(".git"),
+        );
         state.last_query.insert(other.clone(), Instant::now());
         state.evict_lru();
         assert!(!state.last_query.contains_key(&other));
@@ -184,7 +189,7 @@ proptest! {
         let paths = [PathBuf::from("/worktrees/0"), PathBuf::from("/worktrees/1")];
         let mut now = Instant::now();
         for (w, path) in paths.iter().enumerate() {
-            state.register_watch(&gitdir(w, 0), path, now);
+            state.register_watch(&gitdir(w, 0), path, now, &gitdir(w, 0));
         }
 
         for (step, (elapsed, event)) in history.into_iter().enumerate() {
@@ -233,7 +238,7 @@ proptest! {
                     // Return to a previously observed path on every second move.
                     repo.git_dir ^= 1;
                     repo.generation += 1;
-                    state.register_watch(&gitdir(worktree, repo.git_dir), &paths[worktree], now);
+                    state.register_watch(&gitdir(worktree, repo.git_dir), &paths[worktree], now, &gitdir(worktree, repo.git_dir));
                 }
                 Event::Read { worktree } => {
                     let repo = &worktrees[worktree];

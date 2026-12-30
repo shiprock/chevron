@@ -102,15 +102,10 @@ impl Segment for PathSegment {
     }
 
     fn render(&self, ctx: &mut PromptContext, from_bg: Option<u8>) -> SegmentOutput {
-        // Discover the repo so the path renderer can collapse to a
-        // repo-relative form (chevron-ir6). This is redundant with the
-        // GitSegment's discover that follows; carrying workdir through
-        // the daemon's RepoStatus would eliminate the double-lookup as
-        // a follow-on. ~50 µs cold, sub-µs warm via libgit2 internals.
-        let workdir = git2::Repository::discover(&ctx.pwd)
-            .ok()
-            .and_then(|r| r.workdir().and_then(|p| p.canonicalize().ok()));
         let repo_relative = path::resolve_repo_relative(&ctx.config);
+        let workdir = repo_relative
+            .then(|| path::discover_workdir(&ctx.pwd))
+            .flatten();
         let (text, end_bg) = path::render_with_repo(
             &ctx.home,
             &ctx.pwd,

@@ -199,7 +199,7 @@ fn delayed_notification_still_blocks_unverified_standalone_insert() {
     let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
     let mut state = State::new(None, open_memory_db().unwrap());
     let dir = repo.path();
-    state.ensure_watch(dir, &root, Instant::now());
+    state.ensure_watch(dir, &root, Instant::now(), dir);
     state.scan_started.insert(root.clone(), ScanStart::now());
     let started = Instant::now();
     state.invalidate_for_event_paths(&[dir.join("HEAD")]);
@@ -265,7 +265,7 @@ fn pending_fallback_cannot_outlive_an_observed_checkout() {
     // A failed scan immediately releases a waiting listener to its fallback.
     let workers = Workers::with_scan(
         HashSet::from([root.clone()]),
-        Some(Arc::new(|_, _, _| None)),
+        Some(Arc::new(|_, _, _, _| None)),
     );
     assert!(matches!(
         handle_status(&root, &workers.tx),
@@ -485,6 +485,46 @@ fn one_stalled_worker_leaves_capacity_for_a_quiet_repo() {
 }
 
 #[test]
+fn saturated_queue_rejects_new_work_without_losing_fifo_or_duplicate_waiters() {
+    let mut state = State::new(None, open_memory_db().unwrap());
+    state
+        .refreshing
+        .extend((0..MAX_REFRESHES).map(|i| PathBuf::from(format!("/busy-{i}"))));
+    let (tx, _rx) = mpsc::channel();
+    let job = |i| {
+        let root = PathBuf::from(format!("/pending-{i}"));
+        GitRefresh {
+            git_dir: root.join(".git"),
+            common_dir: root.join(".git"),
+            workdir: root,
+            tx: tx.clone(),
+        }
+    };
+    for i in 0..MAX_WATCHES {
+        state.queue_refresh(job(i), None);
+    }
+    let (reply, _result) = mpsc::channel();
+    state.queue_refresh(
+        job(0),
+        Some(ColdWaiter {
+            requested: Instant::now(),
+            deadline: Instant::now() + TEST_WAIT,
+            join_stamp: None,
+            reply,
+        }),
+    );
+    for i in MAX_WATCHES..(MAX_WATCHES * 2) {
+        state.queue_refresh(job(i), None);
+    }
+    assert_eq!(state.refresh_queue.len(), MAX_WATCHES);
+    assert_eq!(state.refresh_waiters.len(), MAX_WATCHES);
+    assert_eq!(state.refresh_waiters[&job(0).workdir].len(), 1);
+    for (i, queued) in state.refresh_queue.iter().enumerate() {
+        assert_eq!(queued.workdir, job(i).workdir);
+    }
+}
+
+#[test]
 fn saturated_workers_fall_back_then_resume_fifo_without_overwriting_newer_status() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -575,12 +615,12 @@ fn shutdown_reaps_a_blocked_scanner_before_returning() {
     let (root, _repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
     let workers = Workers::with_scan(
         HashSet::new(),
-        Some(Arc::new(|workdir, _, cancel| {
+        Some(Arc::new(|workdir, _, cancel, budget| {
             let mut command = std::process::Command::new("/bin/sh");
             command
                 .args(["-c", r#"echo "$$" > "$1"; exec sleep 30"#, "scanner"])
                 .arg(workdir.join("scanner.pid"));
-            git_scan::supervise(command, Duration::from_secs(5), cancel)
+            git_scan::supervise(command, budget, cancel)
         })),
     );
     warm_worktree(&root, &workers.tx);
@@ -625,7 +665,7 @@ fn timed_out_processes_are_reaped_and_queued_scan_recovers_without_restart() {
     let scan_blockers = blockers.clone();
     let workers = Workers::with_scan(
         HashSet::new(),
-        Some(Arc::new(move |workdir, git_dir, cancel| {
+        Some(Arc::new(move |workdir, git_dir, cancel, _| {
             if !scan_blockers.contains(workdir) {
                 return git_scan::compute(workdir, git_dir);
             }
@@ -645,7 +685,7 @@ fn timed_out_processes_are_reaped_and_queued_scan_recovers_without_restart() {
                 .arg(crate::daemon::proto::encode_response(&status));
             // The deadline includes process startup. Leave a loaded build
             // time to run the shell before the timeout kills it.
-            git_scan::supervise(command, Duration::from_secs(2), cancel)
+            git_scan::supervise(command, Deadline::after(Duration::from_secs(2)), cancel)
         })),
     );
     for blocked in &blockers {
@@ -706,6 +746,7 @@ fn dispatch_restores_an_evicted_watch_before_the_scan() {
     state.queue_refresh(
         GitRefresh {
             workdir: workdir.clone(),
+            common_dir: git_dir.clone(),
             git_dir: git_dir.clone(),
             tx,
         },
@@ -757,6 +798,7 @@ fn queued_scan_keeps_the_new_git_directory_after_another_eviction() {
     state.queue_refresh(
         GitRefresh {
             workdir: workdir.clone(),
+            common_dir: old_dir.clone(),
             git_dir: old_dir.clone(),
             tx,
         },
@@ -767,7 +809,12 @@ fn queued_scan_keeps_the_new_git_directory_after_another_eviction() {
     std::fs::write(&old_dir, format!("gitdir: {}\n", new_dir.display())).unwrap();
     let discovered = git2::Repository::open(&workdir).unwrap();
     assert_eq!(discovered.path(), new_dir);
-    state.observe_git_dir(discovered.path(), &workdir, Instant::now());
+    state.observe_git_dir(
+        discovered.path(),
+        &workdir,
+        Instant::now(),
+        discovered.path(),
+    );
     state.evict_lru();
     assert!(!state.watches.contains_key(&workdir));
     state.refreshing.remove(&occupied[0]);

@@ -1343,11 +1343,9 @@ fn write_kitty_graphics(png_data: &[u8], out: &mut impl Write) -> io::Result<()>
 
 /// Pipe PNG through chafa for tmux or terminals without Kitty support.
 fn write_via_chafa(png_data: &[u8]) -> io::Result<()> {
-    let result = crate::process::render(
-        std::process::Command::new("chafa").args(["--size=80x25", "-"]),
-        png_data,
-        std::time::Duration::from_secs(5),
-    );
+    let mut chafa = std::process::Command::new("chafa");
+    chafa.args(["--size=80x25", "-"]);
+    let result = crate::process::render(chafa, png_data, std::time::Duration::from_secs(5));
     if result.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         // chafa is unavailable. Keep the original raw PNG fallback.
         return crate::output::stream(|out| out.write_all(png_data));

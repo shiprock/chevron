@@ -19,6 +19,7 @@
 //! default). To stay well under any limit, [`MAX_WATCHES`] caps the
 //! watched set; LRU eviction reclaims slots when a new repo wants in.
 
+use crate::process::{Deadline, Supervisor};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +27,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
 
 use super::lifecycle::{Cancellation, Jobs, Worker};
@@ -257,9 +258,9 @@ fn scan_wait_budget(
     Some((expected * 3 / 2).clamp(PROMPT_WAIT_FLOOR.min(limit), limit))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct FileStamp {
-    modified: SystemTime,
+    modified: (i64, i64),
     inode: u64,
     changed: (i64, i64),
 }
@@ -272,16 +273,18 @@ struct FileStamp {
 /// cached scan's to catch a change, such as the remote ref a push updates,
 /// before the watcher reports it. Lock files that are created and deleted
 /// without an update, such as by another tool's `git status`, are not stamped.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MetadataStamp {
+    // Raw Unix paths preserve non-UTF-8 worktrees on the private scanner socket.
+    common: Vec<u8>,
     files: Vec<Option<FileStamp>>,
     // In-place ref writes preserve the ref directory's mtime and inode.
-    head_oid: Option<git2::Oid>,
-    upstream_oid: Option<git2::Oid>,
+    head_oid: Option<Vec<u8>>,
+    upstream_oid: Option<Vec<u8>>,
     // Included config can change these without touching .git/config.
-    upstream: Option<PathBuf>,
+    upstream: Option<Vec<u8>>,
     file_mode: bool,
-    excludes: Option<PathBuf>,
+    excludes: Option<Vec<u8>>,
 }
 
 pub(super) fn excludes_file(repo: &git2::Repository) -> Option<PathBuf> {
@@ -318,6 +321,15 @@ const SHARED_METADATA: [&str; 5] = [
 ];
 
 impl MetadataStamp {
+    fn common_dir<'a>(&'a self, git_dir: &'a Path) -> &'a Path {
+        use std::os::unix::ffi::OsStrExt;
+        if self.common.is_empty() {
+            git_dir
+        } else {
+            Path::new(std::ffi::OsStr::from_bytes(&self.common))
+        }
+    }
+
     pub(super) fn of(repo: &git2::Repository) -> Self {
         use std::os::unix::fs::MetadataExt;
         let (private, common) = (repo.path(), repo.commondir());
@@ -356,28 +368,39 @@ impl MetadataStamp {
             .map(|path| {
                 let meta = std::fs::metadata(path).ok()?;
                 Some(FileStamp {
-                    modified: meta.modified().ok()?,
+                    modified: (meta.mtime(), meta.mtime_nsec()),
                     inode: meta.ino(),
                     changed: (meta.ctime(), meta.ctime_nsec()),
                 })
             })
             .collect();
         Self {
+            common: common
+                .canonicalize()
+                .as_deref()
+                .unwrap_or(common)
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
             files,
-            head_oid: repo.refname_to_id("HEAD").ok(),
+            head_oid: repo
+                .refname_to_id("HEAD")
+                .ok()
+                .map(|id| id.as_bytes().to_vec()),
             upstream_oid: upstream
                 .as_deref()
                 .and_then(Path::to_str)
-                .and_then(|name| repo.refname_to_id(name).ok()),
-            upstream,
+                .and_then(|name| repo.refname_to_id(name).ok())
+                .map(|id| id.as_bytes().to_vec()),
+            upstream: upstream.map(|path| path.into_os_string().into_encoded_bytes()),
             file_mode,
-            excludes,
+            excludes: excludes.map(|path| path.into_os_string().into_encoded_bytes()),
         }
     }
 
     /// The stamp of the repository at `workdir`, or an empty stamp that
     /// matches no request when the repository cannot be opened.
-    fn at(workdir: &Path, git_dir: &Path) -> Self {
+    pub(super) fn at(workdir: &Path, git_dir: &Path) -> Self {
         git2::Repository::open(workdir)
             .ok()
             .filter(|repo| repo.path() == git_dir)
@@ -387,6 +410,7 @@ impl MetadataStamp {
 }
 
 struct GitRefresh {
+    common_dir: PathBuf,
     workdir: PathBuf,
     git_dir: PathBuf,
     tx: Sender<StateMsg>,
@@ -395,7 +419,8 @@ struct GitRefresh {
 #[cfg(test)]
 type AfterScan = Arc<dyn Fn(&Path, &Cancellation) + Send + Sync>;
 
-type GitScan = Arc<dyn Fn(&Path, &Path, &Cancellation) -> Option<RepoStatus> + Send + Sync>;
+type GitScan =
+    Arc<dyn Fn(&Path, &Path, &Cancellation, Deadline) -> Option<RepoStatus> + Send + Sync>;
 
 /// A running scan may cover the command but predate metadata observed by
 /// the caller. Only a matching stamp permits that caller to join it.
@@ -517,6 +542,11 @@ pub enum StateMsg {
     /// The backend reported omitted paths, so all metadata may be stale.
     FsRescan,
     WorktreeChanged(PathBuf),
+    /// Resolution can finish after a new subscriber has joined.
+    CommandReady {
+        payload: EventPayload,
+        before: u64,
+    },
     /// Persist a lifecycle event and optionally notify its producer after commit.
     Lifecycle {
         event: LifecycleEvent,
@@ -586,7 +616,7 @@ struct State {
     // invalidation history, so conservatively reject older standalone
     // scans. The LRU excludes tracked refreshes from eviction.
     last_eviction: Option<Instant>,
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<MetadataWatches>,
     /// `SQLite` handle for the commands log (chevron-1yn Phase 1).
     /// Owned by the state thread so writes serialise naturally and we
     /// don't need a Mutex. Single-writer `SQLite` has no contention;
@@ -600,6 +630,7 @@ struct State {
     /// to its socket. Disconnected channels are pruned lazily on the
     /// next broadcast attempt.
     subscribers: HashMap<u64, Subscriber>,
+    events: Option<Sender<StateMsg>>,
     next_subscriber_id: u64,
     /// `workdir → last git broadcast`. Enforces [`BROADCAST_MIN_INTERVAL`].
     last_broadcast: HashMap<PathBuf, Instant>,
@@ -622,15 +653,15 @@ struct State {
 
 impl State {
     #[cfg(test)]
-    fn new(watcher: Option<RecommendedWatcher>, db: Connection) -> Self {
+    fn new(watcher: Option<MetadataWatches>, db: Connection) -> Self {
         Self::with_scan(
             watcher,
             db,
-            Arc::new(|workdir, git_dir, _| git_scan::compute(workdir, git_dir)),
+            Arc::new(|workdir, git_dir, _, _| git_scan::compute(workdir, git_dir)),
         )
     }
 
-    fn with_scan(watcher: Option<RecommendedWatcher>, db: Connection, scan: GitScan) -> Self {
+    fn with_scan(watcher: Option<MetadataWatches>, db: Connection, scan: GitScan) -> Self {
         Self {
             cache: HashMap::new(),
             refreshing: HashSet::new(),
@@ -648,6 +679,7 @@ impl State {
             watcher,
             db,
             subscribers: HashMap::new(),
+            events: None,
             next_subscriber_id: 1,
             last_broadcast: HashMap::new(),
             pending_broadcasts: Vec::new(),
@@ -676,6 +708,7 @@ impl State {
 
     fn query_status(
         &mut self,
+        common_dir: &Path,
         workdir: &Path,
         git_dir: &Path,
         ttl: Duration,
@@ -684,7 +717,7 @@ impl State {
         let observed = Instant::now();
         let hit = self.get(workdir, git_dir, ttl);
         let _ = reply.send(hit);
-        self.observe_git_dir(git_dir, workdir, observed);
+        self.observe_git_dir(git_dir, workdir, observed, common_dir);
     }
 
     fn was_invalidated(&self, workdir: &Path, entry: &CacheEntry) -> bool {
@@ -770,6 +803,7 @@ impl State {
             watches.observe(workdir.clone(), replan);
         }
         self.observe_stamp(&workdir, &stamp, requested);
+        let common_dir = stamp.common_dir(&git_dir).to_owned();
         // Only relax the barrier to the dispatch of a known running
         // worker. No cached scan predating that dispatch can answer.
         let joined = command_end_us.and_then(|end| {
@@ -780,7 +814,7 @@ impl State {
         });
         let cutoff = joined.unwrap_or(requested);
         if command_end_us.is_some() {
-            self.observe_git_dir(&git_dir, &workdir, requested);
+            self.observe_git_dir(&git_dir, &workdir, requested, &common_dir);
             if let Some(watch) = self.watches.get_mut(&workdir) {
                 watch.last_command = Some(advance_barrier(watch.last_command, cutoff));
                 watch.generation = Arc::new(());
@@ -794,6 +828,11 @@ impl State {
         }
         let needs_counts = status == Response::Refreshing(None);
         let refresh = needs_counts || matches!(status, Response::Recent(_));
+        if refresh && !self.can_queue(&workdir) {
+            // No work was admitted, so retain neither a waiter nor a redraw.
+            let _ = reply.send((status, None));
+            return;
+        }
         // Skip history lookups for callers whose scan budget has expired.
         let wait_until = if refresh && requested < deadline {
             self.wait_budget(
@@ -822,7 +861,7 @@ impl State {
             reply: snapshot_ready,
         });
         let wait = wait_until.map(|deadline| {
-            self.observe_git_dir(&git_dir, &workdir, requested);
+            self.observe_git_dir(&git_dir, &workdir, requested, &common_dir);
             PromptWait {
                 cutoff,
                 deadline,
@@ -833,6 +872,7 @@ impl State {
         if refresh {
             self.queue_refresh(
                 GitRefresh {
+                    common_dir,
                     workdir,
                     git_dir,
                     tx,
@@ -898,8 +938,21 @@ impl State {
         }
     }
 
+    fn can_queue(&self, workdir: &Path) -> bool {
+        self.refresh_queue.len() < MAX_WATCHES || self.refresh_waiters.contains_key(workdir)
+    }
+
     fn queue_refresh(&mut self, refresh: GitRefresh, snapshot_ready: Option<ColdWaiter>) {
-        self.observe_git_dir(&refresh.git_dir, &refresh.workdir, Instant::now());
+        // Bound pending work even when every running supervisor is stuck.
+        if !self.can_queue(&refresh.workdir) {
+            return;
+        }
+        self.observe_git_dir(
+            &refresh.git_dir,
+            &refresh.workdir,
+            Instant::now(),
+            &refresh.common_dir,
+        );
         let (waiters, already_scheduled) = match self.refresh_waiters.entry(refresh.workdir.clone())
         {
             Entry::Occupied(entry) => (entry.into_mut(), true),
@@ -922,6 +975,7 @@ impl State {
     fn start_refreshes(&mut self) {
         while self.refreshing.len() < MAX_REFRESHES {
             let Some(GitRefresh {
+                common_dir,
                 workdir,
                 git_dir,
                 tx,
@@ -931,7 +985,7 @@ impl State {
             };
             // Queued work may have lost its watch to LRU eviction. Protect
             // its invalidation history again before handing it to a worker.
-            self.ensure_watch(&git_dir, &workdir, Instant::now());
+            self.ensure_watch(&git_dir, &workdir, Instant::now(), &common_dir);
             let refresh_key = workdir.clone();
             let scan = Arc::clone(&self.scan);
             #[cfg(test)]
@@ -940,12 +994,17 @@ impl State {
             // uses the actual worker start, recorded before reading metadata.
             let dispatched = ScanStart::now();
             let recheck = Arc::clone(&dispatched.recheck);
+            let budget = Deadline::after(git_scan::SCAN_TIMEOUT);
             let worker = self
                 .refresh_jobs
                 .spawn("chevrond-git-refresh", move |cancel| {
                     let computed_at = Instant::now();
-                    let stamp = MetadataStamp::at(&workdir, &git_dir);
-                    let status = scan(&workdir, &git_dir, cancel);
+                    let read_stamp = || git_scan::refresh_stamp(&workdir, &git_dir, budget, cancel);
+                    let stamp = read_stamp();
+                    let status = stamp
+                        .as_ref()
+                        .and_then(|_| scan(&workdir, &git_dir, cancel, budget));
+                    let stamp = stamp.unwrap_or_default();
                     #[cfg(test)]
                     if let Some(after_scan) = after_scan {
                         after_scan(&workdir, cancel);
@@ -953,11 +1012,12 @@ impl State {
                     // Clear *before* reading. A notification racing this
                     // check leaves the flag set and forces rejection.
                     if recheck.swap(false, Ordering::AcqRel)
-                        && (stamp.files.is_empty()
-                            || stamp != MetadataStamp::at(&workdir, &git_dir))
+                        && (stamp.files.is_empty() || read_stamp().as_ref() != Some(&stamp))
                     {
                         recheck.store(true, Ordering::Release);
                     }
+                    let status =
+                        status.filter(|_| budget.remaining().is_some() && !cancel.cancelled());
                     let _ = tx.send(StateMsg::PromptRefreshDone {
                         workdir,
                         git_dir,
@@ -1086,6 +1146,10 @@ impl State {
         });
         if !waiters.is_empty() || predates_command {
             let refresh = GitRefresh {
+                common_dir: self
+                    .watches
+                    .get(&workdir)
+                    .map_or_else(|| git_dir.clone(), |watch| watch.common_dir.clone()),
                 workdir: workdir.clone(),
                 git_dir,
                 tx,
@@ -1113,7 +1177,7 @@ impl State {
             git_dir,
             status,
             computed_at,
-            MetadataStamp::default(),
+            MetadataStamp::at(workdir, git_dir),
             Instant::now(),
         )
     }
@@ -1154,7 +1218,7 @@ impl State {
                 .is_some_and(|watch| watch.git_dir != git_dir),
         );
         if accepted {
-            self.ensure_watch(git_dir, workdir, now);
+            self.ensure_watch(git_dir, workdir, now, stamp.common_dir(git_dir));
             self.cache.insert(
                 workdir.to_path_buf(),
                 CacheEntry {
@@ -1168,11 +1232,11 @@ impl State {
         accepted
     }
 
-    fn ensure_watch(&mut self, git_dir: &Path, workdir: &Path, now: Instant) {
+    fn ensure_watch(&mut self, git_dir: &Path, workdir: &Path, now: Instant, common_dir: &Path) {
         if self
             .watches
             .get(workdir)
-            .is_some_and(|watch| watch.git_dir == git_dir)
+            .is_some_and(|watch| watch.git_dir == git_dir && watch.common_dir == common_dir)
         {
             return;
         }
@@ -1180,27 +1244,28 @@ impl State {
         if !self.watches.contains_key(workdir) && self.watches.len() >= MAX_WATCHES {
             self.evict_lru();
         }
-        self.register_watch(git_dir, workdir, now);
+        self.register_watch(git_dir, workdir, now, common_dir);
     }
 
-    fn observe_git_dir(&mut self, git_dir: &Path, workdir: &Path, now: Instant) {
+    fn observe_git_dir(&mut self, git_dir: &Path, workdir: &Path, now: Instant, common_dir: &Path) {
         if self
             .watches
             .get(workdir)
-            .is_none_or(|watch| watch.git_dir != git_dir)
+            .is_none_or(|watch| watch.git_dir != git_dir || watch.common_dir != common_dir)
             && self.refresh_waiters.contains_key(workdir)
             && !self.refreshing.contains(workdir)
             && let Some(job) = self
                 .refresh_queue
                 .iter_mut()
                 .find(|job| job.workdir == workdir)
-            && job.git_dir != git_dir
+            && (job.git_dir != git_dir || job.common_dir != common_dir)
         {
             // Keep the FIFO position while replacing the discovery data.
             // This also survives another eviction before dispatch.
             job.git_dir = git_dir.to_path_buf();
+            job.common_dir = common_dir.to_path_buf();
         }
-        self.ensure_watch(git_dir, workdir, now);
+        self.ensure_watch(git_dir, workdir, now, common_dir);
     }
 
     fn invalidate_for_event_paths(&mut self, paths: &[PathBuf]) {
@@ -1316,46 +1381,30 @@ impl State {
         !self.pending_broadcasts.is_empty()
     }
 
-    fn register_watch(&mut self, git_dir: &Path, workdir: &Path, now: Instant) {
-        let new = GitWatch::new(git_dir);
-        let old = self.watches.remove(workdir);
-        if let Some(watcher) = self.watcher.as_mut() {
-            for path in new.roots() {
-                if !self
-                    .watches
-                    .values()
-                    .any(|watch| watch.roots().any(|root| root == path))
-                    && !old
-                        .as_ref()
-                        .is_some_and(|watch| watch.roots().any(|root| root == path))
-                {
-                    let _ = watcher.watch(path, RecursiveMode::Recursive);
-                }
-            }
+    fn register_watch(&mut self, git_dir: &Path, workdir: &Path, now: Instant, common_dir: &Path) {
+        let new = GitWatch::new(git_dir, common_dir);
+        if let Some(old) = self.watches.insert(workdir.to_owned(), new)
+            && (old.git_dir != git_dir || old.common_dir != common_dir)
+        {
+            self.cache.remove(workdir);
+            self.last_invalidated.insert(workdir.to_owned(), now);
         }
-        self.watches.insert(workdir.to_path_buf(), new);
-        if let Some(old) = old {
-            if old.git_dir != git_dir {
-                // The original path can return before another scan installs.
-                // Its old counts must not become a fallback again.
-                self.cache.remove(workdir);
-                self.last_invalidated.insert(workdir.to_path_buf(), now);
-            }
-            self.unwatch_unused(&old);
-        }
+        self.sync_watches();
     }
 
-    fn unwatch_unused(&mut self, old: &GitWatch) {
-        if let Some(watcher) = self.watcher.as_mut() {
-            for path in old.roots() {
-                if !self
-                    .watches
-                    .values()
-                    .any(|watch| watch.roots().any(|root| root == path))
-                {
-                    let _ = watcher.unwatch(path);
-                }
-            }
+    fn sync_watches(&self) {
+        if let Some(watcher) = &self.watcher {
+            let roots = self
+                .watches
+                .values()
+                .flat_map(GitWatch::roots)
+                .map(Path::to_owned)
+                .collect();
+            *watcher
+                .desired
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = roots;
+            let _ = watcher.wake.try_send(());
         }
     }
 
@@ -1371,8 +1420,8 @@ impl State {
         else {
             return;
         };
-        if let Some(watch) = self.watches.remove(&stale_workdir) {
-            self.unwatch_unused(&watch);
+        if self.watches.remove(&stale_workdir).is_some() {
+            self.sync_watches();
         }
         self.cache.remove(&stale_workdir);
         self.last_eviction = Some(Instant::now());
@@ -1477,16 +1526,42 @@ impl State {
             };
             let _ = reply.send(outcome);
         }
-        if let Ok(true) = result {
-            // Subscribers use physical paths. An end received ahead of its
-            // start is broadcast again with its cwd when the start arrives.
-            let cwd = self.cmd_cwd(id).map(|p| p.canonicalize().unwrap_or(p));
-            self.broadcast(&EventPayload {
-                topic: "cmd".to_string(),
-                cwd,
-                id: Some(id.clone()),
-            });
+        if let Ok(true) = result
+            && !self.subscribers.is_empty()
+        {
+            self.command_event(id);
         }
+    }
+
+    fn command_event(&mut self, id: &str) {
+        static PATHS: Supervisor = Supervisor::new("chevrond-command-path", 4);
+        // Canonicalizing the shell's cwd may block on a remote mount.
+        // Keep that work independent of commits and subsequent requests.
+        let payload = EventPayload {
+            topic: "cmd".to_owned(),
+            cwd: self.cmd_cwd(id),
+            id: Some(id.to_owned()),
+        };
+        if let (Some(tx), Some(path)) = (self.events.clone(), payload.cwd.clone()) {
+            let before = self.next_subscriber_id;
+            let mut resolved = payload.clone();
+            let deadline = Deadline::after(Duration::from_millis(100));
+            if PATHS
+                .submit(deadline, move || {
+                    resolved.cwd = Some(path.canonicalize().unwrap_or(path));
+                    if deadline.remaining().is_some() {
+                        let _ = tx.send(StateMsg::CommandReady {
+                            payload: resolved,
+                            before,
+                        });
+                    }
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+        self.broadcast(&payload);
     }
 
     /// Look up the cwd of a recorded command. Used when broadcasting
@@ -1548,9 +1623,13 @@ impl State {
     /// registered — slow consumers shed events rather than growing
     /// daemon memory.
     fn broadcast(&mut self, payload: &EventPayload) {
+        self.broadcast_before(payload, self.next_subscriber_id);
+    }
+
+    fn broadcast_before(&mut self, payload: &EventPayload, before: u64) {
         let mut dead: Vec<u64> = Vec::new();
         for (id, sub) in &self.subscribers {
-            if !subscriber_matches(sub, payload) {
+            if *id >= before || !subscriber_matches(sub, payload) {
                 continue;
             }
             // Full mailbox: slow subscriber; drop this event. Their
@@ -1598,19 +1677,10 @@ struct GitWatch {
 }
 
 impl GitWatch {
-    fn new(git_dir: &Path) -> Self {
-        let common_dir = crate::file_io::read_text(git_dir.join("commondir"), 64 * 1024)
-            .ok()
-            .and_then(|path| {
-                git_dir
-                    .join(path.trim_end_matches(['\r', '\n']))
-                    .canonicalize()
-                    .ok()
-            })
-            .unwrap_or_else(|| git_dir.to_path_buf());
+    fn new(git_dir: &Path, common_dir: &Path) -> Self {
         Self {
-            git_dir: git_dir.to_path_buf(),
-            common_dir,
+            git_dir: git_dir.to_owned(),
+            common_dir: common_dir.to_owned(),
             last_event: None,
             generation: Arc::new(()),
             last_command: None,
@@ -1753,7 +1823,7 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
                 reply,
             } => {
                 state.observe_stamp(&workdir, &stamp, Instant::now());
-                state.query_status(&workdir, &git_dir, ttl, &reply);
+                state.query_status(stamp.common_dir(&git_dir), &workdir, &git_dir, ttl, &reply);
             }
             msg @ StateMsg::GetPromptStatus { .. } => state.request_prompt_status(msg, ttl),
             StateMsg::PromptFellBack { workdir, asked } => state.prompt_fell_back(workdir, asked),
@@ -1791,6 +1861,7 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
             StateMsg::Lifecycle { event, committed } => {
                 state.persist_lifecycle(&event, committed);
             }
+            StateMsg::CommandReady { payload, before } => state.broadcast_before(&payload, before),
             StateMsg::Subscribe {
                 subscriber,
                 watch_cwd,
@@ -1829,18 +1900,82 @@ fn forward_fs_event(tx: &Sender<StateMsg>, event: notify::Event) {
     }
 }
 
-/// Build a `notify` watcher whose events feed back into the state
-/// thread's own channel as [`StateMsg::FsEvent`]. Returns `None` if
-/// watcher construction fails (e.g. inotify resource exhaustion); the
-/// daemon stays functional via TTL-only invalidation in that case.
-fn make_watcher(tx: &Sender<StateMsg>) -> Option<RecommendedWatcher> {
-    let tx = tx.clone();
-    notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(event) = res {
-            forward_fs_event(&tx, event);
-        }
+// The worker reconciles the latest desired set. No filesystem call
+// runs with the shared lock held, and at most one wakeup can be pending.
+struct MetadataWatches {
+    desired: Arc<RwLock<HashSet<PathBuf>>>,
+    wake: SyncSender<()>,
+    _worker: Worker,
+    #[cfg(test)]
+    installed: Arc<RwLock<HashSet<PathBuf>>>,
+}
+
+fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
+    let desired = Arc::new(RwLock::new(HashSet::<PathBuf>::new()));
+    let pending = Arc::clone(&desired);
+    let (wake, rx) = mpsc::sync_channel(1);
+    let state = tx.clone();
+    let events = tx.clone();
+    #[cfg(test)]
+    let installed = Arc::new(RwLock::new(HashSet::new()));
+    #[cfg(test)]
+    let applied = Arc::clone(&installed);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&stopping);
+    let interrupt = wake.clone();
+    let worker = Worker::spawn(
+        "chevrond-metadata-watches",
+        move || {
+            stop.store(true, Ordering::Release);
+            let _ = interrupt.try_send(());
+        },
+        move || {
+            let Ok(mut watcher) =
+                notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    if let Ok(event) = res {
+                        forward_fs_event(&events, event);
+                    }
+                })
+            else {
+                return;
+            };
+            let mut active = HashSet::<PathBuf>::new();
+            while rx.recv().is_ok() && !stopping.load(Ordering::Acquire) {
+                let roots = pending
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                active.retain(|root| {
+                    if roots.contains(root) {
+                        return true;
+                    }
+                    let _ = watcher.unwatch(root);
+                    false
+                });
+                for path in roots {
+                    if !active.contains(&path)
+                        && watcher.watch(&path, RecursiveMode::Recursive).is_ok()
+                    {
+                        // Cover the interval between logical and native registration.
+                        let _ = state.send(StateMsg::FsEvent(vec![path.clone()]));
+                        active.insert(path);
+                    }
+                }
+                #[cfg(test)]
+                {
+                    applied.write().unwrap().clone_from(&active);
+                }
+            }
+        },
+    )
+    .ok()?;
+    Some(MetadataWatches {
+        desired,
+        wake,
+        _worker: worker,
+        #[cfg(test)]
+        installed,
     })
-    .ok()
 }
 
 /// Spawn the state actor on a named thread. Returns the channel sender plus a
@@ -1861,7 +1996,7 @@ pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>
             ttl,
             db,
             true,
-            Arc::new(|workdir, git_dir, _| git_scan::compute(workdir, git_dir)),
+            Arc::new(|workdir, git_dir, _, _| git_scan::compute(workdir, git_dir)),
         )
     }
 }
@@ -1907,6 +2042,7 @@ fn spawn_inner(
             None
         };
         let mut state = State::with_scan(watcher, db, scan);
+        state.events = Some(tx_for_run.clone());
         if watch {
             state.worktree_watches = WorktreeWatches::spawn(tx_for_run);
         }
@@ -2117,7 +2253,7 @@ pub(super) fn spawn_no_watcher(
         ttl,
         db,
         false,
-        Arc::new(|workdir, git_dir, _| git_scan::compute(workdir, git_dir)),
+        Arc::new(|workdir, git_dir, _, _| git_scan::compute(workdir, git_dir)),
     )
 }
 
@@ -2456,9 +2592,14 @@ mod tests {
         // The two discoveries can have identical metadata stamps. No
         // filesystem notification or new scan has arrived in between.
         let switched = started + Duration::from_millis(1);
-        state.observe_git_dir(&workdir.join("new.git"), workdir, switched);
+        state.observe_git_dir(
+            &workdir.join("new.git"),
+            workdir,
+            switched,
+            &workdir.join("new.git"),
+        );
         let restored = switched + Duration::from_millis(1);
-        state.observe_git_dir(&original, workdir, restored);
+        state.observe_git_dir(&original, workdir, restored, &original);
         assert_eq!(
             state.prompt_status_at(workdir, &original, ("main", false), TTL, restored),
             Response::Refreshing(None)
@@ -2472,9 +2613,9 @@ mod tests {
         let original = workdir.join("old.git");
         let replacement = workdir.join("new.git");
         let started = Instant::now();
-        state.register_watch(&original, workdir, started);
+        state.register_watch(&original, workdir, started, &original);
         let switched = started + Duration::from_millis(1);
-        state.register_watch(&replacement, workdir, switched);
+        state.register_watch(&replacement, workdir, switched, &replacement);
         assert!(!state.insert_at(
             workdir,
             &original,
@@ -2498,7 +2639,7 @@ mod tests {
             scanned + Duration::from_millis(2)
         ));
         let restored = scanned + Duration::from_millis(3);
-        state.register_watch(&original, workdir, restored);
+        state.register_watch(&original, workdir, restored, &original);
         assert!(!state.insert_at(
             workdir,
             &original,
@@ -2597,7 +2738,7 @@ mod tests {
             cwd_filter: None,
             shell_cwd: None,
         });
-        state.observe_git_dir(&git_dir, &workdir, Instant::now());
+        state.observe_git_dir(&git_dir, &workdir, Instant::now(), &git_dir);
         assert!(state.insert(&workdir, &git_dir, status.clone(), Instant::now()));
         state.invalidate_worktree(workdir.clone(), Instant::now());
         while events.try_recv().is_ok() {}
@@ -2627,7 +2768,7 @@ mod tests {
         let git_dir = workdir.join(".git");
         let status = fixture("main");
         let stored = Instant::now();
-        state.observe_git_dir(&git_dir, &workdir, stored);
+        state.observe_git_dir(&git_dir, &workdir, stored, &git_dir);
         assert!(state.insert_at(
             &workdir,
             &git_dir,
@@ -2668,7 +2809,7 @@ mod tests {
             cwd_filter: None,
             shell_cwd: None,
         });
-        state.observe_git_dir(&git_dir, &workdir, Instant::now());
+        state.observe_git_dir(&git_dir, &workdir, Instant::now(), &git_dir);
         assert!(state.insert(&workdir, &git_dir, status.clone(), Instant::now()));
         state.invalidate_worktree(workdir.clone(), Instant::now());
         let (reply, response) = mpsc::channel();
@@ -2742,6 +2883,7 @@ mod tests {
             state.queue_refresh(
                 GitRefresh {
                     workdir: tmp.path().to_path_buf(),
+                    common_dir: repo.path().to_path_buf(),
                     git_dir: repo.path().to_path_buf(),
                     tx: tx.clone(),
                 },
@@ -2900,7 +3042,7 @@ mod tests {
         let mut state = State::new(None, open_memory_db().unwrap());
         let workdir = PathBuf::from("/repo");
         let git_dir = workdir.join(".git");
-        state.observe_git_dir(&git_dir, &workdir, Instant::now());
+        state.observe_git_dir(&git_dir, &workdir, Instant::now(), &git_dir);
         let started = Instant::now()
             .checked_sub(Duration::from_millis(40))
             .unwrap();
@@ -2934,7 +3076,7 @@ mod tests {
         let mut state = State::new(None, open_memory_db().unwrap());
         let workdir = PathBuf::from("/repo");
         let git_dir = workdir.join(".git");
-        state.observe_git_dir(&git_dir, &workdir, Instant::now());
+        state.observe_git_dir(&git_dir, &workdir, Instant::now(), &git_dir);
         assert!(state.insert(&workdir, &git_dir, fixture("main"), Instant::now()));
         // A fast history permits a short wait when cached counts are safe.
         state
@@ -3003,7 +3145,7 @@ mod tests {
             shell_cwd: None,
         });
         let asked = Instant::now();
-        state.observe_git_dir(&git_dir, &workdir, asked);
+        state.observe_git_dir(&git_dir, &workdir, asked, &git_dir);
         state.prompt_fell_back(workdir.clone(), asked);
         assert!(state.owed_redraws.remove(&workdir));
         assert!(sub_rx.try_recv().is_err());
@@ -3036,7 +3178,7 @@ mod tests {
         let state = State::with_scan(
             None,
             open_memory_db().unwrap(),
-            Arc::new(|workdir, git_dir, _| git_scan::compute(workdir, git_dir)),
+            Arc::new(|workdir, git_dir, _, _| git_scan::compute(workdir, git_dir)),
         );
         let (tx, rx) = mpsc::channel();
         let actor = spawn_actor(tx.clone(), move || run_inner(rx, TTL, state)).unwrap();
@@ -3075,7 +3217,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         crate::segments::testutil::init_repo(tmp.path());
         let scan_delay = Duration::from_millis(300);
-        let scan: GitScan = Arc::new(move |workdir: &Path, git_dir: &Path, _| {
+        let scan: GitScan = Arc::new(move |workdir: &Path, git_dir: &Path, _, _| {
             std::thread::sleep(scan_delay);
             git_scan::compute(workdir, git_dir)
         });
@@ -3111,7 +3253,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo = init_repo(tmp.path());
         let (upstream, pushed) = one_ahead_of_upstream(&repo);
-        let scan: GitScan = Arc::new(|workdir: &Path, git_dir: &Path, _| {
+        let scan: GitScan = Arc::new(|workdir: &Path, git_dir: &Path, _, _| {
             std::thread::sleep(Duration::from_millis(300));
             git_scan::compute(workdir, git_dir)
         });
@@ -3301,7 +3443,7 @@ mod tests {
             }
             let status = fixture(branch);
             let mut state = State::new(None, open_memory_db().unwrap());
-            state.ensure_watch(git_dir, &root, started);
+            state.ensure_watch(git_dir, &root, started, git_dir);
             state.refreshing.insert(root.clone());
             state.refresh_waiters.insert(root.clone(), Vec::new());
             state.scan_started.insert(
@@ -3410,7 +3552,7 @@ mod tests {
                 reply,
             }],
         );
-        state.register_watch(&git_dir, &workdir, requested);
+        state.register_watch(&git_dir, &workdir, requested, &git_dir);
         let computed_at = Instant::now();
         state.invalidate_for_event_paths(&[git_dir.join("refs/remotes/origin/main")]);
 
@@ -3471,6 +3613,7 @@ mod tests {
         state.queue_refresh(
             GitRefresh {
                 workdir: workdir.clone(),
+                common_dir: git_dir.clone(),
                 git_dir: git_dir.clone(),
                 tx,
             },
@@ -3516,6 +3659,7 @@ mod tests {
             state.queue_refresh(
                 GitRefresh {
                     workdir: workdir.to_path_buf(),
+                    common_dir: repo.path().to_path_buf(),
                     git_dir: repo.path().to_path_buf(),
                     tx: tx.clone(),
                 },
@@ -3773,7 +3917,7 @@ mod tests {
 
     #[test]
     fn git_watch_matches_metadata_paths() {
-        let watch = GitWatch::new(Path::new("/r/.git"));
+        let watch = GitWatch::new(Path::new("/r/.git"), Path::new("/r/.git"));
         assert!(watch.matches(Path::new("/r/.git")));
         assert!(watch.matches(Path::new("/r/.git/HEAD")));
         assert!(watch.matches(Path::new("/r/.git/refs/heads/master")));
@@ -3816,9 +3960,13 @@ mod tests {
             .insert(main.clone(), make_past(Duration::from_secs(1)));
         state.evict_lru();
         assert!(!state.watches.contains_key(&main));
-        let watched = state.watcher.as_ref().unwrap().watched_paths().unwrap();
-        assert_eq!(watched.len(), 1);
-        assert_eq!(watched[0].path, git_dir);
+        let installed = &state.watcher.as_ref().unwrap().installed;
+        let until = Instant::now() + Duration::from_secs(5);
+        let expected = HashSet::from([git_dir]);
+        while *installed.read().unwrap() != expected {
+            assert!(Instant::now() < until, "shared watch never installed");
+            std::thread::yield_now();
+        }
     }
 
     // ── Phase 1 (chevron-1yn.1): command lifecycle persistence ───────────
@@ -4852,7 +5000,8 @@ mod tests {
     /// [`MAX_WATCHES`], and the refresh queue and waiters drain.
     #[test]
     fn per_worktree_state_stays_within_watched_workdirs() {
-        let mut state = State::with_scan(None, open_memory_db().unwrap(), Arc::new(|_, _, _| None));
+        let mut state =
+            State::with_scan(None, open_memory_db().unwrap(), Arc::new(|_, _, _, _| None));
         let (tx, rx) = mpsc::channel();
         let check = assert_within_watched_workdirs;
         let missing = PathBuf::from("/nonexistent/chevron-bounded-state");
@@ -4860,7 +5009,13 @@ mod tests {
             // A query for a repository that no longer exists.
             let queried = missing.join(format!("query-{i}"));
             let (reply, _hit) = mpsc::channel();
-            state.query_status(&queried, &queried.join(".git"), test_ttl(), &reply);
+            state.query_status(
+                &queried.join(".git"),
+                &queried,
+                &queried.join(".git"),
+                test_ttl(),
+                &reply,
+            );
             check(&state, "query");
 
             // A cold prompt whose refresh scan always fails.
@@ -4872,6 +5027,7 @@ mod tests {
             state.queue_refresh(
                 GitRefresh {
                     workdir: cold.clone(),
+                    common_dir: cold.join(".git"),
                     git_dir: cold.join(".git"),
                     tx: tx.clone(),
                 },
@@ -4886,7 +5042,12 @@ mod tests {
 
             // A completion that loses to a later invalidation.
             let rejected = missing.join(format!("rejected-{i}"));
-            state.observe_git_dir(&rejected.join(".git"), &rejected, Instant::now());
+            state.observe_git_dir(
+                &rejected.join(".git"),
+                &rejected,
+                Instant::now(),
+                &rejected.join(".git"),
+            );
             let computed_at = Instant::now();
             state.invalidate_worktree(rejected.clone(), Instant::now());
             assert!(!state.insert(

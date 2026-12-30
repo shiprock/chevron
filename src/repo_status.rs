@@ -1,5 +1,4 @@
 use std::fmt::Write;
-use std::process::Command;
 use std::time::Duration;
 
 use git2::Repository;
@@ -248,11 +247,7 @@ fn ci_state(states: &str) -> &'static str {
 }
 
 fn gh(args: &[&str]) -> std::io::Result<std::process::Output> {
-    crate::process::output(
-        Command::new("gh").args(args),
-        Duration::from_secs(5),
-        1024 * 1024,
-    )
+    crate::process::output("gh", args, Duration::from_secs(5), 1024 * 1024)
 }
 
 fn has_gh() -> bool {

@@ -164,34 +164,41 @@ pub(super) fn prompt_status(
     wait: Duration,
     after_command: bool,
 ) -> (Option<RepoStatus>, crate::segments::git::PromptFreshness) {
+    use crate::process::{Deadline, Supervisor};
     use crate::segments::git::PromptFreshness;
+
+    // Keep a branch in reserve even if the peer stops responding. A timeout
+    // must never trigger another local repository read or daemon launch.
+    static BRANCH: Supervisor = Supervisor::new("chevron-branch", 4);
+    static RPC: Supervisor = Supervisor::new("chevron-prompt-rpc", 4);
 
     // Startup, HELLO and the reply share one deadline. A delayed greeting
     // can still leave time for a full answer within the prompt's budget.
     let timeout = (wait + QUERY_TIMEOUT)
         .max(timeout_override_ms().map_or(Duration::ZERO, Duration::from_millis));
     let deadline = Instant::now().checked_add(timeout);
-    let mut first_branch = None;
-    let conn = if let Ok(conn) = connect() {
-        conn
-    } else {
-        first_branch = branch_only(cwd);
-        let starting = try_spawn_for_cwd(Some(cwd));
-        let Some(conn) = first_branch
-            .as_ref()
-            .filter(|_| starting)
-            .and_then(|_| deadline.and_then(wait_for_socket))
-        else {
-            return (first_branch, PromptFreshness::BranchOnly);
-        };
-        conn
-    };
-    let request = proto::Request::PromptStatusWait {
-        path: cwd.to_path_buf(),
-        wait,
-        after_command,
-    };
-    match request_response(&conn, &request, timeout, deadline) {
+    let budget = deadline.map_or_else(|| Deadline::after(timeout), Deadline::until);
+    let path = cwd.to_owned();
+    let branch = BRANCH.submit(budget, move || branch_only(&path)).ok();
+    let path = cwd.to_owned();
+    let reply = RPC
+        .run(budget, move || {
+            let conn = connect().ok().or_else(|| {
+                if !try_spawn_for_cwd(Some(&path), budget) {
+                    return None;
+                }
+                deadline.and_then(wait_for_socket)
+            })?;
+            let request = proto::Request::PromptStatusWait {
+                path,
+                wait,
+                after_command,
+            };
+            request_response(&conn, &request, timeout, deadline)
+        })
+        .ok()
+        .flatten();
+    match reply {
         Some(proto::Response::Status(status)) => (status, PromptFreshness::Current),
         // Older daemons still answer STALE; cached counts render as-is.
         Some(proto::Response::Recent(status) | proto::Response::Refreshing(Some(status))) => {
@@ -199,7 +206,9 @@ pub(super) fn prompt_status(
         }
         Some(proto::Response::Branch(status)) => (Some(status), PromptFreshness::BranchOnly),
         _ => (
-            first_branch.or_else(|| branch_only(cwd)),
+            branch
+                .and_then(|ticket| ticket.ready().or_else(|| ticket.wait().ok()))
+                .flatten(),
             PromptFreshness::BranchOnly,
         ),
     }
@@ -610,15 +619,20 @@ pub fn publish_event_or_spool_with_timeout(req: &proto::Request, timeout: Durati
 /// The runtime directory could not be created or is not this user's alone
 /// (see [`crate::private_dir::ensure`]); nothing was spawned.
 pub fn try_spawn_async() -> io::Result<()> {
-    crate::private_dir::ensure(&paths::socket_dir())?;
-    try_spawn_for_cwd(std::env::current_dir().ok().as_deref());
-    Ok(())
+    use crate::process::{Deadline, Supervisor};
+    static START: Supervisor = Supervisor::new("chevron-daemon-start", 1);
+    let deadline = Deadline::after(super::git_scan::SCAN_TIMEOUT);
+    START.run(deadline, move || {
+        crate::private_dir::ensure(&paths::socket_dir())?;
+        try_spawn_for_cwd(std::env::current_dir().ok().as_deref(), deadline);
+        Ok(())
+    })?
 }
 
 /// Spawn a daemon unless one is already being spawned. `false` when the
 /// runtime directory cannot be created or fails the ownership check: no
 /// daemon will come, so the caller should not wait for one.
-pub(super) fn try_spawn_for_cwd(cwd: Option<&Path>) -> bool {
+pub(super) fn try_spawn_for_cwd(cwd: Option<&Path>, deadline: crate::process::Deadline) -> bool {
     if crate::private_dir::ensure(&paths::socket_dir()).is_err() {
         return false;
     }
@@ -628,7 +642,7 @@ pub(super) fn try_spawn_for_cwd(cwd: Option<&Path>) -> bool {
     let Ok(_lock) = lifecycle::try_lock_exclusive(&paths::lock_path()) else {
         return true;
     };
-    let _ = crate::process::spawn_daemon(cwd);
+    let _ = crate::process::spawn_daemon(cwd, deadline);
     true
 }
 
@@ -834,6 +848,7 @@ mod tests {
                 "chevrond-listener",
                 "chevrond-state",
                 "chevrond-worktree-watches",
+                "chevrond-metadata-watches",
             ] {
                 assert!(active.contains(&worker), "missing {worker} in {active:?}");
             }

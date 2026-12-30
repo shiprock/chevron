@@ -13,6 +13,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 /// macOS sets close-on-exec after creating a pipe. Serialize that window
@@ -25,9 +26,14 @@ pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn launch(command: &mut Command) -> io::Result<Child> {
+fn launch(command: &mut Command, deadline: Option<Deadline>) -> io::Result<Child> {
     #[cfg(target_os = "macos")]
     let _guard = spawn_lock();
+    // The spawn lock itself can consume the entire budget. Never start
+    // an expired command after an earlier launch finally unblocks.
+    if deadline.is_some_and(|limit| limit.remaining().is_none()) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "sole production spawn site, including detached daemon startup"
@@ -60,7 +66,7 @@ fn new_session(command: &mut Command, controlling_fd: Option<libc::c_int>) {
 /// Only a one-shot CLI may start the daemon. The new session outlives
 /// that CLI, and the system adopts the child when the launcher exits.
 #[cfg(feature = "daemon")]
-pub(crate) fn spawn_daemon(cwd: Option<&std::path::Path>) -> io::Result<()> {
+pub(crate) fn spawn_daemon(cwd: Option<&std::path::Path>, deadline: Deadline) -> io::Result<()> {
     use crate::daemon::INITIAL_CWD_ENV;
 
     let mut command = Command::new(std::env::current_exe()?);
@@ -75,7 +81,7 @@ pub(crate) fn spawn_daemon(cwd: Option<&std::path::Path>) -> io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     new_session(&mut command, None);
-    launch(&mut command).map(drop)
+    launch(&mut command, Some(deadline)).map(drop)
 }
 
 #[cfg(any(feature = "daemon", feature = "host"))]
@@ -102,10 +108,133 @@ impl Deadline {
         }
     }
 
+    #[cfg(feature = "daemon")]
+    pub(crate) fn until(end: Instant) -> Self {
+        let start = Instant::now();
+        Self {
+            start,
+            budget: end.saturating_duration_since(start),
+        }
+    }
+
     pub(crate) fn remaining(self) -> Option<Duration> {
         self.budget
             .checked_sub(self.start.elapsed())
             .filter(|left| !left.is_zero())
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "shared launch point for supervised work and daemon lifecycle owners"
+)]
+pub(crate) fn spawn_thread(
+    name: &'static str,
+    run: impl FnOnce() + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name(name.into()).spawn(run)
+}
+
+/// The owner may retain a cancellation token alongside each handle.
+/// Never join a running job to make room for the next one.
+pub(crate) fn reap_finished<T>(slots: &mut Vec<(T, std::thread::JoinHandle<()>)>) {
+    let mut index = 0;
+    while index < slots.len() {
+        if slots[index].1.is_finished() {
+            let (_, handle) = slots.swap_remove(index);
+            let _ = handle.join();
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// Process-lifetime admission for blocking work. There is no overflow
+/// queue. The daemon actor owns the FIFO for coalesced refreshes.
+/// A caller can abandon its ticket without freeing a running slot.
+pub(crate) struct Supervisor {
+    name: &'static str,
+    capacity: usize,
+    slots: Mutex<Vec<((), std::thread::JoinHandle<()>)>>,
+}
+
+pub(crate) struct Ticket<T> {
+    deadline: Deadline,
+    result: mpsc::Receiver<T>,
+}
+
+impl<T> Ticket<T> {
+    pub(crate) fn wait(self) -> io::Result<T> {
+        let left = self.deadline.remaining().ok_or(io::ErrorKind::TimedOut)?;
+        let result = self.result.recv_timeout(left).map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+            mpsc::RecvTimeoutError::Disconnected if self.deadline.remaining().is_none() => {
+                io::ErrorKind::TimedOut
+            }
+            mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+        })?;
+        self.deadline.remaining().ok_or(io::ErrorKind::TimedOut)?;
+        Ok(result)
+    }
+
+    #[cfg(all(feature = "daemon", not(test)))]
+    pub(crate) fn ready(&self) -> Option<T> {
+        self.result.try_recv().ok()
+    }
+}
+
+impl Supervisor {
+    pub(crate) const fn new(name: &'static str, capacity: usize) -> Self {
+        Self {
+            name,
+            capacity,
+            slots: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn submit<T: Send + 'static>(
+        &self,
+        deadline: Deadline,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<Ticket<T>> {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        reap_finished(&mut slots);
+        if slots.len() >= self.capacity {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        deadline.remaining().ok_or(io::ErrorKind::TimedOut)?;
+        let (tx, result) = mpsc::sync_channel(1);
+        let worker = spawn_thread(self.name, move || {
+            if deadline.remaining().is_some() {
+                let value = job();
+                if deadline.remaining().is_some() {
+                    let _ = tx.send(value);
+                }
+            }
+        })?;
+        slots.push(((), worker));
+        Ok(Ticket { deadline, result })
+    }
+
+    pub(crate) fn run<T: Send + 'static>(
+        &self,
+        deadline: Deadline,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<T> {
+        self.submit(deadline, job)?.wait()
+    }
+}
+
+// Share only the right to signal a live group. A one-shot CLI may exit as
+// soon as its ticket expires. Request the kill before returning in that case.
+// The mutex serializes signal delivery with nonblocking reap, never wait.
+type Group = Arc<Mutex<Option<libc::pid_t>>>;
+
+fn terminate(group: &Group) {
+    let mut live = group.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pid) = live.take() {
+        // SAFETY: the leader still reserves this group ID until try_wait.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
 }
 
@@ -117,7 +246,7 @@ impl Deadline {
 pub(crate) struct ChildGuard {
     child: Child,
     /// The child leads its own process group, and drop kills the group.
-    group: bool,
+    group: Option<Group>,
     /// The guard reaped the child, so its pid may already be reused.
     reaped: bool,
 }
@@ -130,7 +259,7 @@ impl ChildGuard {
     /// Returns the error from [`Command::spawn`].
     #[cfg(any(test, feature = "daemon", feature = "host"))]
     fn spawn(command: &mut Command) -> io::Result<Self> {
-        Self::start(command, false)
+        Self::start(command, None, None)
     }
 
     /// Spawn `command` as the leader of a new process group. Unless the
@@ -143,13 +272,22 @@ impl ChildGuard {
     /// # Errors
     ///
     /// Returns the error from [`Command::spawn`].
-    fn spawn_group(command: &mut Command) -> io::Result<Self> {
-        Self::start(command.process_group(0), true)
+    fn spawn_group(command: &mut Command, group: Group, deadline: Deadline) -> io::Result<Self> {
+        Self::start(command.process_group(0), Some(group), Some(deadline))
     }
 
-    fn start(command: &mut Command, group: bool) -> io::Result<Self> {
+    fn start(
+        command: &mut Command,
+        group: Option<Group>,
+        deadline: Option<Deadline>,
+    ) -> io::Result<Self> {
+        let child = launch(command, deadline)?;
+        if let Some(signal) = &group {
+            *signal.lock().unwrap_or_else(PoisonError::into_inner) =
+                libc::pid_t::try_from(child.id()).ok();
+        }
         Ok(Self {
-            child: launch(command)?,
+            child,
             group,
             reaped: false,
         })
@@ -177,7 +315,10 @@ impl ChildGuard {
     /// The worker speaks its own protocol over stdin/stdout. Dropping
     /// the builder here is necessary for the parent to observe EOF.
     #[cfg(feature = "daemon")]
-    pub(crate) fn socket(mut command: Command) -> io::Result<(Self, UnixStream)> {
+    pub(crate) fn socket(
+        mut command: Command,
+        deadline: Deadline,
+    ) -> io::Result<(Self, UnixStream)> {
         let (parent, peer) = {
             #[cfg(target_os = "macos")]
             let _guard = spawn_lock();
@@ -187,7 +328,7 @@ impl ChildGuard {
             .stdin(OwnedFd::from(peer.try_clone()?))
             .stdout(OwnedFd::from(peer))
             .stderr(Stdio::null());
-        Ok((Self::spawn(&mut command)?, parent))
+        Ok((Self::start(&mut command, None, Some(deadline))?, parent))
     }
 
     #[cfg(test)]
@@ -221,7 +362,16 @@ impl ChildGuard {
     ///
     /// Returns the error from [`Child::try_wait`].
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let mut live = self
+            .group
+            .as_ref()
+            .map(|group| group.lock().unwrap_or_else(PoisonError::into_inner));
         let status = self.child.try_wait()?;
+        if status.is_some()
+            && let Some(pid) = live.as_mut()
+        {
+            **pid = None;
+        }
         self.reaped |= status.is_some();
         Ok(status)
     }
@@ -233,6 +383,8 @@ impl ChildGuard {
     /// Returns the error from [`Child::wait`].
     #[cfg(any(test, feature = "daemon", feature = "host"))]
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
+        // Only single-child terminal sessions use blocking wait.
+        debug_assert!(self.group.is_none());
         let status = self.child.wait()?;
         self.reaped = true;
         Ok(status)
@@ -246,16 +398,11 @@ impl Drop for ChildGuard {
         }
         // The unreaped child, running or a zombie, still holds its pid, so
         // the group id cannot name anyone else's processes.
-        if self.group
-            && let Ok(pid) = libc::pid_t::try_from(self.child.id())
-        {
-            // SAFETY: kill takes no pointers; -pid names the group this
-            // guard created, which the unreaped leader keeps reserved.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
+        if let Some(group) = &self.group {
+            terminate(group);
+        } else {
+            let _ = self.child.kill();
         }
-        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -273,7 +420,18 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> std::io::Result<()> {
 
 /// Direct argv execution for finite probes. Callers decide which statuses
 /// and output encodings are meaningful. Each stream has its own byte limit.
-pub(crate) fn output(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Output> {
+pub(crate) fn output(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    limit: usize,
+) -> io::Result<Output> {
+    let mut command = Command::new(program);
+    command.args(args);
+    capture(command, timeout, limit)
+}
+
+fn capture(mut command: Command, timeout: Duration, limit: usize) -> io::Result<Output> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -297,7 +455,7 @@ pub(crate) fn shell_output(
     if let Some(dir) = cwd {
         shell.current_dir(dir);
     }
-    let result = run(&mut shell, timeout, max_bytes, &[]).ok()?;
+    let result = run(shell, timeout, max_bytes, &[]).ok()?;
     if !result.status.success() {
         return None;
     }
@@ -308,7 +466,7 @@ pub(crate) fn shell_output(
 /// A renderer needs the real terminal as stdout for capability detection.
 #[cfg(feature = "banner")]
 pub(crate) fn render(
-    command: &mut Command,
+    mut command: Command,
     input: &[u8],
     timeout: Duration,
 ) -> io::Result<ExitStatus> {
@@ -348,14 +506,28 @@ fn retryable(e: &io::Error) -> bool {
     )
 }
 
-fn run(
-    command: &mut Command,
-    timeout: Duration,
+fn run(mut command: Command, timeout: Duration, limit: usize, input: &[u8]) -> io::Result<Output> {
+    static PROBES: Supervisor = Supervisor::new("chevron-probe", 16);
+    let deadline = Deadline::after(timeout);
+    let input = input.to_vec();
+    let group = Group::default();
+    let signal = Arc::clone(&group);
+    let result = PROBES.run(deadline, move || {
+        let guard = ChildGuard::spawn_group(&mut command, group, deadline)?;
+        communicate(guard, deadline, limit, &input)
+    });
+    if result.is_err() {
+        terminate(&signal);
+    }
+    result?
+}
+
+fn communicate(
+    mut guard: ChildGuard,
+    deadline: Deadline,
     limit: usize,
     mut input: &[u8],
 ) -> io::Result<Output> {
-    let deadline = Deadline::after(timeout);
-    let mut guard = ChildGuard::spawn_group(command)?;
     let mut stdin = guard.child.stdin.take();
     let mut out = guard.child.stdout.take();
     let mut err = guard.child.stderr.take();
@@ -413,14 +585,11 @@ pub(crate) fn run_isolated_test(name: &str, timeout: Duration) -> bool {
     if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(name)) {
         return false;
     }
-    let result = output(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, name),
-        timeout,
-        64 * 1024,
-    )
-    .unwrap_or_else(|err| panic!("{name}: {err}"));
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name);
+    let result = capture(command, timeout, 64 * 1024).unwrap_or_else(|err| panic!("{name}: {err}"));
     assert!(
         result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
         "{name}: {} {}",
@@ -482,12 +651,85 @@ mod tests {
     }
 
     #[test]
+    fn expired_ticket_retains_capacity_through_cleanup_and_discards_late_output() {
+        let workers = Supervisor::new("test-blocked-cleanup", 1);
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let budget = Deadline::after(Duration::from_millis(500));
+        let ticket = workers
+            .submit(budget, move || {
+                let child = ChildGuard::spawn(Command::new("sleep").arg("30")).unwrap();
+                entered.send(child.id()).unwrap();
+                let _ = blocked.recv();
+                drop(child);
+                "obsolete"
+            })
+            .unwrap();
+        let pid = started.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ticket.wait().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(exists(pid));
+        let next = Deadline::after(Duration::from_secs(5));
+        for _ in 0..100 {
+            assert_eq!(
+                workers.run(next, || ()).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        release.send(()).unwrap();
+        loop {
+            match workers.run(next, || "fresh") {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && next.remaining().is_some() => {
+                    std::thread::yield_now();
+                }
+                result => {
+                    assert_eq!(result.unwrap(), "fresh");
+                    break;
+                }
+            }
+        }
+        assert!(!exists(pid));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn expired_launch_never_runs_after_spawn_lock_is_released() {
+        if run_isolated_test(
+            "process::tests::expired_launch_never_runs_after_spawn_lock_is_released",
+            Duration::from_secs(10),
+        ) {
+            return;
+        }
+        let workers = Supervisor::new("test-blocked-launch", 1);
+        let (start, entered) = mpsc::channel();
+        let (done, outcome) = mpsc::channel();
+        let lock = spawn_lock();
+        let budget = Deadline::after(Duration::from_millis(500));
+        let ticket = workers
+            .submit(budget, move || {
+                start.send(()).unwrap();
+                let result =
+                    ChildGuard::spawn_group(&mut Command::new("true"), Group::default(), budget);
+                done.send(result.err().map(|e| e.kind())).unwrap();
+            })
+            .unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(ticket.wait().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(outcome.try_recv().is_err());
+        drop(lock);
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[test]
     fn probe_drains_both_pipes_and_preserves_status() {
         let result = output(
-            Command::new("sh").args([
+            "sh",
+            &[
                 "-c",
                 "head -c 100000 /dev/zero >&2; head -c 100000 /dev/zero; exit 8",
-            ]),
+            ],
             Duration::from_secs(30),
             100_000,
         )
@@ -500,13 +742,15 @@ mod tests {
     #[test]
     fn probe_limits_include_stderr_and_descendants() {
         let result = output(
-            Command::new("sh").args(["-c", "printf oversize >&2"]),
+            "sh",
+            &["-c", "printf oversize >&2"],
             Duration::from_secs(30),
             3,
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         let result = output(
-            Command::new("sh").args(["-c", "sleep 3 >/dev/null & exit 0"]),
+            "sh",
+            &["-c", "sleep 3 >/dev/null & exit 0"],
             Duration::from_millis(100),
             128,
         );
@@ -517,7 +761,11 @@ mod tests {
     #[test]
     fn renderer_cannot_block_on_an_unread_input_pipe() {
         let result = render(
-            Command::new("sleep").arg("3"),
+            {
+                let mut cmd = Command::new("sleep");
+                cmd.arg("3");
+                cmd
+            },
             &vec![1; 1024 * 1024],
             Duration::from_millis(100),
         );
@@ -554,7 +802,7 @@ mod tests {
     fn socket_worker_closes_parent_copies_so_eof_precedes_reap() {
         let budget = Duration::from_secs(5);
         let deadline = Deadline::after(budget);
-        let (mut child, mut socket) = ChildGuard::socket(Command::new("cat")).unwrap();
+        let (mut child, mut socket) = ChildGuard::socket(Command::new("cat"), deadline).unwrap();
         socket.set_read_timeout(Some(budget)).unwrap();
         socket.write_all(b"hello").unwrap();
         socket.shutdown(std::net::Shutdown::Write).unwrap();
@@ -599,6 +847,8 @@ mod tests {
             Command::new("sh")
                 .args(["-c", script])
                 .stdout(Stdio::piped()),
+            Group::default(),
+            Deadline::after(Duration::from_secs(5)),
         )
         .unwrap();
         let mut line = String::new();

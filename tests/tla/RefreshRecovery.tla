@@ -1,6 +1,6 @@
 ---- MODULE RefreshRecovery ----
 EXTENDS Naturals, Sequences, FiniteSets
-CONSTANTS HasTimeout, ReapBeforeReuse, DiscardExpired, HonorBudget, SingleStandby
+CONSTANTS HasTimeout, ReapBeforeReuse, DiscardExpired, HonorBudget, SingleStandby, CheckLaunchBudget
 Slots == 1..4
 VARIABLES slots, queue, requested, reply, ticks, cached, stale, orphans, standby, stuck
 vars == <<slots, queue, requested, reply, ticks, cached, stale, orphans, standby, stuck>>
@@ -9,7 +9,7 @@ Init ==
     \* Slots are interchangeable. Cover zero through four permanently
     \* blocked children without assuming that a kill always makes progress.
     /\ stuck \in {1..n : n \in 0..Cardinality(Slots)}
-    /\ slots = [i \in Slots |-> "hung"]
+    /\ slots \in [Slots -> {"hung", "launching"}]
     /\ queue = <<>>
     /\ requested = FALSE /\ reply = "none" /\ ticks = 0
     /\ cached = FALSE /\ stale = FALSE /\ orphans = {} /\ standby = 0
@@ -46,6 +46,18 @@ Dispatch(i) ==
     /\ standby' = IF standby > 0 THEN standby - 1 ELSE 0
     /\ UNCHANGED <<requested, reply, ticks, cached, stale, orphans, stuck>>
 
+ExpireLaunch(i) ==
+    /\ HasTimeout /\ slots[i] = "launching"
+    /\ slots' = [slots EXCEPT ![i] = "expiredLaunch"]
+    /\ UNCHANGED <<queue, requested, reply, ticks, cached, stale, orphans, standby, stuck>>
+
+\* Acquiring the spawn lock does not renew a launch ticket. If the
+\* lock never becomes available the supervisor still owns the permit.
+ResumeLaunch(i) ==
+    /\ i \notin stuck /\ slots[i] = "expiredLaunch"
+    /\ slots' = [slots EXCEPT ![i] = IF CheckLaunchBudget THEN "idle" ELSE "late"]
+    /\ UNCHANGED <<queue, requested, reply, ticks, cached, stale, orphans, standby, stuck>>
+
 Expire(i) ==
     /\ HasTimeout /\ slots[i] \in {"hung", "retry"}
     /\ slots' = [slots EXCEPT ![i] =
@@ -73,26 +85,28 @@ FinishQuiet(i) ==
 Tick ==
     /\ reply = "pending" /\ ticks < 2
     /\ ticks' = ticks + 1
-    /\ reply' = IF HonorBudget /\ ticks' = 2 THEN "branch" ELSE reply
+    /\ reply' \in IF HonorBudget /\ ticks' = 2 THEN {"branch", "omit"} ELSE {reply}
     /\ UNCHANGED <<slots, queue, requested, cached, stale, orphans, standby, stuck>>
 
 DispatchAny == \E i \in Slots : Dispatch(i)
 Next ==
     \/ Prepare \/ Retire
     \/ OfferQuiet \/ OfferNoisy \/ Tick \/ DispatchAny
-    \/ \E i \in Slots : Expire(i) \/ Reap(i) \/ FinishQuiet(i)
+    \/ \E i \in Slots : Expire(i) \/ Reap(i) \/ FinishQuiet(i) \/ ExpireLaunch(i) \/ ResumeLaunch(i)
 
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(DispatchAny) /\ WF_vars(Tick)
+    /\ \A i \in Slots : WF_vars(ExpireLaunch(i)) /\ WF_vars(ResumeLaunch(i))
     /\ \A i \in Slots : WF_vars(Expire(i)) /\ WF_vars(Reap(i)) /\ WF_vars(FinishQuiet(i))
 
 Active == Cardinality({i \in Slots : slots[i] # "idle"}) + Cardinality(orphans)
 BoundedScans == Active <= Cardinality(Slots)
 BoundedChildren == Active + standby <= Cardinality(Slots) + 1
 NoExpiredPublication == ~stale
-CallerBudgetPreserved == ticks = 2 => reply = "branch"
-StuckSlotsRetained == \A i \in stuck : slots[i] \in {"hung", "killing"}
-CallerReturns == requested ~> (reply \in {"branch", "full"})
+NoExpiredLaunch == \A i \in Slots : slots[i] # "late"
+CallerBudgetPreserved == ticks = 2 => reply \in {"branch", "omit"}
+StuckSlotsRetained == \A i \in stuck : slots[i] \in {"hung", "killing", "launching", "expiredLaunch"}
+CallerReturns == requested ~> (reply \in {"branch", "omit", "full"})
 HealthyRepoRecovers == (stuck # Slots) => (requested ~> cached)
 ====

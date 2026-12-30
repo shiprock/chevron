@@ -7,7 +7,7 @@ CONSTANTS WakeListener, WakeWatcher, ReleaseSubscribers, JoinBeforeRelease,
 VARIABLES restart, stopping, live, receipt, released, blocked, reaped
 vars == <<restart, stopping, live, receipt, released, blocked, reaped>>
 
-Owned == {"listener", "watchdog", "actor", "watcher", "startup",
+Owned == {"listener", "watchdog", "actor", "watcher", "metadata", "startup",
           "connection", "relay", "scan"}
 
 Init ==
@@ -54,8 +54,8 @@ CanExit(w) ==
       [] w = "relay" -> (ListenerStopping /\ ReleaseSubscribers) \/ ActorStopping
       [] w = "watchdog" -> stopping /\ "listener" \notin live /\ ~receipt
       [] w = "startup" -> stopping /\ "watchdog" \notin live
-      [] w = "watcher" -> ActorStopping /\ WakeWatcher
-      [] w = "actor" -> ActorStopping /\ live \cap {"watcher", "scan"} = {}
+      [] w \in {"watcher", "metadata"} -> ActorStopping /\ WakeWatcher
+      [] w = "actor" -> ActorStopping /\ live \cap {"watcher", "metadata", "scan"} = {}
       [] w = "scan" -> reaped
 
 Exit ==

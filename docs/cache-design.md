@@ -524,7 +524,7 @@ arguments, environment, working directory and interpretation of the result.
 | System health and repository probes | `process::output` | Separate arguments, bounded stdout and stderr, process group |
 | Custom commands and weather location | `process::shell_output` | Explicitly configured shell text, bounded stdout, process group |
 | Banner renderer | `process::render` | Pipe input, inherit terminal output, process group |
-| Cold and standby Git scanners | `ChildGuard::socket` | One child, duplex socket, Git owns framing, cancellation and size limits |
+| Discovery, cold and standby Git scans, standalone status | `ChildGuard::socket` | One child, duplex socket, Git owns framing, cancellation and size limits |
 | Capture and host | `ChildGuard::terminal` | New session with a controlling PTY. Capture can inherit piped or file input. Each caller owns its terminal loop. |
 | Daemon bootstrap | `process::spawn_daemon` | New session, null streams. Only this child deliberately outlives the launching CLI. |
 
@@ -534,50 +534,64 @@ I/O and exit. They drain output before waiting. EOF alone cannot establish
 success. Keeping a group leader unreaped also prevents its PID from being
 reused while cleanup may still signal the group.
 
-Today, dropping an unreaped guard requests termination and waits synchronously.
-Git runs its supervisor off the state actor. A stuck scan can therefore retain
-one refresh slot indefinitely. A synchronous probe, process launch, filesystem
-operation or shutdown join can still block its caller.
+### Admission, deadlines and cleanup
 
-### Proposed migration for blocking work
+`Supervisor::submit` reserves a worker slot before starting a job and
+returns a ticket. The ticket owns a private one-result channel and a
+deadline. `Supervisor::run` submits and waits in one call. Each supervisor
+rejects overflow immediately. Its handle list retains a slot until the
+worker finishes, including any synchronous kill and reap in `ChildGuard`.
+A caller can time out or drop its receiver independently. A late result
+cannot reach a subsequent caller.
 
-1. **Separate the caller from the job.** Give the coordinator a ticket with
-   a job ID and generation. A prompt that reaches its cold wait limit
-   (300 ms by default) drops its interest and uses an already available
-   branch or omits Git. It performs no new filesystem lookup on timeout.
-   A shared scan may continue warming the cache under its independent
-   five-second budget.
-2. **Reserve capacity before launch.** Use a fixed number of supervisor
-   workers behind a bounded FIFO. Coalesce duplicate requests by worktree.
-   Keep the four scan permits and at most one macOS standby. Transfer the
-   standby to an admitted job on dispatch. If full, return the safe fallback
-   without spawning a replacement or another waiting thread. Only workers
-   may wait for the spawn lock or enter process creation.
-3. **Keep one cleanup owner.** The worker owns the permit through launch,
-   I/O and reap. A failed launch with no child releases it. On cancellation
-   or expiry, reject buffered output, stop I/O and request termination once.
-   If launch returns late, apply the same cleanup immediately. Retain the
-   guard and permit until exit is confirmed, even when killing takes forever.
-   The coordinator never drops a live guard or joins a blocked worker while
-   replying. Accept success only after a timely exit and a generation check.
-4. **Migrate Git first.** Reuse the socket worker for discovery, path
-   resolution, metadata checks, branch reads and standalone scans. Isolate
-   blocking watch setup from the state actor while preserving watch ownership
-   and invalidation ordering. Then use the same admission and cleanup logic
-   for finite probes, retaining their pipe transport and limits. Keep PTYs
-   interactive and daemon bootstrap explicit. Expose only typed internal
-   jobs over daemon IPC, never an arbitrary command execution endpoint.
+| Work in one process | Capacity | Behavior when occupied |
+|---|---:|---|
+| Daemon refresh | 4 active, 64 queued worktrees | Coalesce by worktree, dispatch FIFO, decline new keys at capacity. On macOS one additional standby can wait for dispatch. |
+| Daemon discovery | 16 | A busy lookup lets the prompt use its reserved branch if available. |
+| Standalone daemon status | 4 | Return the discovered branch on a missed scan. |
+| Finite probes including renderers | 16 | Return an error to the probe's existing fallback policy. |
+| CLI Git lookup and repo-relative path discovery | 16 each | Omit unavailable Git data or render the ordinary path. |
+| Prompt RPC and branch lookup | 4 each | Use an available branch or omit Git. Explicit daemon start has one separate slot. |
+| Command event path resolution | 4 | Broadcast the recorded path if admission fails. Commit acknowledgements are independent. |
 
-The bound applies to one running supervisor. A bound across CLI invocations
-or daemon restarts requires an owner that survives those invocations and
-retains outstanding permits. Restarting with a fresh counter loses that
-guarantee. Keep history commit acknowledgements and state ownership separate
-from disposable read-only jobs.
+The prompt starts local branch resolution alongside the daemon request.
+Both share the configured wait and transport allowance. A fallback consumes
+an available result without starting another filesystem lookup. A prompt
+that stops waiting leaves any admitted refresh running for later callers.
+The state actor still checks repository identity, generation, timing and
+invalidation before using a completed scan.
 
-[RefreshRecovery](../tests/tla/README.md) checks the slot and reply rules.
-Before rollout, inject stalls before spawn returns, during I/O and during
-reap. At saturation, check timely fallback and constant child and thread
-counts. Release one slot and check FIFO recovery and rejection of late results.
+The daemon sends typed Git work to its own executable through the scanner
+socket. Discovery returns raw path bytes, a metadata stamp and branch data.
+A refresh spends one five-second budget on its stamp, scan and any final
+recheck, running one child at a time. A zero-wait request has only the
+10 ms transport allowance. Lookups with that little time left use the
+same bounded worker directly, avoiding a cold exec. Embedded listeners
+also use native lookup because the host executable can have a different CLI.
+A stuck native lookup retains its slot.
+
+The actor records logical metadata watches immediately. A separate owned
+worker reconciles the latest desired root set with one pending wakeup.
+It reports new registrations for invalidation to cover changes during setup.
+Linked worktrees retain their shared root across eviction and redispatch.
+The live worktree watcher remains independently owned.
+
+On macOS, launch checks the remaining budget after acquiring the spawn
+lock. A probe shares the right to signal its live group with the waiting
+caller so a short-lived CLI can request termination before returning.
+Nonblocking reap and signaling use the same lock to prevent signaling a
+recycled PID. Only the worker owns the child and waits for exit.
+
+These bounds apply to a running process. A hung system call can consume
+capacity indefinitely. Shutdown still joins owned daemon workers and
+depends on OS progress. A machine-wide limit across CLI processes or
+daemon restarts would require an owner that survives those processes.
+Configuration, cache files, SQLite and unrelated segments also perform
+I/O outside these budgets. There is no whole-render time guarantee.
+
+[RefreshRecovery](../tests/tla/README.md) covers stuck launches, stuck
+reaps and FIFO recovery. Rust tests hold the spawn lock, delay cleanup
+past a caller deadline and saturate the worktree queue.
 
 ## Deadlines, observability and rollout gates
 

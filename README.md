@@ -186,7 +186,9 @@ cache and scan history. Other repos and linked worktrees get separate
 entries. Leaving a directory keeps its entry available. The daemon tracks
 up to 64 worktrees, evicting the least recently queried one without a
 running refresh. It combines duplicate refresh requests and runs up to
-four refreshes at once, taking queued work in arrival order.
+four refreshes at once, taking up to 64 queued worktrees in arrival order.
+A blocked launch or child cleanup keeps its slot until it finishes. When
+the queue fills, new worktrees can retry on their next prompt.
 
 On macOS, after a successful refresh the daemon prepares one scanner
 process for the next request across all repos. It receives the paths
@@ -194,7 +196,8 @@ and starts reading Git only when a refresh gets a slot. It scans once
 and exits. The daemon retires an unused scanner after 30 idle seconds.
 If no scanner is ready, the refresh launches its own immediately.
 
-Interactive prompts show the Git branch on the first paint. When the cached
+Interactive prompts look up the branch alongside the daemon request.
+If both lookups stall, the prompt omits Git for that render. When the cached
 counts may be out of date, the prompt waits for a scan that starts after it
 asks, for as long as that scan can be expected to finish within the prompt's
 Git wait (300 ms by default). All repo sizes use the cache. The daemon

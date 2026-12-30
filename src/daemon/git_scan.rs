@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,7 +10,8 @@ use std::time::Duration;
 
 use super::lifecycle::Cancellation;
 use super::proto::{self, Response};
-use crate::process::{ChildGuard, Deadline};
+use super::state::MetadataStamp;
+use crate::process::{ChildGuard, Deadline, Supervisor};
 use crate::segments::git::RepoStatus;
 
 #[doc(hidden)]
@@ -17,7 +19,7 @@ pub const COMMAND: &str = "--internal-git-scan-v1";
 
 // Independent of the prompt budget. Expiry rejects the result and starts
 // cleanup. A child that cannot be reaped still occupies its slot.
-const SCAN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const SCAN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESULT_BYTES: usize = 64 * 1024;
 
 #[cfg(not(test))]
@@ -32,29 +34,149 @@ pub(super) fn daemon_executable() -> io::Result<std::path::PathBuf> {
     }
 }
 
+// Only the real daemon can exec itself. Embedded actors may be hosted
+// by a test binary or another program with a different CLI.
+static EXECUTABLE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+const INSPECT: &str = "--inspect-v1";
+
+#[cfg(not(test))]
+pub(super) fn enable_helpers() -> io::Result<()> {
+    let _ = EXECUTABLE.set(daemon_executable()?);
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Inspection {
+    workdir: Vec<u8>,
+    git_dir: Vec<u8>,
+    branch: RepoStatus,
+    stamp: MetadataStamp,
+}
+
+impl Inspection {
+    fn fetch(
+        exe: &Path,
+        cwd: &Path,
+        deadline: Deadline,
+        cancel: &Cancellation,
+    ) -> io::Result<Option<Self>> {
+        if cancel.cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut cmd = Command::new(exe);
+        cmd.arg(COMMAND).arg(INSPECT).arg(cwd);
+        let bytes = Worker::spawn(cmd, deadline)
+            .and_then(|worker| worker.receive(deadline, cancel))
+            .ok_or(io::ErrorKind::BrokenPipe)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn read(cwd: &Path) -> Option<Self> {
+        let repo = git2::Repository::discover(cwd).ok()?;
+        Some(Self {
+            workdir: repo
+                .workdir()?
+                .canonicalize()
+                .ok()?
+                .into_os_string()
+                .into_vec(),
+            git_dir: repo.path().as_os_str().as_encoded_bytes().to_vec(),
+            branch: RepoStatus::branch_only(&repo),
+            stamp: MetadataStamp::of(&repo),
+        })
+    }
+}
+
+pub(super) struct Discovery {
+    pub workdir: PathBuf,
+    pub git_dir: PathBuf,
+    pub branch: RepoStatus,
+    pub stamp: MetadataStamp,
+}
+
+pub(super) fn discover(cwd: &Path, deadline: Deadline) -> io::Result<Option<Discovery>> {
+    // Discovery must still be possible with all four refresh slots busy.
+    static LOOKUPS: Supervisor = Supervisor::new("chevrond-discover", 16);
+    let cwd = cwd.to_owned();
+    let found = LOOKUPS.run(deadline, move || {
+        // Zero-wait requests have only the transport allowance. A cold
+        // exec can consume that entire allowance before reading HEAD.
+        // Keep the same admission and deadline for the native lookup.
+        let Some(exe) = EXECUTABLE.get().filter(|_| {
+            deadline
+                .remaining()
+                .is_some_and(|left| left > super::client::QUERY_TIMEOUT)
+        }) else {
+            return Ok(Inspection::read(&cwd));
+        };
+        Inspection::fetch(exe, &cwd, deadline, &Cancellation::default())
+    })??;
+    Ok(found.map(|found| Discovery {
+        workdir: OsString::from_vec(found.workdir).into(),
+        git_dir: OsString::from_vec(found.git_dir).into(),
+        branch: found.branch,
+        stamp: found.stamp,
+    }))
+}
+
+/// The refresh already owns a slot. Run its children sequentially under
+/// that permit, including any stamp recheck requested by a watcher.
+pub(super) fn refresh_stamp(
+    workdir: &Path,
+    git_dir: &Path,
+    deadline: Deadline,
+    cancel: &Cancellation,
+) -> Option<MetadataStamp> {
+    deadline.remaining()?;
+    let Some(exe) = EXECUTABLE.get() else {
+        return Some(MetadataStamp::at(workdir, git_dir));
+    };
+    let found = Inspection::fetch(exe, workdir, deadline, cancel).ok()??;
+    (found.workdir == workdir.as_os_str().as_encoded_bytes()
+        && found.git_dir == git_dir.as_os_str().as_encoded_bytes())
+    .then_some(found.stamp)
+}
+
+pub(super) fn standalone(workdir: &Path, git_dir: &Path, deadline: Deadline) -> Option<RepoStatus> {
+    static STANDALONE: Supervisor = Supervisor::new("chevrond-standalone", 4);
+    let (workdir, git_dir) = (workdir.to_owned(), git_dir.to_owned());
+    STANDALONE
+        .run(deadline, move || {
+            let Some(exe) = EXECUTABLE.get() else {
+                return compute(&workdir, &git_dir);
+            };
+            let mut cmd = Command::new(exe);
+            cmd.arg(COMMAND).arg(workdir).arg(git_dir);
+            Worker::spawn(cmd, deadline)?.finish(deadline, &Cancellation::default())
+        })
+        .ok()?
+}
+
 pub(super) fn scanner(
     executable: PathBuf,
-) -> impl Fn(&Path, &Path, &Cancellation) -> Option<RepoStatus> {
+) -> impl Fn(&Path, &Path, &Cancellation, Deadline) -> Option<RepoStatus> {
     #[cfg(target_os = "macos")]
     let standby = standby::Standby::start(executable.clone(), Duration::from_secs(30));
-    move |workdir, git_dir, cancel| {
+    move |workdir, git_dir, cancel, deadline| {
+        if cancel.cancelled() {
+            return None;
+        }
         let mut command = Command::new(&executable);
         command.arg(COMMAND).arg(workdir).arg(git_dir);
         #[cfg(target_os = "macos")]
         if let Some(standby) = &standby {
-            return standby.scan(command, workdir, git_dir, cancel);
+            return standby.scan(command, workdir, git_dir, cancel, deadline);
         }
-        supervise(command, SCAN_TIMEOUT, cancel)
+        supervise(command, deadline, cancel)
     }
 }
 
 pub(super) fn supervise(
     command: Command,
-    timeout: Duration,
+    deadline: Deadline,
     cancel: &Cancellation,
 ) -> Option<RepoStatus> {
-    let deadline = Deadline::after(timeout);
-    Worker::spawn(command)?.finish(deadline, cancel)
+    Worker::spawn(command, deadline)?.finish(deadline, cancel)
 }
 
 struct Worker {
@@ -63,12 +185,16 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(command: Command) -> Option<Self> {
-        let (child, socket) = ChildGuard::socket(command).ok()?;
+    fn spawn(command: Command, deadline: Deadline) -> Option<Self> {
+        let (child, socket) = ChildGuard::socket(command, deadline).ok()?;
         Some(Self { child, socket })
     }
 
-    fn finish(mut self, deadline: Deadline, cancel: &Cancellation) -> Option<RepoStatus> {
+    fn finish(self, deadline: Deadline, cancel: &Cancellation) -> Option<RepoStatus> {
+        decode_status(&self.receive(deadline, cancel)?)
+    }
+
+    fn receive(mut self, deadline: Deadline, cancel: &Cancellation) -> Option<Vec<u8>> {
         // Cancellation interrupts the socket read. ChildGuard kills and
         // reaps the scanner even if it never writes or closes its output.
         let socket = cancel.attach(self.socket);
@@ -112,14 +238,10 @@ mod standby {
             let slot = Arc::new(Mutex::new(None));
             let (tx, rx) = mpsc::sync_channel(1);
             let shared = Arc::clone(&slot);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "Standby::drop disconnects the refill channel and joins this manager"
-            )]
-            let manager = thread::Builder::new()
-                .name("chevron-scan-standby".into())
-                .spawn(move || maintain(&shared, &rx, &executable, idle))
-                .ok()?;
+            let manager = crate::process::spawn_thread("chevron-scan-standby", move || {
+                maintain(&shared, &rx, &executable, idle);
+            })
+            .ok()?;
             Some(Self {
                 slot,
                 refill: Some(tx),
@@ -133,8 +255,8 @@ mod standby {
             workdir: &Path,
             git_dir: &Path,
             cancel: &super::Cancellation,
+            deadline: Deadline,
         ) -> Option<RepoStatus> {
-            let deadline = Deadline::after(SCAN_TIMEOUT);
             // Never wait for another supervisor, a spawn, or a reap under
             // the lock. A failed handoff uses the original scan budget.
             let ready = self
@@ -144,7 +266,11 @@ mod standby {
                 .take();
             let worker = ready
                 .filter(|worker| dispatch(&worker.socket, workdir, git_dir, deadline))
-                .or_else(|| deadline.remaining().and_then(|_| Worker::spawn(cold)))?;
+                .or_else(|| {
+                    deadline
+                        .remaining()
+                        .and_then(|_| Worker::spawn(cold, deadline))
+                })?;
             let status = worker.finish(deadline, cancel)?;
             if let Some(tx) = &self.refill {
                 let _ = tx.try_send(());
@@ -167,7 +293,7 @@ mod standby {
                 if lock().is_none() {
                     let mut command = Command::new(executable);
                     command.arg(COMMAND).arg(ARG);
-                    let Some(worker) = Worker::spawn(command) else {
+                    let Some(worker) = Worker::spawn(command, Deadline::after(SCAN_TIMEOUT)) else {
                         break;
                     };
                     *lock() = Some(worker);
@@ -257,7 +383,7 @@ mod standby {
         fn dispatched_child_that_never_reads_is_reaped_at_the_scan_deadline() {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", "kill -STOP $$"]);
-            let worker = Worker::spawn(command).unwrap();
+            let worker = Worker::spawn(command, Deadline::after(SCAN_TIMEOUT)).unwrap();
             let pid = i32::try_from(worker.child.id()).unwrap();
             let end = Deadline::after(Duration::from_millis(250));
             assert!(dispatch(
@@ -278,7 +404,7 @@ mod standby {
     }
 }
 
-fn read_result(mut stream: &UnixStream, deadline: Deadline) -> Option<RepoStatus> {
+fn read_result(mut stream: &UnixStream, deadline: Deadline) -> Option<Vec<u8>> {
     let mut result = Vec::new();
     let mut chunk = [0; 1024];
     loop {
@@ -290,7 +416,11 @@ fn read_result(mut stream: &UnixStream, deadline: Deadline) -> Option<RepoStatus
             _ => return None,
         }
     }
-    match proto::decode_response(std::str::from_utf8(&result).ok()?).ok()? {
+    Some(result)
+}
+
+fn decode_status(result: &[u8]) -> Option<RepoStatus> {
+    match proto::decode_response(std::str::from_utf8(result).ok()?).ok()? {
         Response::Status(status) if result.ends_with(b"\n") => status,
         _ => None,
     }
@@ -341,6 +471,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             // without library cleanup that could wait on the scan thread.
             unsafe { libc::_exit(1) };
         })?;
+    if workdir == INSPECT {
+        return Ok(serde_json::to_writer(
+            io::stdout().lock(),
+            &Inspection::read(Path::new(&git_dir)),
+        )?);
+    }
     let status = compute(Path::new(&workdir), Path::new(&git_dir));
     writeln!(
         io::stdout().lock(),
@@ -352,6 +488,25 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_round_trip_preserves_raw_worktree_and_metadata_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::segments::testutil::init_repo(dir.path());
+        let mut expected = Inspection::read(dir.path()).unwrap();
+        // macOS filesystems can reject invalid UTF-8 at mkdir. Exercise
+        // these bytes at the wire boundary on every platform.
+        expected.workdir.extend_from_slice(b"/raw-\xff\n");
+        expected.git_dir.extend_from_slice(b"/raw-\xfe");
+        let encoded = serde_json::to_vec(&Some(&expected)).unwrap();
+        let found = serde_json::from_slice::<Option<Inspection>>(&encoded)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.workdir, expected.workdir);
+        assert_eq!(found.git_dir, expected.git_dir);
+        assert_eq!(found.branch, expected.branch);
+        assert_eq!(found.stamp, MetadataStamp::of(&repo));
+    }
 
     /// The scanner writes its result and exits, often before the
     /// supervisor looks for EOF. macOS refuses to set a timeout on a
@@ -367,7 +522,7 @@ mod tests {
         writeln!(scanner, "{response}").unwrap();
         drop(scanner);
         assert_eq!(
-            read_result(&parent, Deadline::after(Duration::from_secs(5))),
+            decode_status(&read_result(&parent, Deadline::after(Duration::from_secs(5))).unwrap()),
             Some(status)
         );
     }

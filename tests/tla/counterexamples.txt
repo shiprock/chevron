@@ -63,6 +63,7 @@ WatchReplacement VerifyEpoch INVARIANT NoObsoleteSnapshot
 WatchReplacement DropSnapshot INVARIANT NoObsoleteSnapshot
 StalledRefresh ShareRequests INVARIANT UniqueRefresh
 StalledRefresh HonorBudget PROPERTY CallerEventuallyGetsReply
+RefreshRecovery CheckLaunchBudget INVARIANT NoExpiredLaunch
 RefreshRecovery SingleStandby INVARIANT BoundedChildren
 RefreshRecovery HasTimeout PROPERTY HealthyRepoRecovers
 RefreshRecovery ReapBeforeReuse INVARIANT BoundedScans

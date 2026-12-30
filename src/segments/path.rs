@@ -21,6 +21,24 @@ pub fn resolve_repo_relative(config: &Config) -> bool {
         .unwrap_or(true)
 }
 
+pub(super) fn discover_workdir(pwd: &str) -> Option<std::path::PathBuf> {
+    use crate::process::{Deadline, Supervisor};
+    static PATHS: Supervisor = Supervisor::new("chevron-path", 16);
+    let pwd = pwd.to_owned();
+    PATHS
+        .run(
+            Deadline::after(std::time::Duration::from_millis(10)),
+            move || {
+                git2::Repository::discover(pwd)
+                    .ok()?
+                    .workdir()?
+                    .canonicalize()
+                    .ok()
+            },
+        )
+        .ok()?
+}
+
 fn truncate_dir(name: &str, max: usize) -> String {
     if max < 2 || name.chars().count() <= max {
         return name.to_string();
@@ -166,10 +184,8 @@ pub fn render(home: &str, pwd: &str, max_dir_size: Option<usize>) -> String {
 /// protocol instead.
 #[must_use]
 pub fn render_aware(home: &str, pwd: &str, max_dir_size: Option<usize>) -> String {
-    let workdir = git2::Repository::discover(pwd)
-        .ok()
-        .and_then(|r| r.workdir().and_then(|p| p.canonicalize().ok()));
     let repo_relative = resolve_repo_relative(&Config::load());
+    let workdir = repo_relative.then(|| discover_workdir(pwd)).flatten();
     render_with_repo(
         home,
         pwd,

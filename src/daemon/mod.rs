@@ -4,9 +4,9 @@
 //!
 //! - **Listener thread** owns the `UnixListener`. Each accepted connection is
 //!   handed to a freshly spawned handler thread (one thread per connection).
-//! - **Handler thread** parses the request, runs `Repository::discover` to find
-//!   the workdir, and asks the state thread for a snapshot. Standalone status
-//!   requests can compute inline in the handler on a miss.
+//! - **Handler thread** parses requests, asks bounded workers to discover
+//!   the worktree and consults the state actor. Standalone misses use
+//!   a separate limited set of workers.
 //! - **State thread** owns the snapshot cache and Git directory watches.
 //!   It coalesces interactive refresh requests and delegates scans to a
 //!   bounded set of supervised subprocesses, so a slow scan stays off the
@@ -88,11 +88,9 @@ fn bound_next_read(
     }
 }
 
-/// Unified status entry point used by `chevron git`, the prompt path, and
-/// `chevron tmux-title`. With the `daemon` feature enabled (default), this
-/// tries the running daemon first and falls back to inline compute on any
-/// failure or when the env var `CHEVRON_NO_DAEMON=1` is set. With the
-/// feature disabled, it always computes inline.
+/// Standalone status for `chevron git` and `chevron tmux-title`.
+/// A bounded worker queries the daemon when enabled and can compute
+/// locally on a miss. Interactive prompts use their own wait budget.
 ///
 /// `cwd` is canonicalized before being sent to the daemon so the cache key
 /// is stable across symlinks and relative paths.
@@ -102,6 +100,23 @@ pub fn status_for_cwd(cwd: &Path) -> Option<RepoStatus> {
 }
 
 pub(crate) fn status_for_render(cwd: &Path) -> (Option<RepoStatus>, PromptFreshness) {
+    bounded_render(cwd, std::time::Duration::from_secs(5))
+}
+
+fn bounded_render(
+    cwd: &Path,
+    timeout: std::time::Duration,
+) -> (Option<RepoStatus>, PromptFreshness) {
+    use crate::process::{Deadline, Supervisor};
+    static LOCAL: Supervisor = Supervisor::new("chevron-git", 16);
+    let path = cwd.to_owned();
+    let deadline = Deadline::after(timeout);
+    LOCAL
+        .run(deadline, move || lookup(&path, deadline))
+        .unwrap_or((None, PromptFreshness::BranchOnly))
+}
+
+fn lookup(cwd: &Path, deadline: crate::process::Deadline) -> (Option<RepoStatus>, PromptFreshness) {
     let Ok(canon) = cwd.canonicalize() else {
         return (None, PromptFreshness::Current);
     };
@@ -121,9 +136,12 @@ pub(crate) fn status_for_render(cwd: &Path) -> (Option<RepoStatus>, PromptFreshn
             // outside a repository take the daemon lock, and start a
             // second daemon the moment the lock file had been purged.
             client::Query::NoDaemon => {
-                client::try_spawn_for_cwd(Some(&canon));
+                client::try_spawn_for_cwd(Some(&canon), deadline);
             }
         }
+    }
+    if deadline.remaining().is_none() {
+        return (None, PromptFreshness::BranchOnly);
     }
     RepoStatus::for_render(git2::Repository::discover(&canon).ok())
 }
@@ -142,8 +160,8 @@ pub(crate) fn prompt_status_for_cwd(
         // resolves the worktree before looking up the snapshot.
         return client::prompt_status(cwd, wait, after_command);
     }
-    let _ = (wait, after_command);
-    status_for_render(cwd)
+    let _ = after_command;
+    bounded_render(cwd, wait.max(std::time::Duration::from_millis(10)))
 }
 
 #[cfg(test)]

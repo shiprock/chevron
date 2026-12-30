@@ -19,12 +19,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use git2::Repository;
+use super::git_scan::{self, Discovery};
+use crate::process::Deadline;
 
 use super::proto::{self, EventPayload, Request, Response};
 use super::state::{
-    HistoryWrite, Intake, LifecycleEvent, MetadataStamp, SUBSCRIBER_CHANNEL_CAP, StateMsg,
-    Subscriber,
+    HistoryWrite, Intake, LifecycleEvent, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber,
 };
 use crate::segments::git::RepoStatus;
 
@@ -455,13 +455,6 @@ fn send_resp(conn: &UnixStream, resp: &Response) -> std::io::Result<()> {
     Ok(())
 }
 
-fn discover_worktree(cwd: &Path) -> Option<(Repository, PathBuf, PathBuf)> {
-    let repo = Repository::discover(cwd).ok()?;
-    let workdir = repo.workdir()?.canonicalize().ok()?;
-    let git_dir = repo.path().to_path_buf();
-    Some((repo, workdir, git_dir))
-}
-
 /// Answer a prompt within `wait`. With `after_command`, a missed scan falls
 /// back to the branch without counts instead of the cached counts.
 pub(super) fn handle_prompt_status(
@@ -489,11 +482,19 @@ fn prompt_status_since(
     } else {
         deadline
     };
-    let Some((repo, workdir, git_dir)) = discover_worktree(cwd) else {
-        return Response::Status(None);
+    let budget = Deadline::until(lookup_deadline);
+    let Discovery {
+        workdir,
+        git_dir,
+        branch,
+        stamp,
+    } = match git_scan::discover(cwd, budget) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Response::Status(None),
+        // The client may already have a branch. A busy supervisor
+        // cannot establish that the directory is outside a repository.
+        Err(_) => return Response::Refreshing(None),
     };
-    let stamp = MetadataStamp::of(&repo);
-    let branch = RepoStatus::branch_only(&repo);
     // Report a countless answer after a wait so the next install repaints
     // it. Without a wait the actor already counted it.
     let fell_back = |workdir: PathBuf, branch: RepoStatus, asked| {
@@ -539,10 +540,14 @@ fn prompt_status_since(
         {
             return Response::Status(Some(status));
         }
-        // The fallback may have been revoked during the wait, even if
-        // the scan failed. Read the current HEAD before showing a branch.
+        // A revoked branch is unsafe. Only retry with time still left.
         if wait.generation.strong_count() == 0 {
-            return fell_back(workdir, RepoStatus::branch_only(&repo), wait.cutoff);
+            let fresh = git_scan::discover(cwd, budget).ok().flatten();
+            let _ = state_tx.send(StateMsg::PromptFellBack {
+                workdir,
+                asked: wait.cutoff,
+            });
+            return fresh.map_or(Response::Status(None), |repo| Response::Branch(repo.branch));
         }
         return cached.map_or_else(|| fell_back(workdir, branch, wait.cutoff), Response::Recent);
     }
@@ -558,36 +563,32 @@ pub(super) fn warm_worktree(cwd: &Path, state_tx: &Sender<StateMsg>) {
 /// Returns the response to send back to the client.
 #[must_use]
 pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
-    let Some((mut repo, workdir, git_dir)) = discover_worktree(cwd) else {
+    let deadline = Deadline::after(git_scan::SCAN_TIMEOUT);
+    let Some(Discovery {
+        workdir,
+        git_dir,
+        branch,
+        stamp,
+    }) = git_scan::discover(cwd, deadline).ok().flatten()
+    else {
         return Response::Status(None);
     };
-    let stamp = MetadataStamp::of(&repo);
-    let branch = RepoStatus::branch_only(&repo);
 
     // Cache lookup.
     let (reply_tx, reply_rx) = mpsc::channel();
-    if state_tx
+    let hit = state_tx
         .send(StateMsg::Get {
             workdir: workdir.clone(),
             git_dir: git_dir.clone(),
             stamp: stamp.clone(),
             reply: reply_tx,
         })
-        .is_err()
-    {
-        // State thread is gone; degrade gracefully by computing here. The
-        // result won't be cached, but the client still gets a correct answer.
-        return RepoStatus::compute_stable(&mut repo).map_or_else(
-            || Response::Branch(RepoStatus::branch_only(&repo)),
-            |status| Response::Status(Some(status)),
-        );
-    }
-
-    // Short timeout: the state thread is local and synchronous; if it's not
-    // responding in 100 ms something is badly wrong. Treat as miss.
-    let hit = reply_rx
-        .recv_timeout(Duration::from_millis(100))
         .ok()
+        .and_then(|()| {
+            reply_rx
+                .recv_timeout(deadline.remaining()?.min(Duration::from_millis(100)))
+                .ok()
+        })
         .flatten();
     if let Some(status) = hit
         && status.branch == branch.branch
@@ -600,8 +601,8 @@ pub fn handle_status(cwd: &Path, state_tx: &Sender<StateMsg>) -> Response {
     // START: a change landing mid-compute may not be reflected in it,
     // and the actor compares this against its invalidation times.
     let computed_at = Instant::now();
-    let Some(status) = RepoStatus::compute_stable(&mut repo) else {
-        return Response::Branch(RepoStatus::branch_only(&repo));
+    let Some(status) = git_scan::standalone(&workdir, &git_dir, deadline) else {
+        return Response::Branch(branch);
     };
     let _ = state_tx.send(StateMsg::Insert {
         workdir,

@@ -124,8 +124,8 @@ replies and retries share a single queue entry. Releasing a slot resumes
 FIFO dispatch. The Rust tests pause completion after reading a snapshot
 and release it through channels while callers use the listener handlers.
 
-`RefreshRecovery.tla` starts with all four workers hung. Zero through
-four slots can remain permanently unreapable. `StuckSlotsRetained` checks
+`RefreshRecovery.tla` starts with four workers blocked before or after
+process creation. Zero through four can stay blocked indefinitely. `StuckSlotsRetained` checks
 that these slots stay occupied. `CallerReturns` checks that a scheduled
 caller receives a reply even with all four stuck. `HealthyRepoRecovers`
 requires eventual caching only when at least one slot can make progress,
@@ -136,12 +136,14 @@ cannot publish or free its slot before reap.
 |---|---|
 | `Prepare`, `Retire` | On macOS, one manager fills a shared standby slot after successful scans and reaps an unused child on idle expiry. The model allows a refill at any time to cover delayed signals from earlier scans. |
 | `Dispatch` | The state actor takes the next FIFO request and starts a supervisor. It claims the standby if available or launches a child. Only then does a scanner receive the repo paths. |
+| `ExpireLaunch`, `ResumeLaunch` | The deadline can expire before the spawn lock becomes available. `NoExpiredLaunch` requires a budget check before starting a child. |
 | `Expire`, `Reap` | The supervisor terminates the child at its five-second deadline, discards any output and reaps it before reporting failure. |
 | `FinishQuiet` | The child emits its snapshot and exits successfully. The actor installs the result if it still passes the cache validity checks. |
-| `Tick` | The listener's configured cold wait expires and returns branch information. The saturation regression covers zero, legacy and default wait limits. |
+| `Tick` | The cold wait expires and the caller uses an available branch or omits Git. The saturation regression covers zero, legacy and default wait limits. |
 
-`BoundedScans` limits active scans to four. `BoundedChildren` includes the
-one additional idle process. Disabling `SingleStandby` lets two refills
+`BoundedScans` limits background refreshes to four. `BoundedChildren`
+includes the one additional idle scanner. Discovery, standalone requests
+and finite probes have separate admission limits outside this model. Disabling `SingleStandby` lets two refills
 create separate children while all four slots are busy. The macOS CLI
 regression dispatches a standby to a repo created after launch and checks
 that shutdown reaps its replacement.
@@ -149,7 +151,7 @@ that shutdown reaps its replacement.
 The model assumes the listener can run its timer and already has a safe
 fallback. It does not bound filesystem access, process creation or
 shutdown joins. The [supervisor](../../src/daemon/git_scan.rs) waits for
-reap before returning a slot. See the [migration plan](../../docs/cache-design.md#shared-process-supervision).
+reap before returning a slot. See [shared process supervision](../../docs/cache-design.md#shared-process-supervision).
 The Rust regression stops all four child processes
 after they emit valid data, then checks that they are reaped, their data
 is discarded, and a fifth repo gets full status without a daemon restart.
@@ -205,7 +207,9 @@ original CLI or SIGTERM for the first upgrade.
 restart. The daemon stops accepting connections, interrupts client sockets,
 and unsubscribes relays to wake their mailboxes before joining the handlers.
 It joins the watchdog while the actor can still acknowledge spool writes,
-then drains the initial lookup and stops the actor. During an embedded
+then drains the initial lookup and stops the actor. Both the metadata
+and live worktree watchers receive a stop request and join before the
+actor exits. During an embedded
 restart the fixture joins the actor first and keeps the old listener bound
 until its replacement is ready. A private pipe wakes the old listener even
 after the socket path changes.
