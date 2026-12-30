@@ -301,22 +301,29 @@ pub(super) fn compute(workdir: &Path, git_dir: &Path) -> Option<RepoStatus> {
     RepoStatus::compute_stable(&mut repo)
 }
 
+fn scan_paths(mut args: impl Iterator<Item = OsString>) -> io::Result<(OsString, OsString)> {
+    let paths = (args.next(), args.next(), args.next());
+    #[cfg(target_os = "macos")]
+    if let (Some(arg), None, None) = &paths
+        && arg == standby::ARG
+    {
+        let mut input = io::stdin().lock();
+        return Ok((
+            standby::read_path(&mut input)?,
+            standby::read_path(&mut input)?,
+        ));
+    }
+    let (Some(workdir), Some(git_dir), None) = paths else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    Ok((workdir, git_dir))
+}
+
 /// Internal entry point for the child, with the supervisor socket on stdin
 /// and stdout. An engine call can block even when the supervisor goes away.
 #[doc(hidden)]
-pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let (workdir, git_dir) = match (args.next(), args.next(), args.next()) {
-        (Some(workdir), Some(git_dir), None) => (workdir, git_dir),
-        #[cfg(target_os = "macos")]
-        (Some(arg), None, None) if arg == standby::ARG => {
-            let mut input = io::stdin().lock();
-            (
-                standby::read_path(&mut input)?,
-                standby::read_path(&mut input)?,
-            )
-        }
-        _ => return Err(io::ErrorKind::InvalidInput.into()),
-    };
+pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (workdir, git_dir) = scan_paths(args)?;
     std::thread::Builder::new()
         .name("chevron-scan-parent".into())
         .spawn(|| {
