@@ -697,17 +697,19 @@ mod tests {
 
     /// Drive a `UnixStream` pair: spawn [`handle_connection`] on one end,
     /// return a `Client` view of the other for the test to talk to.
-    fn spawn_handler() -> (Client, Sender<StateMsg>, std::thread::JoinHandle<()>) {
+    fn spawn_handler() -> (Client, std::thread::JoinHandle<()>) {
         let (a, b) = UnixStream::pair().unwrap();
         a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let db = state::open_memory_db().unwrap();
-        let (state_tx, _state_join) = state::spawn(state::TTL, db).unwrap();
-        let tx_for_handler = state_tx.clone();
+        let (state_tx, state_join) = state::spawn(state::TTL, db).unwrap();
         let relay_count = Arc::new(AtomicUsize::new(0));
         let join = std::thread::spawn(move || {
-            handle_connection(b, &tx_for_handler, &relay_count, &Intake::default(), false);
+            handle_connection(b, &state_tx, &relay_count, &Intake::default(), false);
+            // Watchers hold senders, so dropping the handler cannot stop the actor.
+            state_tx.send(StateMsg::Shutdown).unwrap();
+            state_join.join().unwrap();
         });
-        (Client::new(a), state_tx, join)
+        (Client::new(a), join)
     }
 
     /// Per-test client that owns the stream plus a persistent `BufReader`.
@@ -789,7 +791,7 @@ mod tests {
 
     #[test]
     fn handshake_round_trips() {
-        let (mut client, _tx, join) = spawn_handler();
+        let (mut client, join) = spawn_handler();
         client.send("HELLO 1");
         let resp = client.recv();
         assert!(resp.starts_with("HELLO 1"), "got: {resp:?}");
@@ -800,7 +802,7 @@ mod tests {
 
     #[test]
     fn unsupported_version_returns_err_and_closes() {
-        let (mut client, _tx, join) = spawn_handler();
+        let (mut client, join) = spawn_handler();
         client.send("HELLO 999");
         let resp = client.recv();
         assert!(resp.starts_with("ERR "), "got: {resp:?}");
@@ -810,7 +812,7 @@ mod tests {
 
     #[test]
     fn missing_hello_first_returns_err_and_closes() {
-        let (mut client, _tx, join) = spawn_handler();
+        let (mut client, join) = spawn_handler();
         client.send("STATUS /tmp");
         let resp = client.recv();
         assert!(resp.starts_with("ERR "), "got: {resp:?}");
@@ -820,7 +822,7 @@ mod tests {
 
     #[test]
     fn malformed_hello_returns_err_and_closes() {
-        let (mut client, _tx, join) = spawn_handler();
+        let (mut client, join) = spawn_handler();
         client.send("HELLO abc");
         let resp = client.recv();
         assert!(resp.starts_with("ERR "), "got: {resp:?}");
@@ -830,7 +832,7 @@ mod tests {
 
     #[test]
     fn status_on_non_repo_returns_none() {
-        let (mut client, _tx, join) = spawn_handler();
+        let (mut client, join) = spawn_handler();
         client.send("HELLO 1");
         let _ = client.recv();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -844,7 +846,7 @@ mod tests {
 
     #[test]
     fn status_on_repo_returns_ok() {
-        let (mut client, _tx, join) = spawn_handler();
+        let (mut client, join) = spawn_handler();
         client.send("HELLO 1");
         let _ = client.recv();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -868,7 +870,7 @@ mod tests {
 
     #[test]
     fn prompt_status_uses_background_snapshot_when_ready() {
-        let (mut client, tx, join) = spawn_handler();
+        let (mut client, join) = spawn_handler();
         client.send("HELLO 1");
         assert_eq!(client.recv().trim(), "HELLO 1");
         let tmp = tempfile::TempDir::new().unwrap();
@@ -896,7 +898,6 @@ mod tests {
         client.send("QUIT");
         client.close();
         join.join().unwrap();
-        tx.send(StateMsg::Shutdown).unwrap();
     }
 
     #[test]
@@ -1115,7 +1116,7 @@ mod tests {
         // the same workdir should be served from cache. We can't easily
         // observe "did we touch libgit2" from outside, but we can verify the
         // response is identical byte-for-byte.
-        let (mut client, _tx, join) = spawn_handler();
+        let (mut client, join) = spawn_handler();
         client.send("HELLO 1");
         let _ = client.recv();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1133,7 +1134,7 @@ mod tests {
 
     #[test]
     fn malformed_request_after_hello_returns_err_and_continues() {
-        let (mut client, _tx, join) = spawn_handler();
+        let (mut client, join) = spawn_handler();
         client.send("HELLO 1");
         let _ = client.recv();
         client.send("FOOBAR garbage");
