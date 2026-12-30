@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::thread::JoinHandle;
@@ -153,6 +154,12 @@ fn can_install_scan<T: Copy + Ord>(
     !git_dir_changed && scan_after(started, invalidated) && cached.is_none_or(|at| started >= at)
 }
 
+// The dispatch cutoff must still revoke every cached result and
+// preserve any independent invalidation, including a working-tree edit.
+fn can_recheck<T: Copy + Ord>(dispatch: T, invalidated: Option<T>, cached: Option<T>) -> bool {
+    invalidated.max(cached).is_none_or(|at| at <= dispatch)
+}
+
 fn unix_us() -> u128 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -162,6 +169,9 @@ fn unix_us() -> u128 {
 
 /// Bracket the wall sample so scheduling delays can only make reuse harder.
 struct ScanStart {
+    // Set by the actor for each potentially delayed Git notification.
+    // Only the worker can clear it, before checking the metadata again.
+    recheck: Arc<AtomicBool>,
     before: Instant,
     wall_us: u128,
     dispatched: Instant,
@@ -170,6 +180,7 @@ struct ScanStart {
 impl ScanStart {
     fn now() -> Self {
         Self {
+            recheck: Arc::default(),
             before: Instant::now(),
             wall_us: unix_us(),
             dispatched: Instant::now(),
@@ -246,7 +257,14 @@ fn scan_wait_budget(
     Some((expected * 3 / 2).clamp(PROMPT_WAIT_FLOOR.min(limit), limit))
 }
 
-/// Modification times and inodes of the Git metadata that prompt counts
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+/// Modification times, change times and inodes of the Git metadata that prompt counts
 /// derive from: HEAD, the index, operation markers, config, packed-refs, the
 /// stash, and the directories holding the branch ref and its upstream ref.
 /// Git replaces each by renaming a lock file into place, which changes the
@@ -256,7 +274,7 @@ fn scan_wait_budget(
 /// without an update, such as by another tool's `git status`, are not stamped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataStamp {
-    files: Vec<Option<(SystemTime, u64)>>,
+    files: Vec<Option<FileStamp>>,
     // In-place ref writes preserve the ref directory's mtime and inode.
     head_oid: Option<git2::Oid>,
     upstream_oid: Option<git2::Oid>,
@@ -321,6 +339,9 @@ impl MetadataStamp {
                 .map(|buf| PathBuf::from(std::ffi::OsStr::from_bytes(&buf)));
             for name in std::iter::once(Path::new(branch)).chain(upstream.as_deref()) {
                 paths.extend(name.parent().map(|dir| common.join(dir)));
+                // An in-place write and reversal can restore the OID
+                // without touching the parent directory.
+                paths.push(common.join(name));
             }
         }
         // libgit2 tracks executable bits by default.
@@ -334,7 +355,11 @@ impl MetadataStamp {
             .chain(&excludes)
             .map(|path| {
                 let meta = std::fs::metadata(path).ok()?;
-                Some((meta.modified().ok()?, meta.ino()))
+                Some(FileStamp {
+                    modified: meta.modified().ok()?,
+                    inode: meta.ino(),
+                    changed: (meta.ctime(), meta.ctime_nsec()),
+                })
             })
             .collect();
         Self {
@@ -907,6 +932,7 @@ impl State {
             // A lower bound for estimating reuse. Admission at completion
             // uses the actual worker start, recorded before reading metadata.
             let dispatched = ScanStart::now();
+            let recheck = Arc::clone(&dispatched.recheck);
             let worker = std::thread::Builder::new()
                 .name("chevrond-git-refresh".into())
                 .spawn(move || {
@@ -916,6 +942,14 @@ impl State {
                     #[cfg(test)]
                     if let Some(after_scan) = after_scan {
                         after_scan(&workdir);
+                    }
+                    // Clear *before* reading. A notification racing this
+                    // check leaves the flag set and forces rejection.
+                    if recheck.swap(false, Ordering::AcqRel)
+                        && (stamp.files.is_empty()
+                            || stamp != MetadataStamp::at(&workdir, &git_dir))
+                    {
+                        recheck.store(true, Ordering::Release);
                     }
                     let _ = tx.send(StateMsg::PromptRefreshDone {
                         workdir,
@@ -949,7 +983,24 @@ impl State {
         if !self.refreshing.remove(&workdir) {
             return Vec::new();
         }
-        self.scan_started.remove(&workdir);
+        if let Some(scan) = self.scan_started.remove(&workdir)
+            && scan.recheck.load(Ordering::Acquire)
+            && let Some(event) = self
+                .watches
+                .get(&workdir)
+                .and_then(|watch| watch.last_event)
+        {
+            // The metadata changed, or the notification reached the
+            // actor after the worker's final check.
+            // Also reject a mismatch when dispatch preceded the
+            // notification but the worker started reading just after it.
+            let cutoff = event.max(computed_at);
+            for barriers in [&mut self.last_invalidated, &mut self.last_metadata_change] {
+                barriers
+                    .entry(workdir.clone())
+                    .and_modify(|at| *at = (*at).max(cutoff));
+            }
+        }
         self.scan_history
             .entry(workdir.clone())
             .or_default()
@@ -1069,7 +1120,9 @@ impl State {
         stamp: MetadataStamp,
         now: Instant,
     ) -> bool {
-        if !scan_after(computed_at, self.last_eviction) {
+        // A standalone scan never participated in the worker's recheck.
+        let event = self.watches.get(workdir).and_then(|watch| watch.last_event);
+        if !scan_after(computed_at, self.last_eviction.max(event)) {
             return false;
         }
         self.install_at(workdir, git_dir, status, computed_at, stamp, now)
@@ -1151,11 +1204,26 @@ impl State {
         let affected: Vec<_> = self
             .watches
             .iter()
-            .filter(|(_, watch)| paths.iter().any(|path| watch.matches(path)))
-            .map(|(workdir, _)| workdir.clone())
+            .filter_map(|(workdir, watch)| {
+                let mut matching = paths.iter().filter(|path| watch.matches(path)).peekable();
+                matching.peek()?;
+                let mut cutoff = now;
+                if let Some(scan) = self.scan_started.get(workdir)
+                    && can_recheck(
+                        scan.dispatched,
+                        self.last_invalidated.get(workdir).copied(),
+                        self.cache.get(workdir).map(|entry| entry.computed_at),
+                    )
+                    && matching.all(|path| watch.stamped_path(path))
+                {
+                    scan.recheck.store(true, Ordering::Release);
+                    cutoff = scan.dispatched;
+                }
+                Some((workdir.clone(), cutoff))
+            })
             .collect();
-        for workdir in affected {
-            self.invalidate_worktree(workdir, now);
+        for (workdir, cutoff) in affected {
+            self.invalidate_metadata(workdir, cutoff, now);
         }
     }
 
@@ -1170,10 +1238,18 @@ impl State {
     /// Record a Git metadata change: older scans cannot install and older
     /// snapshots are no longer served.
     fn invalidate_worktree(&mut self, workdir: PathBuf, now: Instant) {
+        self.invalidate_metadata(workdir, now, now);
+    }
+
+    // Always revoke cached fallbacks and wake subscribers immediately.
+    // Only a tracked scan that rechecks this event can use the earlier cutoff.
+    fn invalidate_metadata(&mut self, workdir: PathBuf, cutoff: Instant, now: Instant) {
         if let Some(watch) = self.watches.get_mut(&workdir) {
             watch.generation = Arc::new(());
-            self.last_metadata_change.insert(workdir.clone(), now);
-            self.worktree_edited(workdir, now);
+            watch.last_event = Some(now);
+            self.last_metadata_change.insert(workdir.clone(), cutoff);
+            self.last_invalidated.insert(workdir.clone(), cutoff);
+            self.broadcast_git_paced(workdir, now);
         }
     }
 
@@ -1507,6 +1583,7 @@ fn subscriber_matches(sub: &Subscriber, payload: &EventPayload) -> bool {
 /// A linked worktree has private HEAD/index paths and shared refs. Keep
 /// recursive watch roots separate from the paths that affect each worktree.
 struct GitWatch {
+    last_event: Option<Instant>,
     git_dir: PathBuf,
     common_dir: PathBuf,
     generation: Arc<()>,
@@ -1527,6 +1604,7 @@ impl GitWatch {
         Self {
             git_dir: git_dir.to_path_buf(),
             common_dir,
+            last_event: None,
             generation: Arc::new(()),
             last_command: None,
         }
@@ -1535,6 +1613,25 @@ impl GitWatch {
     fn roots(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.common_dir.as_path())
             .chain((!self.git_dir.starts_with(&self.common_dir)).then_some(self.git_dir.as_path()))
+    }
+
+    // Limit rechecks to files represented in MetadataStamp. Branch
+    // reflogs themselves are not read for status, only the current refs.
+    fn stamped_path(&self, path: &Path) -> bool {
+        if let Ok(relative) = path.strip_prefix(&self.git_dir)
+            && matches!(relative.to_str(), Some("HEAD" | "index" | "logs/HEAD"))
+        {
+            return true;
+        }
+        path.strip_prefix(&self.common_dir).is_ok_and(|relative| {
+            let name = relative.strip_prefix("logs").unwrap_or(relative);
+            name.starts_with("refs/heads")
+                || name.starts_with("refs/remotes")
+                || matches!(
+                    relative.to_str(),
+                    Some("packed-refs" | "refs/stash" | "logs/refs/stash")
+                )
+        })
     }
 
     fn matches(&self, path: &Path) -> bool {
@@ -1999,8 +2096,8 @@ pub(super) fn spawn_no_watcher(
 mod proofs {
     use super::{
         Duration, RepoStatus, Response, ScanHistory, TTL, advance_barrier, cache_is_fresh,
-        cached_prompt, can_install_scan, command_before_dispatch, covers_prompt, scan_after,
-        scan_wait_budget, snapshot_revoked,
+        cached_prompt, can_install_scan, can_recheck, command_before_dispatch, covers_prompt,
+        scan_after, scan_wait_budget, snapshot_revoked,
     };
     use crate::daemon::MAX_PROMPT_WAIT;
     use std::path::Path;
@@ -2091,9 +2188,10 @@ mod proofs {
         let invalidated: Option<u64> = kani::any();
         let cached: Option<u64> = kani::any();
         let evicted: Option<u64> = kani::any();
+        let notification: Option<u64> = kani::any();
         let git_dir_changed = kani::any();
         let tracked = can_install_scan(started, invalidated, cached, git_dir_changed);
-        let standalone = scan_after(started, evicted) && tracked;
+        let standalone = scan_after(started, evicted.max(notification)) && tracked;
 
         // Compute the earliest admissible tick independently. Widen before
         // adding one so even a cutoff at u64::MAX has a successor.
@@ -2103,8 +2201,38 @@ mod proofs {
         assert_eq!(tracked, !git_dir_changed && start >= earliest);
         assert_eq!(
             standalone,
-            !git_dir_changed && start >= earliest.max(after(evicted))
+            !git_dir_changed && start >= earliest.max(after(evicted)).max(after(notification))
         );
+    }
+
+    #[kani::proof]
+    fn delayed_event_preserves_barriers() {
+        let dispatch: u64 = kani::any();
+        let previous: Option<u64> = kani::any();
+        let cached: Option<u64> = kani::any();
+        let event: u64 = kani::any();
+        let start: u64 = kani::any();
+        let verified: bool = kani::any();
+        kani::assume(dispatch <= event && dispatch <= start);
+        let eligible = can_recheck(dispatch, previous, cached);
+        let cutoff = if !eligible {
+            event
+        } else if verified {
+            dispatch
+        } else {
+            event.max(start)
+        };
+        assert_eq!(
+            eligible,
+            previous.is_none_or(|at| at <= dispatch) && cached.is_none_or(|at| at <= dispatch)
+        );
+        if eligible {
+            assert!(previous.is_none_or(|at| at <= cutoff));
+            assert!(cached.is_none_or(|at| !scan_after(at, Some(cutoff))));
+        }
+        if can_install_scan(start, Some(cutoff), cached, false) && start <= event {
+            assert!(verified && eligible && start > dispatch);
+        }
     }
 
     #[kani::proof]
@@ -3057,6 +3185,18 @@ mod tests {
         };
         push_to(&repo, &upstream, pushed);
         let stamp = changed(&stamp);
+        // A scan could have seen the intermediate value. Restoring the
+        // original OID and mtime in place must not validate that scan.
+        let path = repo.commondir().join(&upstream);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let base = repo.find_commit(pushed).unwrap().parent_id(0).unwrap();
+        std::fs::write(&path, format!("{base}\n")).unwrap();
+        std::fs::write(&path, format!("{pushed}\n")).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let stamp = changed(&stamp);
         std::fs::write(tmp.path().join("staged"), "x").unwrap();
         let mut index = repo.index().unwrap();
         index.add_path(Path::new("staged")).unwrap();
@@ -3138,6 +3278,7 @@ mod tests {
             state.scan_started.insert(
                 root.clone(),
                 ScanStart {
+                    recheck: Arc::default(),
                     before: started.checked_sub(Duration::from_micros(2)).unwrap(),
                     wall_us: wall - u128::from(age_ms) * 1000,
                     dispatched: started.checked_sub(Duration::from_micros(1)).unwrap(),

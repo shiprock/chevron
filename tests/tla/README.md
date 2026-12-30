@@ -159,6 +159,19 @@ directory that survives another eviction before dispatch, and a late
 clean result arriving after the standalone path cached an untracked
 file.
 
+The same model distinguishes a delayed notification from a change
+during the scan. `BeginCheck` clears the worker's pending flag before
+it rereads the metadata. `EndCheck` sets the flag on a mismatch and
+preserves any notification that raced the read. `Finish` rejects a
+pending flag or an independent invalidation. `DelayedScanRetained`
+requires the worker to keep an unchanged result after a delayed event.
+The negative controls disable the recheck, the comparison, and the
+preservation of racing events in turn. The model assumes a covered
+change is reflected in the stamp. The worker regressions pause after
+reading counts, inject notifications, and check the first and replacement
+results. Kani checks that the dispatch cutoff revokes older cached
+results and preserves earlier invalidations.
+
 ## Daemon ownership
 
 `DaemonOwnership.tla` explores two competing daemons, one runtime lock

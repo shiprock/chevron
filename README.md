@@ -228,9 +228,9 @@ safe cached counts. It never waits for a scan.
 
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,
-packed refs, the stash, shared `info/exclude` rules, and the ref directories
-of the branch and its upstream). It also checks the resolved commit IDs of
-HEAD and the upstream, so rewriting a loose ref in place invalidates old
+packed refs, the stash, shared `info/exclude` rules, and the loose refs and
+ref directories of the branch and its upstream). It also checks the resolved
+commit IDs of HEAD and the upstream, so rewriting a loose ref in place invalidates old
 counts even when the directory timestamp stays the same. It tracks the
 selected upstream, the effective `core.filemode` setting and Git's global ignore file,
 including settings from Git config includes. An explicit `core.excludesFile`
@@ -238,8 +238,12 @@ overrides `$XDG_CONFIG_HOME/git/ignore` (normally `~/.config/git/ignore`).
 Chevron compares these inputs with the values recorded
 when the cached scan started. A push, fetch, commit, checkout, stage or
 stash replaces one of them.
-A difference, or a watcher event, discards the cached counts, even before the
-filesystem watcher reports the change.
+A difference discards the cached counts even before the watcher reports
+the change. A Git notification also revokes old counts immediately. If a
+notification for the index, HEAD, or a tracked ref arrives during a
+refresh, the worker checks the metadata again. A matching result can
+answer the prompt without a second scan. A working-tree edit, a missed
+event, or a change outside that check still invalidates the scan.
 
 The shell sets `CHEVRON_CMD_RAN=1` after a command. Chevron then requires
 counts from a scan started after that command. If the scan misses its
@@ -484,9 +488,11 @@ For [Git cache admission](src/daemon/state.rs), Kani checks every ordering
 of scan start times and optional cutoffs using symbolic `u64` ticks.
 A scan must start strictly after the last invalidation and match any
 existing Git directory watch. A standalone scan must also start after the
-last eviction. Tracked refreshes keep their watches through unrelated
-evictions. A result can replace a cached scan with the same start time,
-so the last completion wins a tie.
+last eviction and the latest Git notification for that worktree. Tracked
+refreshes keep their watches through unrelated evictions. Kani checks that
+rechecking a delayed notification preserves other invalidations and revokes
+older cached results. A result can replace a cached scan with the same
+start time, so the last completion wins a tie.
 
 For shared scans, Kani checks the dispatch decision over three unsigned
 64-bit wall timestamps and a monotonic interval in microseconds. Reuse

@@ -95,6 +95,102 @@ fn repo_at(root: &Path, name: &str) -> (PathBuf, git2::Repository) {
 }
 
 #[test]
+fn delayed_push_notification_keeps_the_scan_that_saw_the_push() {
+    use crate::segments::testutil::{one_ahead_of_upstream, push_to};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let (upstream, pushed) = one_ahead_of_upstream(&repo);
+    let workers = Workers::start(HashSet::from([root.clone()]));
+    assert!(matches!(handle_status(&root, &workers.tx), Response::Status(Some(s)) if s.ahead == 1));
+    push_to(&repo, &upstream, pushed);
+    let tx = workers.tx.clone();
+    let cwd = root.clone();
+    let caller = std::thread::spawn(move || handle_prompt_status(&cwd, &tx, TEST_WAIT, true));
+    let scan = workers.next_paused();
+    workers
+        .tx
+        .send(StateMsg::FsEvent(vec![
+            repo.path().join(&upstream),
+            repo.path().join("logs").join(&upstream),
+        ]))
+        .unwrap();
+    // The actor has handled the event, but the pre-push entry is still unsafe.
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    scan.release.send(()).unwrap();
+    assert!(matches!(caller.join().unwrap(), Response::Status(Some(s)) if s.ahead == 0));
+    assert!(workers.paused.try_recv().is_err(), "unexpected second scan");
+}
+
+#[test]
+fn a_push_during_the_scan_still_requires_a_new_result() {
+    use crate::segments::testutil::{one_ahead_of_upstream, push_to};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let (upstream, pushed) = one_ahead_of_upstream(&repo);
+    let workers = Workers::start(HashSet::from([root.clone()]));
+    let tx = workers.tx.clone();
+    let cwd = root.clone();
+    let caller = std::thread::spawn(move || handle_prompt_status(&cwd, &tx, TEST_WAIT, true));
+    let old = workers.next_paused();
+    push_to(&repo, &upstream, pushed);
+    workers
+        .tx
+        .send(StateMsg::FsEvent(vec![repo.path().join(upstream)]))
+        .unwrap();
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    old.release.send(()).unwrap();
+    let new = workers.next_paused();
+    assert_eq!(workers.cached(&root, repo.path()), None);
+    new.release.send(()).unwrap();
+    assert!(matches!(caller.join().unwrap(), Response::Status(Some(s)) if s.ahead == 0));
+}
+
+#[test]
+fn matching_stamp_cannot_clear_an_independent_invalidation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let head = repo.path().join("HEAD");
+    for change in [
+        StateMsg::WorktreeChanged(root.clone()),
+        StateMsg::FsRescan,
+        StateMsg::FsEvent(vec![head.clone(), repo.path().join("shallow")]),
+    ] {
+        let workers = Workers::start(HashSet::from([root.clone()]));
+        let tx = workers.tx.clone();
+        let cwd = root.clone();
+        let caller = std::thread::spawn(move || handle_prompt_status(&cwd, &tx, TEST_WAIT, true));
+        let old = workers.next_paused();
+        workers.tx.send(change).unwrap();
+        workers
+            .tx
+            .send(StateMsg::FsEvent(vec![head.clone()]))
+            .unwrap();
+        assert_eq!(workers.cached(&root, repo.path()), None);
+        old.release.send(()).unwrap();
+        let new = workers.next_paused();
+        assert_eq!(workers.cached(&root, repo.path()), None);
+        new.release.send(()).unwrap();
+        assert!(matches!(caller.join().unwrap(), Response::Status(Some(_))));
+    }
+}
+
+#[test]
+fn delayed_notification_still_blocks_unverified_standalone_insert() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let mut state = State::new(None, open_memory_db().unwrap());
+    let dir = repo.path();
+    state.ensure_watch(dir, &root, Instant::now());
+    state.scan_started.insert(root.clone(), ScanStart::now());
+    let started = Instant::now();
+    state.invalidate_for_event_paths(&[dir.join("HEAD")]);
+    assert!(state.scan_started[&root].recheck.load(Ordering::Acquire));
+    assert!(!state.insert(&root, dir, RepoStatus::default(), started));
+}
+
+#[test]
 fn enter_cannot_revive_counts_while_the_command_scan_is_pending() {
     let tmp = tempfile::tempdir().unwrap();
     let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
