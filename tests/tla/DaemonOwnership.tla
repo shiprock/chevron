@@ -81,8 +81,12 @@ RemoveSocket ==
                    lastUnlink, stopStage, target, connected, wrongStop>>
 
 CheckRelease(d) ==
-    /\ phase[d] = "serving"
-    /\ Enter(d)
+    \* A failed pidfile write still holds the startup guard. Later
+    \* failures use the same path as an orderly shutdown.
+    /\ \/ /\ phase[d] = "bound"
+          /\ UNCHANGED guard
+       \/ /\ phase[d] = "serving"
+          /\ Enter(d)
     /\ phase' = [phase EXCEPT ![d] = IF socket = d THEN "unlink" ELSE "exit"]
     /\ UNCHANGED <<lock, socket, pidfile, lockRemoved, socketRemoved,
                    lastUnlink, stopStage, target, connected, wrongStop>>

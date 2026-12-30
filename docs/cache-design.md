@@ -546,6 +546,7 @@ cannot reach a subsequent caller.
 
 | Work in one process | Capacity | Behavior when occupied |
 |---|---:|---|
+| Daemon connections | 128 per listener, including live subscriptions | Close excess sockets before spawning a handler. Each incoming and outgoing frame has its own five-second budget. Idle subscribers may wait between frames. |
 | Daemon refresh | 4 active, 64 queued worktrees | Coalesce by worktree, dispatch FIFO, decline new keys at capacity. On macOS one additional standby can wait for dispatch. |
 | Daemon discovery | 16 | A busy lookup lets the prompt use its reserved branch if available. |
 | Standalone daemon status | 4 | Return the discovered branch on a missed scan. |
@@ -561,6 +562,21 @@ an available result without starting another filesystem lookup. A prompt
 that stops waiting leaves any admitted refresh running for later callers.
 The state actor still checks repository identity, generation, timing and
 invalidation before using a completed scan.
+
+Only the one-shot Chevron CLI enables detached daemon startup. Library
+lookups can query an existing daemon and fall back locally. Initializing
+the finite probe launcher grants no daemon startup rights. Embedded actors
+can use native Git scans or supply the scanner executable explicitly.
+
+Callers constructing `StateMsg::Subscribe` pass a clone of the actor sender
+in `tx` and keep the returned `Subscription` alive for the relay lifetime.
+Dropping the reply or leaving the relay removes the mailbox and watch.
+Refresh workers report completion on drop after child cleanup, including
+a failed result on panic.
+
+Capture and host share an exclusive resize guard. It owns the self-pipe
+and restores the previous SIGWINCH handler on exit. A second overlapping
+PTY session in the same process fails while this guard is held.
 
 The daemon sends typed Git work to its own executable through the scanner
 socket. Discovery returns raw path bytes, a metadata stamp and branch data.

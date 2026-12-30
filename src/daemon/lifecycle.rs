@@ -167,7 +167,21 @@ impl Jobs {
         name: &'static str,
         run: impl FnOnce(&Cancellation) + Send + 'static,
     ) -> io::Result<()> {
+        self.spawn_bounded(name, usize::MAX, run)
+    }
+
+    // Each retained handle is its own permit. Even a cancelled job
+    // occupies capacity until the thread has finished.
+    pub(super) fn spawn_bounded(
+        &mut self,
+        name: &'static str,
+        capacity: usize,
+        run: impl FnOnce(&Cancellation) + Send + 'static,
+    ) -> io::Result<()> {
         crate::process::reap_finished(&mut self.0);
+        if self.0.len() >= capacity {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let cancel = Arc::new(Cancellation::default());
         let token = Arc::clone(&cancel);
         let handle = spawn_named(name, move || run(&token))?;
@@ -270,6 +284,10 @@ pub(super) fn request_shutdown() {
 
 /// Create the self-pipe and install SIGTERM/SIGINT handlers. Returns
 /// the read end for the accept loop.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the dedicated daemon owns SIGTERM and SIGINT until process exit"
+)]
 fn install_signal_handlers() -> io::Result<OwnedFd> {
     // CLOEXEC keeps the pipe out of spawned children (set atomically on
     // Linux, so no concurrent spawn can inherit it); O_NONBLOCK on the write end
@@ -278,10 +296,6 @@ fn install_signal_handlers() -> io::Result<OwnedFd> {
     let (read, write) = crate::pty::pipe_cloexec_nonblocking()?;
     // The handler and the watchdog write here until the process exits,
     // so the static holds the write end for the process lifetime.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "ownership passes to the process-lifetime static the signal handler reads"
-    )]
     let write = write.into_raw_fd();
     SHUTDOWN_PIPE_W.store(write, Ordering::Relaxed);
     // SAFETY: installing a handler that only calls write(2) — async-
@@ -320,6 +334,7 @@ struct Claim {
     lock: Mutex<File>,
     sock: PathBuf,
     sock_id: FileId,
+    startup: Option<File>,
 }
 
 impl Claim {
@@ -364,11 +379,15 @@ impl Claim {
         }
         true
     }
+}
 
+impl Drop for Claim {
     /// Remove socket and pidfile on the way out — unless a successor
     /// has taken the paths over, whose files they then are.
-    fn release(&self) {
-        let Ok(_ownership) = lock_ownership() else {
+    fn drop(&mut self) {
+        // A pidfile failure still holds the ownership flock. Reopening it
+        // here would block on our own lock.
+        let Some(_ownership) = self.startup.take().or_else(|| lock_ownership().ok()) else {
             return;
         };
         if !self.holds_socket() {
@@ -398,41 +417,11 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Let go of what the spawning process handed down. A daemon started
-/// from a prompt inherits that shell's working directory and every
-/// descriptor the shell left inheritable — among them the read end of
-/// its live-prompt pipe, which then never reports the shell's death to
-/// the helper writing into it, while the directory pins its volume
-/// against unmounting for as long as the daemon lives.
-fn detach_from_spawner() {
-    let _ = std::env::set_current_dir("/");
-    let Ok(entries) = fs::read_dir("/dev/fd") else {
-        return;
-    };
-    // Collect first: the listing itself holds a descriptor.
-    let inherited: Vec<libc::c_int> = entries
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|fd| *fd > 2)
-        .collect();
-    for fd in inherited {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "inherited descriptors have no Rust owner to drop"
-        )]
-        // SAFETY: nothing in this process has opened a descriptor yet —
-        // this runs first in `serve` — so every one above stdio came
-        // from the parent and closing it invalidates no Rust handle.
-        unsafe {
-            libc::close(fd);
-        }
-    }
-}
-
-/// Main daemon entry. Returns `Ok(())` on clean exit, or `Err` for any
-/// unrecoverable startup error.
+/// CLI-only daemon entry. Embedders use [`listener::spawn_embedded`].
+/// Returns `Ok(())` on clean exit or an error if startup fails.
 ///
 /// Steps:
-///   1. Detach from the spawner; create the runtime and state
+///   1. After CLI detachment, create the runtime and state
 ///      directories with mode 0700, or refuse to serve when an existing
 ///      one is a symlink, another user's, or reachable by others.
 ///   2. Acquire exclusive flock on `chevrond.lock`. Lock failure (another
@@ -452,7 +441,7 @@ fn detach_from_spawner() {
 /// directories, binding the socket, writing the pidfile, importing
 /// history, or spawning threads.
 pub fn serve() -> io::Result<()> {
-    detach_from_spawner();
+    super::require_cli()?;
     let dir = paths::socket_dir();
     private_dir(&dir)?;
     let state_dir = paths::state_dir();
@@ -480,14 +469,15 @@ pub fn serve() -> io::Result<()> {
     }
     let unix_listener = UnixListener::bind(&sock)?;
     let sock_id = file_id(&sock).ok_or_else(|| io::Error::other("bound socket vanished"))?;
-    let claim = Arc::new(Claim {
+    let mut claim = Claim {
         lock: Mutex::new(lock),
         sock,
         sock_id,
-    });
-
+        startup: Some(ownership),
+    };
     write_pidfile(&paths::pid_path())?;
-    drop(ownership);
+    drop(claim.startup.take());
+    let claim = Arc::new(claim);
 
     let mut hooks = listener::ServeHooks::detached();
     hooks.wake = Some(install_signal_handlers()?);
@@ -495,7 +485,6 @@ pub fn serve() -> io::Result<()> {
     // Leave the target absent if import fails so the next startup can
     // retry. Opening an empty database here would suppress later imports.
     if let Err(e) = state::import_legacy_db(&dir, &state_dir) {
-        claim.release();
         return Err(io::Error::new(
             e.kind(),
             format!("importing history from {}: {e}", dir.display()),
@@ -553,7 +542,6 @@ pub fn serve() -> io::Result<()> {
     drop(watchdog);
     drop(startup);
     let _ = state_join.join();
-    claim.release();
     Ok(())
 }
 

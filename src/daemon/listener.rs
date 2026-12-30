@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::client::RequestSocket;
 use super::git_scan::{self, Discovery};
 use crate::process::Deadline;
 
@@ -27,6 +28,10 @@ use super::state::{
     HistoryWrite, Intake, LifecycleEvent, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber,
 };
 use crate::segments::git::RepoStatus;
+
+/// Includes live subscriber relays and incomplete handshakes. Reject
+/// excess sockets before spawning a thread or allocating a mailbox.
+const MAX_CONNECTIONS: usize = 128;
 
 /// Per-message timeout on each connection. Generous because clients are
 /// usually local and fast — this is just a guard against a hung peer.
@@ -77,17 +82,18 @@ impl ServeHooks {
 /// Counts a live relay connection for the idle watchdog; Drop-based so
 /// a panicking handler can't leak a phantom subscriber that pins the
 /// daemon alive forever.
-struct RelayGuard(Arc<AtomicUsize>);
+struct RelayGuard<'a>(Arc<AtomicUsize>, &'a super::lifecycle::Cancellation);
 
-impl RelayGuard {
-    fn new(count: Arc<AtomicUsize>) -> Self {
+impl<'a> RelayGuard<'a> {
+    fn new(count: Arc<AtomicUsize>, cancel: &'a super::lifecycle::Cancellation) -> Self {
         count.fetch_add(1, Ordering::SeqCst);
-        Self(count)
+        Self(count, cancel)
     }
 }
 
-impl Drop for RelayGuard {
+impl Drop for RelayGuard<'_> {
     fn drop(&mut self) {
+        self.1.cancel();
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -127,14 +133,11 @@ fn serve_connection(
     if super::client::peer_uid(conn).ok() != Some(crate::private_dir::effective_uid()) {
         return;
     }
-    let _ = conn.set_read_timeout(Some(CONN_TIMEOUT));
-    let _ = conn.set_write_timeout(Some(CONN_TIMEOUT));
-
-    let mut reader = BufReader::new(conn);
+    let mut reader = super::client::request_reader(conn, CONN_TIMEOUT, None);
     let mut line = String::new();
 
     // HELLO handshake.
-    if proto::read_frame(&mut reader, &mut line, proto::REQUEST_LIMIT).is_err() {
+    if read_request(&mut reader, &mut line, proto::REQUEST_LIMIT, CONN_TIMEOUT).is_err() {
         return;
     }
     match proto::decode_request(&line) {
@@ -144,7 +147,7 @@ fn serve_connection(
             }
         }
         Ok(Request::Hello(proto::v2::VERSION)) => {
-            return serve_json(reader, state_tx, intake, can_shutdown);
+            return serve_json(conn, reader, state_tx, intake, can_shutdown);
         }
         Ok(Request::Hello(_)) => {
             let _ = send_resp(conn, &Response::Err(proto::UNSUPPORTED_VERSION.into()));
@@ -162,7 +165,7 @@ fn serve_connection(
 
     // Request loop.
     loop {
-        if proto::read_frame(&mut reader, &mut line, proto::REQUEST_LIMIT).is_err() {
+        if read_request(&mut reader, &mut line, proto::REQUEST_LIMIT, CONN_TIMEOUT).is_err() {
             return;
         }
         let Ok(req) = proto::decode_request(&line) else {
@@ -248,6 +251,7 @@ fn serve_connection(
                             shell_cwd: spec.shell_cwd,
                         },
                         watch_cwd: spec.watch_cwd,
+                        tx: state_tx.clone(),
                         reply: reply_tx,
                     })
                     .is_err()
@@ -255,48 +259,60 @@ fn serve_connection(
                     let _ = send_resp(conn, &Response::Err("state thread gone".into()));
                     return;
                 }
-                let Ok(id) = reply_rx.recv_timeout(Duration::from_secs(1)) else {
+                let Ok(subscription) = reply_rx.recv_timeout(Duration::from_secs(1)) else {
                     let _ = send_resp(conn, &Response::Err("subscribe timed out".into()));
                     return;
                 };
                 if send_resp(conn, &Response::Ack).is_err() {
-                    let _ = state_tx.send(StateMsg::Unsubscribe(id));
                     return;
                 }
-                // Clear the per-message read timeout — relay loop
-                // doesn't read from the socket, and we don't want any
-                // residual timeout to confuse future code. Write
-                // timeout stays so a wedged peer can't pin us forever
-                // mid-PING.
+                // Idle relays wait on the mailbox. Each outgoing frame
+                // still has a fresh write deadline.
                 let _ = conn.set_read_timeout(None);
-                let _relay = RelayGuard::new(Arc::clone(relay_count));
+                let _relay = RelayGuard::new(Arc::clone(relay_count), cancel);
                 // A relay waits on its mailbox, so closing the socket alone
                 // would leave it asleep until the next peer check.
-                let unsubscribe = state_tx.clone();
-                cancel.on_cancel(move || {
-                    let _ = unsubscribe.send(StateMsg::Unsubscribe(id));
-                });
+                cancel.on_cancel(move || drop(subscription));
                 relay_loop(&event_rx, conn, HEARTBEAT_INTERVAL);
-                cancel.cancel();
                 return;
             }
         }
     }
 }
 
+// Keep the same reader across frames, including a pipelined v2 upgrade.
+fn read_request(
+    reader: &mut BufReader<RequestSocket<'_>>,
+    line: &mut String,
+    limit: u64,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    reader.get_mut().set_deadline(deadline);
+    proto::read_frame(reader, line, limit)?;
+    if Instant::now() >= deadline {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn write_frame(conn: &UnixStream, bytes: &[u8]) -> std::io::Result<()> {
+    RequestSocket::new(conn, CONN_TIMEOUT, Some(Instant::now() + CONN_TIMEOUT)).write_all(bytes)
+}
+
 fn serve_json(
-    mut reader: BufReader<&UnixStream>,
+    conn: &UnixStream,
+    mut reader: BufReader<RequestSocket<'_>>,
     state_tx: &Sender<StateMsg>,
     intake: &Intake,
     can_shutdown: bool,
 ) {
     use proto::v2::{self, Answer, Call, Greeting, Reply};
     use std::os::unix::ffi::OsStrExt;
-    let mut conn = *reader.get_ref();
     let mut line = String::new();
     let mut hello = true;
     loop {
-        if !hello && proto::read_frame(&mut reader, &mut line, v2::LIMIT).is_err() {
+        if !hello && read_request(&mut reader, &mut line, v2::LIMIT, CONN_TIMEOUT).is_err() {
             return;
         }
         let start = Instant::now();
@@ -362,7 +378,7 @@ fn serve_json(
             return;
         };
         encoded.push('\n');
-        let sent = conn.write_all(encoded.as_bytes()).is_ok();
+        let sent = write_frame(conn, encoded.as_bytes()).is_ok();
         let outcome = match &reply.body {
             _ if !sent => "write_failed",
             Answer::Err { code } => code,
@@ -450,9 +466,7 @@ fn send_resp(conn: &UnixStream, resp: &Response) -> std::io::Result<()> {
     // to observe the response without the newline.
     let mut line = proto::encode_response(resp);
     line.push('\n');
-    let mut w = conn;
-    w.write_all(line.as_bytes())?;
-    Ok(())
+    write_frame(conn, line.as_bytes())
 }
 
 /// Answer a prompt within `wait`. With `after_command`, a missed scan falls
@@ -642,7 +656,13 @@ fn lifecycle_ack(state_tx: &Sender<StateMsg>, intake: &Intake, event: LifecycleE
 /// stayed parked in `accept` for good, deaf to SIGTERM, its idle
 /// watchdog already gone.
 pub fn serve_loop(listener: &UnixListener, state_tx: &Sender<StateMsg>, hooks: &ServeHooks) {
-    serve(listener, state_tx, hooks, hooks.wake.is_some());
+    serve(
+        listener,
+        state_tx,
+        hooks,
+        hooks.wake.is_some(),
+        MAX_CONNECTIONS,
+    );
 }
 
 /// Run an embedded listener without installing process-wide signal handlers.
@@ -666,7 +686,7 @@ pub fn spawn_embedded(
     super::lifecycle::Worker::spawn(
         "chevrond-listener",
         move || drop(write),
-        move || serve(&listener, &state_tx, &hooks, false),
+        move || serve(&listener, &state_tx, &hooks, false, MAX_CONNECTIONS),
     )
 }
 
@@ -675,6 +695,7 @@ fn serve(
     state_tx: &Sender<StateMsg>,
     hooks: &ServeHooks,
     can_shutdown: bool,
+    capacity: usize,
 ) {
     // Nonblocking, so a connection that went away between `poll` and
     // `accept` cannot park the loop out of the wake descriptor's reach.
@@ -726,11 +747,14 @@ fn serve(
                 let tx = state_tx.clone();
                 let relay_count = Arc::clone(&hooks.relay_count);
                 let intake = Arc::clone(&hooks.intake);
-                let spawn_result = connections.spawn("chevrond-conn", move |cancel| {
-                    let conn = cancel.attach(conn);
-                    serve_connection(&conn, &tx, &relay_count, &intake, can_shutdown, cancel);
-                });
-                if let Err(e) = spawn_result {
+                let spawn_result =
+                    connections.spawn_bounded("chevrond-conn", capacity, move |cancel| {
+                        let conn = cancel.attach(conn);
+                        serve_connection(&conn, &tx, &relay_count, &intake, can_shutdown, cancel);
+                    });
+                if let Err(e) = spawn_result
+                    && e.kind() != std::io::ErrorKind::WouldBlock
+                {
                     eprintln!("chevrond: failed to spawn handler thread: {e}");
                 }
             }
@@ -842,6 +866,80 @@ mod tests {
         }
         client.close();
         join.join().unwrap();
+    }
+
+    #[test]
+    fn saturated_listener_refuses_then_recovers_and_joins() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let (read, write) = UnixStream::pair().unwrap();
+        let mut hooks = ServeHooks::detached();
+        hooks.wake = Some(read.into());
+        let worker = super::super::lifecycle::Worker::spawn(
+            "test-listener",
+            move || drop(write),
+            move || serve(&listener, &tx, &hooks, false, 1),
+        )
+        .unwrap();
+        let connect = || {
+            let stream = UnixStream::connect(&path).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+        };
+        let mut held = Client::new(connect());
+        held.send("HELLO 1");
+        assert_eq!(held.recv(), "HELLO 1\n");
+        for _ in 0..8 {
+            assert_eq!(connect().read(&mut [0]).unwrap(), 0);
+        }
+        held.close();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut recovered = loop {
+            let mut conn = connect();
+            if conn.write_all(b"HELLO 1\n").is_ok() {
+                let mut hello = [0; 8];
+                if conn.read_exact(&mut hello).is_ok() {
+                    assert_eq!(&hello, b"HELLO 1\n");
+                    break conn;
+                }
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        worker.join().unwrap();
+        assert_eq!(recovered.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn slow_partial_request_cannot_renew_its_frame_deadline() {
+        for limit in [proto::REQUEST_LIMIT, proto::v2::LIMIT] {
+            let (conn, mut peer) = UnixStream::pair().unwrap();
+            let timeout = Duration::from_millis(150);
+            let mut reader = super::super::client::request_reader(&conn, timeout, None);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    for _ in 0..60 {
+                        if peer.write_all(b"x").is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = peer.write_all(b"\n");
+                });
+                let error =
+                    read_request(&mut reader, &mut String::new(), limit, timeout).unwrap_err();
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ));
+                conn.shutdown(std::net::Shutdown::Both).unwrap();
+            });
+        }
     }
 
     #[test]

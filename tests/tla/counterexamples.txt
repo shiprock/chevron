@@ -63,6 +63,7 @@ WatchReplacement VerifyEpoch INVARIANT NoObsoleteSnapshot
 WatchReplacement DropSnapshot INVARIANT NoObsoleteSnapshot
 StalledRefresh ShareRequests INVARIANT UniqueRefresh
 StalledRefresh HonorBudget PROPERTY CallerEventuallyGetsReply
+RefreshRecovery ReportUnwind INVARIANT NoLostPermit
 RefreshRecovery CheckLaunchBudget INVARIANT NoExpiredLaunch
 RefreshRecovery SingleStandby INVARIANT BoundedChildren
 RefreshRecovery HasTimeout PROPERTY HealthyRepoRecovers
@@ -131,6 +132,7 @@ WireProtocol FreshSocket INVARIANT SeparateStreams
 WireProtocol FreshId INVARIANT UniqueIds
 WireProtocol MatchLog INVARIANT Correlated
 WireProtocol KeepBudget INVARIANT OriginalDeadline
+WorkerShutdown OwnReply INVARIANT NoOrphanedSubscription
 WorkerShutdown WakeListener PROPERTY ShutdownCompletes
 WorkerShutdown WakeWatcher PROPERTY ShutdownCompletes
 WorkerShutdown InterruptClients PROPERTY ShutdownCompletes

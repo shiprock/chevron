@@ -138,6 +138,7 @@ cannot publish or free its slot before reap.
 | `Dispatch` | The state actor takes the next FIFO request and starts a supervisor. It claims the standby if available or launches a child. Only then does a scanner receive the repo paths. |
 | `ExpireLaunch`, `ResumeLaunch` | The deadline can expire before the spawn lock becomes available. `NoExpiredLaunch` requires a budget check before starting a child. |
 | `Expire`, `Reap` | The supervisor terminates the child at its five-second deadline, discards any output and reaps it before reporting failure. |
+| `Unwind` | After child cleanup, the refresh guard reports a failed scan even if the worker panics. Disabling `ReportUnwind` loses a slot. |
 | `FinishQuiet` | The child emits its snapshot and exits successfully. The actor installs the result if it still passes the cache validity checks. |
 | `Tick` | The cold wait expires and the caller uses an available branch or omits Git. The saturation regression covers zero, legacy and default wait limits. |
 
@@ -191,7 +192,7 @@ the daemon that accepted the connection, even if the path is rebound.
 |---|---|
 | `Acquire`, `PublishSocket`, `PublishPid` | `serve` holds the state-directory lock while acquiring the runtime flock, replacing the previous socket path, and publishing the PID. |
 | `RemoveLock`, `RemoveSocket`, `CheckRenew`, `Renew` | Runtime cleanup can unlink either path. The watchdog checks socket identity and repairs the runtime files under the state-directory lock. |
-| `CheckRelease`, `UnlinkSocket`, `Exit` | `Claim::release` holds the state-directory lock from the identity check through both unlinks. |
+| `CheckRelease`, `UnlinkSocket`, `Exit` | `Claim::drop` keeps the startup guard if publishing the PID fails. On later failures and shutdown it reacquires the guard before checking socket identity and removing owned files. |
 | `ConnectStop`, `DeliverStop` | `stop` connects to the socket under the state-directory lock, releases the lock, and requests shutdown on that connection. |
 
 The model assumes upgraded daemons use the same state directory and its
@@ -213,6 +214,12 @@ actor exits. During an embedded
 restart the fixture joins the actor first and keeps the old listener bound
 until its replacement is ready. A private pipe wakes the old listener even
 after the socket path changes.
+
+`AbandonReply` covers a listener that times out while the actor sends
+a registration. Dropping the queued reply causes the actor to remove the
+subscriber and its worktree watch. Disabling `OwnReply` strands the
+subscription. The Rust regression checks that reattaching the same
+worktree creates a fresh watch without waiting for a matching broadcast.
 
 TLC checks that the owner waits for its workers before releasing resources.
 An ordinary scan can finish at any time. For a blocked scan the model
@@ -655,6 +662,14 @@ allows the last callback to be lost. A callback queued under the old watch gener
 after registration. Disabling the generation check produces a counterexample.
 
 ## Capture PTY shutdown
+
+The Kani harness `resize_write_precedes_pipe_close` models the sequentially
+consistent ordering between one resize handler and guard teardown. A
+handler must enter the active count before loading the pipe descriptor.
+Teardown disarms the route before checking for a zero count. This model
+assumes the OS delivers the signal and the nonblocking write returns.
+The isolated PTY test exercises actual signal delivery, overlapping
+registrations, and restoration after both return and unwind.
 
 `CaptureShutdown.tla` models a bounded burst of terminal input and child
 output. A partial input write can leave a queue while the child emits

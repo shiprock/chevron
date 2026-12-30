@@ -416,6 +416,30 @@ struct GitRefresh {
     tx: Sender<StateMsg>,
 }
 
+// Created inside the admitted job, before any child or scan. Unwinding
+// drops those resources first, then reports failure to release the slot.
+struct RefreshCompletion {
+    workdir: PathBuf,
+    git_dir: PathBuf,
+    computed_at: Instant,
+    tx: Sender<StateMsg>,
+    result: Option<(MetadataStamp, Option<RepoStatus>)>,
+}
+
+impl Drop for RefreshCompletion {
+    fn drop(&mut self) {
+        let (stamp, status) = self.result.take().unwrap_or_default();
+        let _ = self.tx.send(StateMsg::PromptRefreshDone {
+            workdir: std::mem::take(&mut self.workdir),
+            git_dir: std::mem::take(&mut self.git_dir),
+            computed_at: self.computed_at,
+            stamp,
+            status,
+            tx: self.tx.clone(),
+        });
+    }
+}
+
 #[cfg(test)]
 type AfterScan = Arc<dyn Fn(&Path, &Cancellation) + Send + Sync>;
 
@@ -475,6 +499,20 @@ pub struct Subscriber {
     pub sender: SyncSender<EventPayload>,
     pub cwd_filter: Option<PathBuf>,
     pub shell_cwd: Option<PathBuf>,
+}
+
+/// Owns an actor registration even while the reply is still in the
+/// channel. A listener can time out just before a successful send.
+#[must_use = "dropping the subscription removes the mailbox and worktree watch"]
+pub struct Subscription {
+    id: u64,
+    tx: Sender<StateMsg>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let _ = self.tx.send(StateMsg::Unsubscribe(self.id));
+    }
 }
 
 /// The watch owns the only strong reference. A waiting listener can
@@ -553,14 +591,15 @@ pub enum StateMsg {
         committed: Option<Sender<HistoryWrite>>,
     },
     /// Register a Phase 3 subscriber. The actor adds it to the
-    /// broadcast list and replies with its assigned id on `reply` so
+    /// broadcast list and transfers its registration on `reply` so
     /// the listener can ACK back to the client only after the
     /// registration is durable (no events lost between ACK and
     /// register).
     Subscribe {
         subscriber: Subscriber,
         watch_cwd: Option<PathBuf>,
-        reply: Sender<u64>,
+        reply: Sender<Subscription>,
+        tx: Sender<StateMsg>,
     },
     /// Remove a subscription when its relay exits, even if no matching
     /// event ever arrives again to trigger lazy pruning.
@@ -998,16 +1037,24 @@ impl State {
             let worker = self
                 .refresh_jobs
                 .spawn("chevrond-git-refresh", move |cancel| {
-                    let computed_at = Instant::now();
-                    let read_stamp = || git_scan::refresh_stamp(&workdir, &git_dir, budget, cancel);
+                    let mut completion = RefreshCompletion {
+                        workdir,
+                        git_dir,
+                        computed_at: Instant::now(),
+                        tx,
+                        result: None,
+                    };
+                    let workdir = &completion.workdir;
+                    let git_dir = &completion.git_dir;
+                    let read_stamp = || git_scan::refresh_stamp(workdir, git_dir, budget, cancel);
                     let stamp = read_stamp();
                     let status = stamp
                         .as_ref()
-                        .and_then(|_| scan(&workdir, &git_dir, cancel, budget));
+                        .and_then(|_| scan(workdir, git_dir, cancel, budget));
                     let stamp = stamp.unwrap_or_default();
                     #[cfg(test)]
                     if let Some(after_scan) = after_scan {
-                        after_scan(&workdir, cancel);
+                        after_scan(workdir, cancel);
                     }
                     // Clear *before* reading. A notification racing this
                     // check leaves the flag set and forces rejection.
@@ -1018,14 +1065,7 @@ impl State {
                     }
                     let status =
                         status.filter(|_| budget.remaining().is_some() && !cancel.cancelled());
-                    let _ = tx.send(StateMsg::PromptRefreshDone {
-                        workdir,
-                        git_dir,
-                        computed_at,
-                        stamp,
-                        status,
-                        tx: tx.clone(),
-                    });
+                    completion.result = Some((stamp, status));
                 });
             if worker.is_ok() {
                 self.scan_started.insert(refresh_key.clone(), dispatched);
@@ -1605,13 +1645,14 @@ impl State {
         &mut self,
         subscriber: Subscriber,
         watch_cwd: Option<PathBuf>,
-        reply: &Sender<u64>,
+        reply: &Sender<Subscription>,
+        tx: Sender<StateMsg>,
     ) {
         let id = self.add_subscriber(subscriber);
-        // The listener sends its ACK only after the subscription exists.
-        if reply.send(id).is_err() {
-            self.remove_subscriber(id);
-        } else if let (Some(watches), Some(cwd)) = (&self.worktree_watches, watch_cwd) {
+        // An undelivered reply also drops its registration.
+        if reply.send(Subscription { id, tx }).is_ok()
+            && let (Some(watches), Some(cwd)) = (&self.worktree_watches, watch_cwd)
+        {
             watches.add(id, cwd);
         }
     }
@@ -1866,7 +1907,8 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
                 subscriber,
                 watch_cwd,
                 reply,
-            } => state.subscribe(subscriber, watch_cwd, &reply),
+                tx,
+            } => state.subscribe(subscriber, watch_cwd, &reply, tx),
             StateMsg::Unsubscribe(id) => {
                 state.remove_subscriber(id);
             }
@@ -1980,6 +2022,8 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
 
 /// Spawn the state actor on a named thread. Returns the channel sender plus a
 /// worker that drains and joins the actor on drop. The actor owns `db`.
+/// Embedded callers use native scans unless they supply a Chevron binary
+/// through [`spawn_with_scanner`].
 ///
 /// # Errors
 ///
@@ -1987,18 +2031,16 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
 /// actor thread cannot be started.
 pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>, Worker)> {
     #[cfg(not(test))]
-    {
-        spawn_with_scanner(ttl, db, true, crate::process::helper_executable()?)
+    if super::require_cli().is_ok() {
+        return spawn_with_scanner(ttl, db, true, crate::process::helper_executable()?);
     }
-    #[cfg(test)]
-    {
-        spawn_inner(
-            ttl,
-            db,
-            true,
-            Arc::new(|workdir, git_dir, _, _| git_scan::compute(workdir, git_dir)),
-        )
-    }
+    // A library host need not implement the scanner subcommand.
+    spawn_inner(
+        ttl,
+        db,
+        true,
+        Arc::new(|workdir, git_dir, _, _| git_scan::compute(workdir, git_dir)),
+    )
 }
 
 /// Start an embedded actor with an explicit Chevron executable for scanning.
@@ -4213,7 +4255,7 @@ mod tests {
 
     // ── Phase 3 (chevron-1yn.3): subscriber broadcast ───────────────────
 
-    fn subscribe(tx: &Sender<StateMsg>) -> (Receiver<EventPayload>, u64) {
+    fn subscribe(tx: &Sender<StateMsg>) -> (Receiver<EventPayload>, Subscription) {
         let (event_tx, event_rx) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_CAP);
         subscribe_with(
             tx,
@@ -4227,11 +4269,15 @@ mod tests {
         .unwrap()
     }
 
-    fn subscribe_with(tx: &Sender<StateMsg>, subscriber: Subscriber) -> Result<u64, String> {
+    fn subscribe_with(
+        tx: &Sender<StateMsg>,
+        subscriber: Subscriber,
+    ) -> Result<Subscription, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(StateMsg::Subscribe {
             subscriber,
             watch_cwd: None,
+            tx: tx.clone(),
             reply: reply_tx,
         })
         .map_err(|e| e.to_string())?;
@@ -4245,7 +4291,7 @@ mod tests {
         let (tx, handle) = spawn(test_ttl(), open_memory_db().unwrap()).unwrap();
         let (_rx1, id1) = subscribe(&tx);
         let (_rx2, id2) = subscribe(&tx);
-        assert_ne!(id1, id2);
+        assert_ne!(id1.id, id2.id);
         handle.join().unwrap();
     }
 
@@ -4583,10 +4629,60 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_subscription_reply_releases_mailbox_and_watch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        crate::segments::testutil::init_repo(&root);
+        let (tx, rx) = mpsc::channel();
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let (changes, notices) = mpsc::channel();
+        state.worktree_watches = WorktreeWatches::spawn(changes);
+        let (sender, events) = mpsc::sync_channel(1);
+        let (reply, listener) = mpsc::channel();
+        // The listener timed out but is still sending its ERR frame.
+        assert!(matches!(
+            listener.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        state.subscribe(
+            Subscriber {
+                sender,
+                cwd_filter: Some(root.clone()),
+                shell_cwd: None,
+            },
+            Some(root.clone()),
+            &reply,
+            tx,
+        );
+        let attached = || {
+            matches!(notices.recv_timeout(Duration::from_secs(5)),
+            Ok(StateMsg::WorktreeChanged(ref path)) if path == &root)
+        };
+        assert!(attached());
+        drop(listener);
+        let StateMsg::Unsubscribe(id) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
+            panic!("expected release")
+        };
+        state.remove_subscriber(id);
+        assert!(state.subscribers.is_empty());
+        assert!(matches!(
+            events.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        // Only a new native watch emits this second initial notification.
+        state
+            .worktree_watches
+            .as_ref()
+            .unwrap()
+            .add(id + 1, root.clone());
+        assert!(attached());
+    }
+
+    #[test]
     fn unsubscribe_drops_mailbox_without_waiting_for_matching_events() {
         let (tx, handle) = spawn_no_watcher(test_ttl(), open_memory_db().unwrap()).unwrap();
-        let (events, id) = subscribe(&tx);
-        tx.send(StateMsg::Unsubscribe(id)).unwrap();
+        let (events, registration) = subscribe(&tx);
+        drop(registration);
         assert_eq!(
             events.recv_timeout(Duration::from_secs(1)),
             Err(mpsc::RecvTimeoutError::Disconnected)
@@ -4760,7 +4856,7 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(50));
 
-        let (event_rx2, _) = subscribe(&tx);
+        let (event_rx2, _registration) = subscribe(&tx);
         tx.send(StateMsg::FsEvent(vec![git_dir.join("HEAD")]))
             .unwrap();
         let event = event_rx2.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -4775,7 +4871,7 @@ mod tests {
         let db = open_db(tmp.path()).unwrap();
         let (tx, handle) = spawn(test_ttl(), db).unwrap();
 
-        let (event_rx, _) = subscribe(&tx);
+        let (event_rx, _registration) = subscribe(&tx);
 
         // Start then end a command; verify a cmd event lands with the
         // cwd we recorded at start.

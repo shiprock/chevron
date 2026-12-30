@@ -73,6 +73,31 @@ pub(crate) fn prompt_wait(config: &crate::config::Config) -> std::time::Duration
 #[cfg(feature = "daemon")]
 pub(crate) const INITIAL_CWD_ENV: &str = "CHEVRON_DAEMON_INITIAL_CWD";
 
+/// Only the standalone Chevron binary implements `daemon serve` and
+/// exits immediately after dispatch. Probe initialization is independent.
+#[cfg(feature = "daemon")]
+pub(crate) struct DaemonCli(());
+
+#[cfg(feature = "daemon")]
+static CLI: std::sync::OnceLock<DaemonCli> = std::sync::OnceLock::new();
+
+/// Enable process-wide daemon operations for the one-shot Chevron CLI.
+#[cfg(feature = "daemon")]
+#[doc(hidden)]
+pub fn init_cli() {
+    let _ = CLI.set(DaemonCli(()));
+}
+
+#[cfg(feature = "daemon")]
+pub(crate) fn require_cli() -> std::io::Result<&'static DaemonCli> {
+    CLI.get().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "daemon startup requires the Chevron CLI",
+        )
+    })
+}
+
 /// Bound the next read on `conn` by `timeout`. Once the peer has closed,
 /// macOS refuses every socket option with `EINVAL`, even while the peer's
 /// last bytes wait to be read. Such a read returns at once, so it needs no

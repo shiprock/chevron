@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::process::{ChildGuard, TerminalInput};
 use crate::pty::{
     PendingInput, STDIN, STDOUT, TermiosGuard, WinchRegistration, get_winsize, is_tty,
-    openpty_pair, pipe_cloexec_nonblocking, set_nonblocking, set_winsize, write_all,
+    openpty_pair, set_nonblocking, set_winsize, write_all,
 };
 
 use alacritty_terminal::event::{Event as AcEvent, EventListener};
@@ -119,8 +119,7 @@ fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> 
 
     // 3. SIGWINCH self-pipe + handler so resizes propagate to the master.
     //    The registration disarms the handler when this function returns.
-    let (winch_r, winch_w) = pipe_cloexec_nonblocking()?;
-    let _winch = WinchRegistration::install(winch_w.as_fd());
+    let winch = WinchRegistration::install()?;
 
     // 4. Real stdin → raw mode. The guard restores cooked mode on drop.
     //    Only when stdin is a TTY (under a pipe it stays cooked).
@@ -176,7 +175,7 @@ fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> 
     };
 
     // 7. Pump until the child exits.
-    host_io_loop(master.as_fd(), winch_r.as_fd(), status, compose, &host)?;
+    host_io_loop(master.as_fd(), winch.as_fd(), status, compose, &host)?;
 
     // 8. Reap the child.
     let status_code = child.wait()?;

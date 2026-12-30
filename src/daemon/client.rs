@@ -374,12 +374,7 @@ pub(crate) fn request_reader(
     timeout: Duration,
     deadline: Option<Instant>,
 ) -> BufReader<RequestSocket<'_>> {
-    BufReader::new(RequestSocket {
-        conn,
-        deadline,
-        read_timeout: Some(timeout),
-        write_timeout: timeout,
-    })
+    BufReader::new(RequestSocket::new(conn, timeout, deadline))
 }
 
 pub(crate) fn exchange_frame(
@@ -407,6 +402,21 @@ pub(crate) struct RequestSocket<'a> {
     deadline: Option<Instant>,
     read_timeout: Option<Duration>,
     write_timeout: Duration,
+}
+
+impl<'a> RequestSocket<'a> {
+    pub(super) fn new(conn: &'a UnixStream, timeout: Duration, deadline: Option<Instant>) -> Self {
+        Self {
+            conn,
+            deadline,
+            read_timeout: Some(timeout),
+            write_timeout: timeout,
+        }
+    }
+
+    pub(super) fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+    }
 }
 
 impl Read for RequestSocket<'_> {
@@ -619,11 +629,12 @@ pub fn publish_event_or_spool_with_timeout(req: &proto::Request, timeout: Durati
 ///
 /// # Errors
 ///
-/// The runtime directory could not be created or is not this user's alone
-/// (see [`crate::private_dir::ensure`]); nothing was spawned.
+/// Library hosts receive [`io::ErrorKind::Unsupported`]. The CLI can
+/// also fail to start its worker or secure the runtime directory.
 pub fn try_spawn_async() -> io::Result<()> {
     use crate::process::{Deadline, Supervisor};
     static START: Supervisor = Supervisor::new("chevron-daemon-start", 1);
+    super::require_cli()?;
     let deadline = Deadline::after(super::git_scan::SCAN_TIMEOUT);
     START.run(deadline, move || {
         crate::private_dir::ensure(&paths::socket_dir())?;
@@ -636,6 +647,9 @@ pub fn try_spawn_async() -> io::Result<()> {
 /// runtime directory cannot be created or fails the ownership check: no
 /// daemon will come, so the caller should not wait for one.
 pub(super) fn try_spawn_for_cwd(cwd: Option<&Path>, deadline: crate::process::Deadline) -> bool {
+    let Ok(cli) = super::require_cli() else {
+        return false;
+    };
     if crate::private_dir::ensure(&paths::socket_dir()).is_err() {
         return false;
     }
@@ -645,7 +659,7 @@ pub(super) fn try_spawn_for_cwd(cwd: Option<&Path>, deadline: crate::process::De
     let Ok(_lock) = lifecycle::try_lock_exclusive(&paths::lock_path()) else {
         return true;
     };
-    let _ = crate::process::spawn_daemon(cwd, deadline);
+    let _ = crate::process::spawn_daemon(cli, cwd, deadline);
     true
 }
 

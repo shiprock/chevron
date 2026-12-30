@@ -2825,6 +2825,82 @@ fn history_and_spool_in_the_runtime_directory_move_to_the_state_directory() {
     assert!(legacy.exists(), "the original database must be left alone");
 }
 
+#[cfg(feature = "daemon")]
+#[test]
+fn embedded_status_cannot_launch_or_detach_the_host() {
+    use chevron::daemon::{client, lifecycle, status_for_cwd};
+    use std::io::ErrorKind;
+
+    // Only the isolated child may inspect its process-wide child list.
+    const CHILD: &str = "CHEVRON_TEST_EMBEDDED_STATUS";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = TempDir::new().unwrap();
+        init_repo(dir.path());
+        assert_cmd::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "embedded_status_cannot_launch_or_detach_the_host",
+            ])
+            .current_dir(dir.path())
+            .env(CHILD, "1")
+            .env_remove("CHEVRON_NO_DAEMON")
+            .env("CHEVRON_SOCKET_DIR", dir.path())
+            .env("CHEVRON_STATE_DIR", dir.path())
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("1 passed"));
+        return;
+    }
+    chevron::init_probe_launcher();
+    let cwd = std::env::current_dir().unwrap();
+    for _ in 0..3 {
+        assert!(status_for_cwd(&cwd).is_some());
+    }
+    // SAFETY: this fixture owns all its children. Any live or exited
+    // child here would mean a library lookup launched the host.
+    let child = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+    assert_eq!(child, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    assert_eq!(
+        client::try_spawn_async().unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    let file = std::fs::File::open(&cwd).unwrap();
+    assert_eq!(
+        lifecycle::serve().unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert!(file.metadata().unwrap().is_dir());
+    assert_eq!(std::env::current_dir().unwrap(), cwd);
+    assert!(!cwd.join("chevrond.lock").exists());
+}
+
+#[test]
+fn failed_daemon_startup_releases_its_runtime_claim() {
+    for failure in ["commands.db", "chevrond.pid"] {
+        let dir = TempDir::new().unwrap();
+        // A directory cannot be replaced by the pidfile or opened as SQLite.
+        std::fs::create_dir(dir.path().join(failure)).unwrap();
+        assert_cmd::Command::from_std(cmd())
+            .args(["daemon", "serve"])
+            .env("CHEVRON_SOCKET_DIR", dir.path())
+            .timeout(std::time::Duration::from_secs(5))
+            .assert()
+            .code(1);
+        assert!(!dir.path().join("chevrond.sock").exists());
+        let pid = dir.path().join("chevrond.pid");
+        if failure == "chevrond.pid" {
+            assert!(pid.is_dir());
+        } else {
+            assert!(!pid.exists());
+        }
+    }
+}
+
 #[test]
 fn history_import_retries_after_a_failed_startup() {
     let runtime = TempDir::new().unwrap();
@@ -3563,6 +3639,31 @@ fn seed_outputs(dir: &std::path::Path) {
         ],
     )
     .unwrap();
+}
+
+#[test]
+fn failed_capture_setup_leaves_no_start_or_reservation() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("outputs"), b"occupied").unwrap();
+    let capture = |path: &std::path::Path| {
+        cmd()
+            .args(["capture", "true"])
+            .env("CHEVRON_SOCKET_DIR", path)
+            .env_remove("CHEVRON_NO_DAEMON")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("outputs"));
+        let spool = path.join("spool");
+        assert!(!spool.exists() || std::fs::read_dir(spool).unwrap().next().is_none());
+    };
+    capture(dir.path());
+    let daemon = DaemonGuard::start_in(dir);
+    capture(daemon.socket_dir());
+    let db = rusqlite::Connection::open(daemon.socket_dir().join("commands.db")).unwrap();
+    let rows: i64 = db
+        .query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
 }
 
 #[test]

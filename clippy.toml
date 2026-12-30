@@ -21,6 +21,8 @@ disallowed-methods = [
     { path = "std::os::fd::BorrowedFd::borrow_raw", reason = "borrow from an owner (AsFd) so the compiler checks the lifetime" },
     { path = "std::mem::forget", reason = "leaks the value's resources" },
     { path = "std::boxed::Box::leak", reason = "leaks the allocation" },
+    { path = "libc::sigaction", reason = "process-wide handlers require scoped ownership or a dedicated daemon" },
+    { path = "libc::signal", reason = "use a scoped signal registration that restores the prior disposition" },
     { path = "libc::close", reason = "drop the OwnedFd instead" },
     { path = "libc::open", reason = "use std::fs::OpenOptions, which returns an owner" },
     { path = "libc::pipe", reason = "use crate::pty::pipe_cloexec_nonblocking or std::io::pipe" },

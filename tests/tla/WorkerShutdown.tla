@@ -1,6 +1,6 @@
 ------------------------- MODULE WorkerShutdown -------------------------
 CONSTANTS WakeListener, WakeWatcher, ReleaseSubscribers, JoinBeforeRelease,
-          InterruptClients, CancelScans
+          InterruptClients, CancelScans, OwnReply
 
 \* One busy daemon or an embedded restart. In the latter case the old
 \* listener stays bound until after the actor exits and the socket is replaced.
@@ -18,6 +18,14 @@ Init ==
     /\ reaped = FALSE
     /\ receipt \in (IF restart THEN {FALSE} ELSE BOOLEAN)
     /\ released = FALSE
+
+\* Registration succeeds but the listener times out before receiving
+\* the reply. Dropping the reply must release the subscription, even
+\* without further broadcasts. Abstract the actor processing its removal.
+AbandonReply ==
+    /\ ~stopping /\ "relay" \in live
+    /\ live' = (live \ {"relay"}) \cup (IF OwnReply THEN {} ELSE {"orphan"})
+    /\ UNCHANGED <<restart, stopping, receipt, released, blocked, reaped>>
 
 Stop ==
     /\ ~stopping
@@ -49,7 +57,8 @@ Reap ==
     /\ UNCHANGED <<restart, stopping, live, receipt, released, blocked>>
 
 CanExit(w) ==
-    CASE w = "listener" -> ListenerStopping /\ live \cap {"connection", "relay"} = {}
+    CASE w = "orphan" -> ActorStopping
+      [] w = "listener" -> ListenerStopping /\ live \cap {"connection", "relay"} = {}
       [] w = "connection" -> ListenerStopping /\ InterruptClients
       [] w = "relay" -> (ListenerStopping /\ ReleaseSubscribers) \/ ActorStopping
       [] w = "watchdog" -> stopping /\ "listener" \notin live /\ ~receipt
@@ -69,10 +78,11 @@ Release ==
     /\ UNCHANGED <<restart, stopping, live, receipt, blocked, reaped>>
 
 Done == released /\ live = {}
-Next == Stop \/ Commit \/ Reap \/ Exit \/ Release \/ (Done /\ UNCHANGED vars)
+Next == AbandonReply \/ Stop \/ Commit \/ Reap \/ Exit \/ Release \/ (Done /\ UNCHANGED vars)
 \* Each nonterminal step consumes one pending action, so weak fairness
 \* suffices. A circular wait can stutter forever even with this assumption.
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+NoOrphanedSubscription == "orphan" \notin live
 OwnersJoined == released => live \cap Owned = {}
 ShutdownCompletes == stopping ~> Done
 =========================================================================

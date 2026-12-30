@@ -66,7 +66,11 @@ fn new_session(command: &mut Command, controlling_fd: Option<libc::c_int>) {
 /// Only a one-shot CLI may start the daemon. The new session outlives
 /// that CLI, and the system adopts the child when the launcher exits.
 #[cfg(feature = "daemon")]
-pub(crate) fn spawn_daemon(cwd: Option<&std::path::Path>, deadline: Deadline) -> io::Result<()> {
+pub(crate) fn spawn_daemon(
+    _cli: &crate::daemon::DaemonCli,
+    cwd: Option<&std::path::Path>,
+    deadline: Deadline,
+) -> io::Result<()> {
     use crate::daemon::INITIAL_CWD_ENV;
 
     let mut command = Command::new(std::env::current_exe()?);
@@ -825,7 +829,7 @@ enum ProbeIo {
     Render(Vec<u8>),
     #[cfg(test)]
     ControlSocket(fn(&mut Command)),
-    #[cfg(all(test, any(feature = "daemon", target_os = "macos")))]
+    #[cfg(all(test, any(feature = "daemon", feature = "host", target_os = "macos")))]
     TestHost,
 }
 
@@ -858,7 +862,7 @@ impl ProbeIo {
                 Ok(gate)
             }
             // Only isolated test hosts create their own independent groups.
-            #[cfg(all(test, any(feature = "daemon", target_os = "macos")))]
+            #[cfg(all(test, any(feature = "daemon", feature = "host", target_os = "macos")))]
             Self::TestHost => Ok(None),
         }
     }
@@ -950,7 +954,7 @@ fn communicate(
 /// Bound the whole test, including joins on failure. Also isolates the
 /// worker registry and deliberately inheritable descriptors from parallel tests.
 /// Returns true in the parent once the child has completed the test.
-#[cfg(all(test, any(feature = "daemon", target_os = "macos")))]
+#[cfg(all(test, any(feature = "daemon", feature = "host", target_os = "macos")))]
 pub(crate) fn run_isolated_test(name: &str, timeout: Duration) -> bool {
     const CHILD: &str = "CHEVRON_ISOLATED_TEST";
     if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(name)) {

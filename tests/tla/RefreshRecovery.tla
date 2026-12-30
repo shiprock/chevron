@@ -1,6 +1,6 @@
 ---- MODULE RefreshRecovery ----
 EXTENDS Naturals, Sequences, FiniteSets
-CONSTANTS HasTimeout, ReapBeforeReuse, DiscardExpired, HonorBudget, SingleStandby, CheckLaunchBudget
+CONSTANTS HasTimeout, ReapBeforeReuse, DiscardExpired, HonorBudget, SingleStandby, CheckLaunchBudget, ReportUnwind
 Slots == 1..4
 VARIABLES slots, queue, requested, reply, ticks, cached, stale, orphans, standby, stuck
 vars == <<slots, queue, requested, reply, ticks, cached, stale, orphans, standby, stuck>>
@@ -75,6 +75,14 @@ Reap(i) ==
     /\ stale' = (stale \/ ~DiscardExpired)
     /\ UNCHANGED <<queue, requested, reply, ticks, cached, orphans, standby, stuck>>
 
+\* An unwind after a failed launch or child cleanup reports a failed
+\* scan. An unreaped child cannot reach this point.
+Unwind(i) ==
+    /\ i \notin stuck
+    /\ slots[i] \in {"expiredLaunch", "killing", "killingRetry"}
+    /\ slots' = [slots EXCEPT ![i] = IF ReportUnwind THEN "idle" ELSE "lost"]
+    /\ UNCHANGED <<queue, requested, reply, ticks, cached, stale, orphans, standby, stuck>>
+
 FinishQuiet(i) ==
     /\ slots[i] = "quiet"
     /\ slots' = [slots EXCEPT ![i] = "idle"]
@@ -92,7 +100,7 @@ DispatchAny == \E i \in Slots : Dispatch(i)
 Next ==
     \/ Prepare \/ Retire
     \/ OfferQuiet \/ OfferNoisy \/ Tick \/ DispatchAny
-    \/ \E i \in Slots : Expire(i) \/ Reap(i) \/ FinishQuiet(i) \/ ExpireLaunch(i) \/ ResumeLaunch(i)
+    \/ \E i \in Slots : Expire(i) \/ Reap(i) \/ Unwind(i) \/ FinishQuiet(i) \/ ExpireLaunch(i) \/ ResumeLaunch(i)
 
 Spec ==
     /\ Init /\ [][Next]_vars
@@ -103,6 +111,7 @@ Spec ==
 Active == Cardinality({i \in Slots : slots[i] # "idle"}) + Cardinality(orphans)
 BoundedScans == Active <= Cardinality(Slots)
 BoundedChildren == Active + standby <= Cardinality(Slots) + 1
+NoLostPermit == \A i \in Slots : slots[i] # "lost"
 NoExpiredPublication == ~stale
 NoExpiredLaunch == \A i \in Slots : slots[i] # "late"
 CallerBudgetPreserved == ticks = 2 => reply \in {"branch", "omit"}

@@ -10,7 +10,39 @@ use chevron::{color, configure, doctor, health, repo_status, segments, shell};
 
 fn main() {
     chevron::init_probe_launcher();
+    #[cfg(feature = "daemon")]
+    chevron::daemon::init_cli();
     std::process::exit(dispatch());
+}
+
+/// Let go of what the spawning process handed down. A daemon started
+/// from a prompt inherits that shell's working directory and every
+/// descriptor the shell left inheritable — among them the read end of
+/// its live-prompt pipe, which then never reports the shell's death to
+/// the helper writing into it, while the directory pins its volume
+/// against unmounting for as long as the daemon lives.
+#[cfg(feature = "daemon")]
+fn detach_from_spawner() {
+    let _ = std::env::set_current_dir("/");
+    let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+        return;
+    };
+    // Collect first: the listing itself holds a descriptor.
+    let inherited: Vec<libc::c_int> = entries
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in inherited {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "inherited descriptors have no Rust owner to drop"
+        )]
+        // SAFETY: CLI dispatch precedes opening any files or spawning
+        // threads. No Rust handle owns an inherited fd above stdio.
+        unsafe {
+            libc::close(fd);
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -122,6 +154,7 @@ fn dispatch() -> i32 {
         #[cfg(feature = "daemon")]
         Some("daemon") => match args.get(2).map(String::as_str) {
             Some("serve") => {
+                detach_from_spawner();
                 if let Err(e) = chevron::daemon::lifecycle::serve() {
                     eprintln!("chevrond: {e}");
                     return 1;

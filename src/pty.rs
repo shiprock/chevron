@@ -12,15 +12,17 @@
 //! `daemon`-feature subcommand and `host` is its own feature, so at
 //! least one must be enabled for this module to be needed.
 
-use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 /// Write end of the self-pipe used to wake the poll loop out of the
 /// kernel when SIGWINCH fires. Signal handlers can't run arbitrary Rust,
 /// but writing a single byte to a pipe is async-signal-safe. `-1` while
 /// no [`WinchRegistration`] is alive.
 static WINCH_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+static WINCH_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+static WINCH_OWNER: Mutex<()> = Mutex::new(());
 
 // ── Standard streams ────────────────────────────────────────────────────────
 
@@ -199,55 +201,92 @@ pub(crate) fn pipe_cloexec_nonblocking() -> std::io::Result<(OwnedFd, OwnedFd)> 
 }
 
 extern "C" fn sigwinch_handler(_signum: libc::c_int) {
-    // Only async-signal-safe operations below: AtomicI32 load +
-    // libc::write to a pipe (POSIX guarantees write() is AS-safe).
-    let w = WINCH_PIPE_WRITE.load(Ordering::SeqCst);
-    if w >= 0 {
-        let byte: u8 = b'!';
-        // SAFETY: writing one byte to a valid pipe fd. Returns count
-        // or -1; ignored.
-        unsafe {
-            libc::write(w, std::ptr::addr_of!(byte).cast(), 1);
-        }
+    // With sequential consistency a handler that saw the old fd must
+    // already be counted when Drop disarms the route. Never take a lock
+    // here, even if the signal interrupted registration or teardown.
+    WINCH_HANDLERS.fetch_add(1, Ordering::SeqCst);
+    let fd = WINCH_PIPE_WRITE.load(Ordering::SeqCst);
+    if fd >= 0 {
+        // SAFETY: Drop keeps the nonblocking pipe live through this
+        // async-signal-safe write.
+        unsafe { libc::write(fd, b"!".as_ptr().cast(), 1) };
+    }
+    WINCH_HANDLERS.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// A process has one SIGWINCH disposition. Reserve it for one PTY
+/// session and own both ends until all pending writes finish.
+pub(crate) struct WinchRegistration {
+    read: OwnedFd,
+    _write: OwnedFd,
+    previous: libc::sigaction,
+    _owner: MutexGuard<'static, ()>,
+}
+
+impl std::os::fd::AsFd for WinchRegistration {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.read.as_fd()
     }
 }
 
-/// Routes SIGWINCH into the write end of a self-pipe for as long as this
-/// value lives, and disarms the handler when it drops. It borrows the
-/// pipe, so the compiler rejects a registration that outlives it: the
-/// handler cannot write into a closed descriptor — or into whatever later
-/// reuses its number — on any exit path, including errors and unwinding.
-pub(crate) struct WinchRegistration<'fd> {
-    _pipe: PhantomData<BorrowedFd<'fd>>,
-}
-
-impl<'fd> WinchRegistration<'fd> {
-    pub(crate) fn install(pipe: BorrowedFd<'fd>) -> Self {
-        WINCH_PIPE_WRITE.store(pipe.as_raw_fd(), Ordering::SeqCst);
-        install_sigwinch_handler();
-        Self { _pipe: PhantomData }
+impl WinchRegistration {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the exclusive PTY guard saves SIGWINCH and restores it on drop"
+    )]
+    pub(crate) fn install() -> std::io::Result<Self> {
+        let owner = match WINCH_OWNER.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "another PTY session owns SIGWINCH",
+                ));
+            }
+        };
+        let (read, write) = pipe_cloexec_nonblocking()?;
+        // SAFETY: sigaction is a plain C struct. The kernel initializes
+        // previous on success and the new handler only uses atomics and write.
+        let previous = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            let mut previous = std::mem::zeroed();
+            action.sa_sigaction = sigwinch_handler as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&raw mut action.sa_mask);
+            if libc::sigaction(libc::SIGWINCH, &raw const action, &raw mut previous) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            previous
+        };
+        WINCH_PIPE_WRITE.store(write.as_raw_fd(), Ordering::SeqCst);
+        Ok(Self {
+            _owner: owner,
+            read,
+            _write: write,
+            previous,
+        })
     }
 }
 
-impl Drop for WinchRegistration<'_> {
+impl Drop for WinchRegistration {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "return SIGWINCH to the previous owner before closing the pipe"
+    )]
     fn drop(&mut self) {
         WINCH_PIPE_WRITE.store(-1, Ordering::SeqCst);
-    }
-}
-
-fn install_sigwinch_handler() {
-    // SAFETY: sigaction is a plain C struct; zeroed-out is a valid
-    // bit pattern that we then populate field-by-field below.
-    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-    sa.sa_sigaction = sigwinch_handler as *const () as usize;
-    sa.sa_flags = libc::SA_RESTART;
-    // SAFETY: sigaction with a valid handler function pointer. The
-    // stored fd gates the handler's effect: it is reset to -1 when no
-    // registration is alive, so the handler becomes a no-op even though the
-    // OS-level handler stays installed for the process lifetime.
-    unsafe {
-        libc::sigemptyset(std::ptr::addr_of_mut!(sa.sa_mask));
-        libc::sigaction(libc::SIGWINCH, std::ptr::addr_of!(sa), std::ptr::null_mut());
+        // SAFETY: this is the exact disposition saved on installation.
+        unsafe {
+            libc::sigaction(
+                libc::SIGWINCH,
+                &raw const self.previous,
+                std::ptr::null_mut(),
+            )
+        };
+        while WINCH_HANDLERS.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -332,6 +371,37 @@ pub(crate) fn write_all(fd: BorrowedFd<'_>, mut buf: &[u8]) -> std::io::Result<(
 mod proofs {
     use super::PendingInput;
     use std::io::ErrorKind;
+
+    // Model the SeqCst operations in sigwinch_handler and Drop. Pick
+    // one handler that could write a stale fd. Other handlers can only
+    // delay the final observation of a zero count.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn resize_write_precedes_pipe_close() {
+        let mut handler = 0;
+        let mut writing = false;
+        let mut armed = true;
+        let mut observed_fd = false;
+        let mut closed = false;
+        // Four handler steps interleaved with disarm and final drain.
+        for _ in 0..6 {
+            if kani::any::<bool>() {
+                match handler {
+                    0 => writing = true,
+                    1 => observed_fd = armed,
+                    2 => assert!(!observed_fd || !closed),
+                    3 => writing = false,
+                    _ => kani::assume(false),
+                }
+                handler += 1;
+            } else if armed {
+                armed = false;
+            } else {
+                kani::assume(!writing && !closed);
+                closed = true;
+            }
+        }
+    }
 
     #[kani::proof]
     #[kani::unwind(9)]
@@ -459,23 +529,47 @@ mod tests {
 
     #[test]
     fn winch_registration_disarms_the_handler_on_drop() {
-        use std::os::fd::AsFd;
-        let (r, w) = pipe_cloexec_nonblocking().unwrap();
+        static HOST: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn host_handler(_: libc::c_int) {
+            HOST.fetch_add(1, Ordering::SeqCst);
+        }
+        if crate::process::run_isolated_test(
+            "pty::tests::winch_registration_disarms_the_handler_on_drop",
+            std::time::Duration::from_secs(5),
+        ) {
+            return;
+        }
+        // SAFETY: isolated test process with an atomic-only handler.
+        unsafe { libc::signal(libc::SIGWINCH, host_handler as *const () as usize) };
         let pending = |r: &OwnedFd| {
             let mut buf = [0u8; 16];
             // SAFETY: read into a stack buffer from a live non-blocking pipe.
             unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) > 0 }
         };
+        let r;
         {
-            let _registration = WinchRegistration::install(w.as_fd());
+            let registration = WinchRegistration::install().unwrap();
+            r = registration.read.try_clone().unwrap();
+            assert!(
+                matches!(WinchRegistration::install(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            );
             // SAFETY: raise delivers SIGWINCH to this thread synchronously.
             unsafe { libc::raise(libc::SIGWINCH) };
             assert!(pending(&r), "registered handler should wake the pipe");
         }
         assert_eq!(WINCH_PIPE_WRITE.load(Ordering::SeqCst), -1);
-        // SAFETY: as above; the handler stays installed but is now inert.
+        // SAFETY: the prior host handler must be restored.
         unsafe { libc::raise(libc::SIGWINCH) };
         assert!(!pending(&r), "dropped registration must not write");
+        assert_eq!(HOST.load(Ordering::SeqCst), 1);
+        let _ = std::panic::catch_unwind(|| {
+            let _registration = WinchRegistration::install().unwrap();
+            panic!("injected session failure");
+        });
+        // SAFETY: the same host handler must run after unwinding.
+        unsafe { libc::raise(libc::SIGWINCH) };
+        assert_eq!(HOST.load(Ordering::SeqCst), 2);
+        drop(WinchRegistration::install().unwrap());
     }
 
     #[test]

@@ -828,3 +828,52 @@ fn queued_scan_keeps_the_new_git_directory_after_another_eviction() {
     assert_eq!(git_dir, new_dir);
     assert!(status.is_some());
 }
+
+#[test]
+fn unwinding_scans_return_every_slot_and_resume_the_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut state = State::new(None, open_memory_db().unwrap());
+    state.after_scan = Some(Arc::new(|_, _| panic!("injected after scan")));
+    for i in 0..=MAX_REFRESHES {
+        let (workdir, repo) = repo_at(&root, &i.to_string());
+        state.queue_refresh(
+            GitRefresh {
+                workdir,
+                git_dir: repo.path().to_owned(),
+                common_dir: repo.path().to_owned(),
+                tx: tx.clone(),
+            },
+            None,
+        );
+    }
+    assert_eq!(state.refresh_queue.len(), 1);
+    state.after_scan = None;
+    let healthy = root.join(MAX_REFRESHES.to_string());
+    for _ in 0..=MAX_REFRESHES {
+        let StateMsg::PromptRefreshDone {
+            workdir,
+            git_dir,
+            computed_at,
+            stamp,
+            status,
+            tx,
+        } = rx
+            .recv_timeout(TEST_WAIT)
+            .expect("worker lost its completion")
+        else {
+            panic!("expected completion")
+        };
+        assert_eq!(status.is_some(), workdir == healthy);
+        state.complete_refresh(workdir, git_dir, computed_at, stamp, status, tx);
+    }
+    drop(std::mem::take(&mut state.refresh_jobs));
+    assert!(rx.try_recv().is_err());
+    assert!(state.refreshing.is_empty());
+    assert!(state.scan_started.is_empty());
+    assert!(state.refresh_waiters.is_empty());
+    assert!(state.refresh_queue.is_empty());
+    assert_eq!(state.cache.len(), 1);
+    assert!(state.cache.contains_key(&healthy));
+}

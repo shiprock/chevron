@@ -73,7 +73,7 @@ use crate::daemon::{client, paths, proto};
 use crate::process::{ChildGuard, TerminalInput};
 use crate::pty::{
     PendingInput, STDIN, STDOUT, TermiosGuard, WinchRegistration, get_winsize, is_tty,
-    openpty_pair, pipe_cloexec_nonblocking, set_nonblocking, set_winsize, write_all,
+    openpty_pair, set_nonblocking, set_winsize, write_all,
 };
 
 /// Default per-file capture cap. Overridable via `CHEVRON_CAPTURE_MAX_MB`.
@@ -122,6 +122,18 @@ pub fn run(args: &[String]) -> i32 {
         .unwrap_or(DEFAULT_MAX_CAPTURE_MB)
         .saturating_mul(1024 * 1024);
 
+    // Set up the output file path and ensure the directory exists.
+    // Both directories owner-only, 0600 on files (umask plus explicit
+    // mode). The state directory falls back to the runtime directory,
+    // which another user may have created; output must not land there.
+    let outputs_dir = paths::outputs_dir();
+    for dir in [paths::state_dir(), outputs_dir.clone()] {
+        if let Err(e) = crate::private_dir::ensure(&dir) {
+            eprintln!("chevron capture: {e}");
+            return 1;
+        }
+    }
+
     // Mint command id + record CMD_START. We use chcap's idea of the
     // cmd text (joined args) rather than reading $_chevron_cmd_id from
     // the env: the latter would record `chcap cargo build` from the
@@ -135,17 +147,6 @@ pub fn run(args: &[String]) -> i32 {
     let cmd_text = args.join(" ");
     publish_cmd_start(&id, &session_id, &cwd, &cmd_text);
 
-    // Set up the output file path and ensure the directory exists.
-    // Both directories owner-only, 0600 on files (umask plus explicit
-    // mode). The state directory falls back to the runtime directory,
-    // which another user may have created; output must not land there.
-    let outputs_dir = paths::outputs_dir();
-    for dir in [paths::state_dir(), outputs_dir.clone()] {
-        if let Err(e) = crate::private_dir::ensure(&dir) {
-            eprintln!("chevron capture: {e}");
-            return 1;
-        }
-    }
     let output_path = outputs_dir.join(format!("{id}.log"));
 
     let started_at_ms = now_unix_ms();
@@ -182,8 +183,7 @@ fn run_pty(
 
     // 3. Set up the SIGWINCH self-pipe and route the handler into it
     //    until this function returns, on any path.
-    let (winch_r, winch_w) = pipe_cloexec_nonblocking()?;
-    let _winch = WinchRegistration::install(winch_w.as_fd());
+    let winch = WinchRegistration::install()?;
 
     // 4. Save current termios; put real stdin into raw mode so the
     //    child sees keystrokes byte-by-byte. The guard restores on
@@ -231,7 +231,7 @@ fn run_pty(
     let (bytes_written, truncated) = pty_io_loop(
         master.as_fd(),
         stdin_is_tty.then_some(STDIN),
-        winch_r.as_fd(),
+        winch.as_fd(),
         STDOUT,
         output_file,
         max_bytes,
