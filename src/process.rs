@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 #[cfg(any(feature = "daemon", feature = "host"))]
 use std::os::fd::OwnedFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+#[cfg(any(test, feature = "daemon", not(target_os = "macos")))]
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -460,6 +461,7 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(not(target_os = "macos"), all(feature = "daemon", not(test))))]
 pub(crate) fn helper_executable() -> io::Result<std::path::PathBuf> {
     // On Linux, keep using the running image even after an upgrade
     // replaces or removes the installed executable.
@@ -471,8 +473,15 @@ pub(crate) fn helper_executable() -> io::Result<std::path::PathBuf> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 const PROBE: &str = "--internal-probe-v1";
+#[cfg(not(target_os = "macos"))]
 static CLI: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// macOS uses the system sandbox launcher for all hosts, including
+/// embedded ones. Kept for callers that initialize on all platforms.
+#[cfg(target_os = "macos")]
+pub fn init_probe_launcher() {}
 
 /// Opt into the same finite-probe launch handshake as the Chevron CLI.
 ///
@@ -481,6 +490,7 @@ static CLI: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// run arbitrary commands supplied by its caller. Only opt in for unprivileged
 /// command-line hosts where callers already have that ability. A helper
 /// invocation replaces the process or exits without returning to the host.
+#[cfg(not(target_os = "macos"))]
 pub fn init_probe_launcher() {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(PROBE)) {
@@ -516,6 +526,7 @@ pub fn init_probe_launcher() {
     std::process::exit(1);
 }
 
+#[cfg(any(test, feature = "daemon", not(target_os = "macos")))]
 fn socket_pair() -> io::Result<(UnixStream, UnixStream)> {
     #[cfg(target_os = "macos")]
     let _guard = spawn_lock();
@@ -544,19 +555,158 @@ fn guard_probe_parent(command: &mut Command) {
     }
 }
 
-// Command::spawn can block until after exec. Start a copy of Chevron that
-// cannot exec the target until the worker has published the group's PID.
-fn prepare_probe(command: &mut Command) -> io::Result<Option<UnixStream>> {
-    if CLI.get().is_none() {
-        return Ok(None);
+// The parent withholds the profile until the new group is registered.
+// An empty pipe is an invalid profile, so parent exit also denies exec.
+// Darwin can set a new process group or session inside posix_spawn.
+// Ordinary fork + exec and shell pipelines remain available.
+#[cfg(target_os = "macos")]
+const PROFILE: &[u8] = b"(version 1)(allow default)(deny syscall-unix (with no-report) (syscall-number SYS_setpgid SYS_setsid SYS_posix_spawn))";
+
+#[cfg(target_os = "macos")]
+type LaunchGate = std::io::PipeWriter;
+#[cfg(not(target_os = "macos"))]
+type LaunchGate = UnixStream;
+
+#[cfg(target_os = "macos")]
+fn prepare_probe(command: &mut Command, needs_stdin: bool) -> io::Result<Option<LaunchGate>> {
+    // sandbox-exec reports missing executables as its own exit code. Preserve
+    // NotFound for callers such as the banner renderer before wrapping argv.
+    let program = std::path::Path::new(command.get_program());
+    let cwd = command
+        .get_current_dir()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if program.components().count() == 1
+        && let Some(path) = std::env::var_os("PATH")
+        && !std::env::split_paths(&path).any(|dir| cwd.join(dir).join(program).is_file())
+    {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
     }
-    let (parent, peer) = socket_pair()?;
-    let mut helper = Command::new(helper_executable()?);
-    helper
-        .arg(PROBE)
-        .arg(peer.as_raw_fd().to_string())
-        .arg(command.get_program())
-        .args(command.get_args());
+    let (peer, parent) = {
+        let _guard = spawn_lock();
+        std::io::pipe()?
+    };
+    let mut helper = Command::new("/usr/bin/sandbox-exec");
+    helper.arg("-f");
+    if needs_stdin {
+        // The renderer reads image data on stdin. Its separate profile
+        // descriptor is read-only and already at EOF when the target runs.
+        helper.arg(format!("/dev/fd/{}", peer.as_raw_fd()));
+        inherit_gate(&mut helper, peer);
+    } else {
+        // Captured probes need only EOF on stdin. Reuse it for the profile
+        // so the target inherits no additional descriptors.
+        helper.arg("/dev/stdin").stdin(peer);
+    }
+    wrap_probe(command, helper);
+    Ok(Some(parent))
+}
+
+#[cfg(target_os = "macos")]
+fn release_probe(mut pipe: LaunchGate, deadline: Deadline) -> io::Result<()> {
+    deadline.remaining().ok_or(io::ErrorKind::TimedOut)?;
+    // One atomic write into an empty pipe. Closing it completes the profile.
+    pipe.write_all(PROFILE)
+}
+
+// A seccomp filter follows fork and exec. Install it only in the new
+// leader, after Command has assigned the group and before any probe code.
+#[cfg(target_os = "linux")]
+fn restrict_detach(command: &mut Command) {
+    use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, sock_filter};
+
+    const fn instruction(code: u32, jt: u8, jf: u8, k: u32) -> sock_filter {
+        // BPF opcodes are an 8-bit field, declared as u32 by libc.
+        #[allow(clippy::cast_possible_truncation)]
+        sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        }
+    }
+    const LOAD: u32 = BPF_LD | BPF_W | BPF_ABS;
+    const EQ: u32 = BPF_JMP | BPF_JEQ | BPF_K;
+    const DENY: sock_filter = instruction(
+        BPF_RET | BPF_K,
+        0,
+        0,
+        libc::SECCOMP_RET_ERRNO | libc::EPERM.cast_unsigned(),
+    );
+    // Syscall IDs are nonnegative 32-bit numbers declared as c_long.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    const SET_GROUP: u32 = libc::SYS_setpgid as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    const SET_SESSION: u32 = libc::SYS_setsid as u32;
+    // Linux audit architecture = ELF machine plus ABI width and byte order.
+    #[cfg(target_arch = "x86_64")]
+    const ARCH: u32 = 0xc000_0000 | libc::EM_X86_64 as u32;
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: u32 = 0xc000_0000 | libc::EM_AARCH64 as u32;
+    let mut filter = [
+        // Reject alternate syscall tables on the supported 64-bit targets.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        instruction(LOAD, 0, 0, 4), // seccomp_data.arch
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        instruction(EQ, 1, 0, ARCH),
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        DENY,
+        instruction(LOAD, 0, 0, 0), // seccomp_data.nr
+        #[cfg(target_arch = "x86_64")]
+        instruction(libc::BPF_ALU | libc::BPF_AND | BPF_K, 0, 0, !0x4000_0000), // x32
+        instruction(EQ, 1, 0, SET_GROUP),
+        instruction(EQ, 0, 1, SET_SESSION),
+        DENY,
+        instruction(BPF_RET | BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    // SAFETY: only prctl calls with stack data in the child after fork.
+    // The kernel copies the filter before returning. Fail closed on error.
+    unsafe {
+        command.pre_exec(move || {
+            let program = libc::sock_fprog {
+                // The fixed program above has at most nine instructions.
+                #[allow(clippy::cast_possible_truncation)]
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &raw const program,
+                    0,
+                    0,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+// A copy of Chevron waits for authorization before replacing itself.
+#[cfg(not(target_os = "macos"))]
+fn prepare_probe(command: &mut Command, needs_stdin: bool) -> io::Result<Option<LaunchGate>> {
+    let gate = if CLI.get().is_some() {
+        let (parent, peer) = socket_pair()?;
+        let mut helper = Command::new(helper_executable()?);
+        helper.arg(PROBE).arg(peer.as_raw_fd().to_string());
+        inherit_gate(&mut helper, peer);
+        wrap_probe(command, helper);
+        Some(parent)
+    } else {
+        None
+    };
+    if !needs_stdin {
+        command.stdin(Stdio::null());
+    }
+    #[cfg(target_os = "linux")]
+    restrict_detach(command);
+    Ok(gate)
+}
+
+fn wrap_probe(command: &mut Command, mut helper: Command) {
+    helper.arg(command.get_program()).args(command.get_args());
     for (name, value) in command.get_envs() {
         if let Some(value) = value {
             helper.env(name, value);
@@ -567,8 +717,12 @@ fn prepare_probe(command: &mut Command) -> io::Result<Option<UnixStream>> {
     if let Some(dir) = command.get_current_dir() {
         helper.current_dir(dir);
     }
+    *command = helper;
+}
+
+fn inherit_gate(helper: &mut Command, peer: impl AsRawFd + Send + Sync + 'static) {
     // SAFETY: the closure owns peer through fork. Only fcntl runs in the
-    // child, so the socket remains private across concurrent launches.
+    // child, so the descriptor stays private across concurrent launches.
     unsafe {
         helper.pre_exec(move || {
             if libc::fcntl(peer.as_raw_fd(), libc::F_SETFD, 0) < 0 {
@@ -577,10 +731,9 @@ fn prepare_probe(command: &mut Command) -> io::Result<Option<UnixStream>> {
             Ok(())
         });
     }
-    *command = helper;
-    Ok(Some(parent))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn release_probe(mut socket: UnixStream, deadline: Deadline) -> io::Result<()> {
     let left = deadline.remaining().ok_or(io::ErrorKind::TimedOut)?;
     socket.set_read_timeout(Some(left))?;
@@ -607,12 +760,7 @@ pub(crate) fn output(
 }
 
 fn capture(command: Command, timeout: Duration, limit: usize) -> io::Result<Output> {
-    run(command, timeout, limit, &[], |command| {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-    })
+    run(command, timeout, limit, ProbeIo::Capture)
 }
 
 /// Shell syntax is only for explicitly configured shell commands.
@@ -627,13 +775,7 @@ pub(crate) fn shell_output(
     if let Some(dir) = cwd {
         shell.current_dir(dir);
     }
-    let result = run(shell, timeout, max_bytes, &[], |command| {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-    })
-    .ok()?;
+    let result = run(shell, timeout, max_bytes, ProbeIo::Shell).ok()?;
     if !result.status.success() {
         return None;
     }
@@ -644,13 +786,7 @@ pub(crate) fn shell_output(
 /// A renderer needs the real terminal as stdout for capability detection.
 #[cfg(feature = "banner")]
 pub(crate) fn render(command: Command, input: &[u8], timeout: Duration) -> io::Result<ExitStatus> {
-    run(command, timeout, 0, input, |command| {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-    })
-    .map(|result| result.status)
+    run(command, timeout, 0, ProbeIo::Render(input.to_vec())).map(|result| result.status)
 }
 
 // Take one chunk at a time so a continuously writable pipe cannot
@@ -682,27 +818,74 @@ fn retryable(e: &io::Error) -> bool {
     )
 }
 
+enum ProbeIo {
+    Capture,
+    Shell,
+    #[cfg(feature = "banner")]
+    Render(Vec<u8>),
+    #[cfg(test)]
+    ControlSocket(fn(&mut Command)),
+    #[cfg(all(test, any(feature = "daemon", target_os = "macos")))]
+    TestHost,
+}
+
+impl ProbeIo {
+    fn configure(&self, command: &mut Command) -> io::Result<Option<LaunchGate>> {
+        match self {
+            Self::Capture | Self::Shell => {
+                let gate = prepare_probe(command, false)?;
+                let stderr = if matches!(self, Self::Capture) {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                };
+                command.stdout(Stdio::piped()).stderr(stderr);
+                Ok(gate)
+            }
+            #[cfg(feature = "banner")]
+            Self::Render(_) => {
+                let gate = prepare_probe(command, true)?;
+                command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                Ok(gate)
+            }
+            #[cfg(test)]
+            Self::ControlSocket(setup) => {
+                let gate = prepare_probe(command, true)?;
+                setup(command);
+                Ok(gate)
+            }
+            // Only isolated test hosts create their own independent groups.
+            #[cfg(all(test, any(feature = "daemon", target_os = "macos")))]
+            Self::TestHost => Ok(None),
+        }
+    }
+}
+
 fn run(
     mut command: Command,
     timeout: Duration,
     limit: usize,
-    input: &[u8],
-    configure: fn(&mut Command),
+    streams: ProbeIo,
 ) -> io::Result<Output> {
     static PROBES: Supervisor = Supervisor::new("chevron-probe", 16);
     let deadline = Deadline::after(timeout);
-    let input = input.to_vec();
     let group = Group::default();
     let signal = Arc::clone(&group);
     let result = PROBES.run(deadline, move || {
-        let gate = prepare_probe(&mut command)?;
-        configure(&mut command);
+        let gate = streams.configure(&mut command)?;
         let guard = ChildGuard::spawn_group(&mut command, group, deadline)?;
         drop(command);
-        if let Some(socket) = gate {
-            release_probe(socket, deadline)?;
+        if let Some(permit) = gate {
+            release_probe(permit, deadline)?;
         }
-        communicate(guard, deadline, limit, &input)
+        #[cfg(feature = "banner")]
+        if let ProbeIo::Render(input) = streams {
+            return communicate(guard, deadline, limit, &input);
+        }
+        communicate(guard, deadline, limit, &[])
     });
     if result.is_err() {
         terminate(&signal);
@@ -777,7 +960,12 @@ pub(crate) fn run_isolated_test(name: &str, timeout: Duration) -> bool {
     command
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, name);
-    let result = capture(command, timeout, 64 * 1024).unwrap_or_else(|err| panic!("{name}: {err}"));
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let result = run(command, timeout, 64 * 1024, ProbeIo::TestHost)
+        .unwrap_or_else(|err| panic!("{name}: {err}"));
     assert!(
         result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
         "{name}: {} {}",
@@ -935,57 +1123,71 @@ mod tests {
         (control, Stdio::from(std::os::fd::OwnedFd::from(peer)))
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn cleanup_is_scoped_to_the_original_process_group() {
-        const MODE: &str = "CHEVRON_TEST_CHANGE_GROUP";
-        if let Ok(mode) = std::env::var(MODE) {
-            let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
-            // SAFETY: only change this isolated grandchild's own group.
-            let changed = unsafe {
-                if mode == "session" {
-                    libc::setsid()
-                } else {
-                    libc::setpgid(0, 0)
-                }
-            };
-            assert_ne!(changed, -1, "{}", io::Error::last_os_error());
-            control.write_all(b"R").unwrap();
-            let mut byte = [0];
-            control.read_exact(&mut byte).unwrap();
-            control.write_all(&byte).unwrap();
+    fn probe_grandchild_cannot_leave_the_group() {
+        const CHILD: &str = "CHEVRON_TEST_CHANGE_GROUP";
+        if std::env::var_os(CHILD).is_some() {
+            // A group leader already cannot call setsid. Exercise a real
+            // grandchild, after both a fork and an exec of the test binary.
+            assert_ne!(unsafe { libc::getpgrp() }, std::process::id().cast_signed());
+            assert_eq!(unsafe { libc::setsid() }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            assert_eq!(unsafe { libc::setpgid(0, 0) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            #[cfg(target_os = "macos")]
+            {
+                let error = Command::new("/usr/bin/true")
+                    .process_group(0)
+                    .status()
+                    .unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+            }
             return;
         }
 
-        for mode in ["group", "session"] {
-            let timeout = Duration::from_secs(10);
-            let (mut control, peer) = test_socket(timeout);
-            // Save the control socket before sh redirects background stdin.
-            let shell = ChildGuard::spawn_group(
-                Command::new("/bin/sh")
-                    .args(["-c", r#"exec 3<&0; "$BIN" --exact "$CASE" <&3 3<&- & wait"#])
-                    .env("BIN", std::env::current_exe().unwrap())
-                    .env(
-                        "CASE",
-                        "process::tests::cleanup_is_scoped_to_the_original_process_group",
-                    )
-                    .env(MODE, mode)
-                    .stdin(peer)
-                    .stdout(Stdio::null()),
-                Group::default(),
-                Deadline::after(timeout),
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .args(["-c", r#""$BIN" --exact "$CASE" & wait $!"#])
+            .env("BIN", std::env::current_exe().unwrap())
+            .env(
+                "CASE",
+                "process::tests::probe_grandchild_cannot_leave_the_group",
             )
-            .unwrap();
-            let mut ready = [0];
-            control.read_exact(&mut ready).unwrap();
-            assert_eq!(ready, [b'R']);
-            drop(shell);
-            // The escaped child replies and exits. EOF or timeout also
-            // releases it on test failure, without signaling a saved PID.
-            control.write_all(b"G").unwrap();
-            let mut reply = Vec::new();
-            control.read_to_end(&mut reply).unwrap();
-            assert_eq!(reply, b"G");
-        }
+            .env(CHILD, "1");
+        let result = capture(shell, Duration::from_secs(10), 65536).unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn embedded_probe_requires_permission_even_after_parent_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran");
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(tmp.path())
+            .args(["-c", "echo ran > ran"]);
+        let gate = prepare_probe(&mut command, false).unwrap().unwrap();
+        command.stderr(Stdio::null());
+        let deadline = Deadline::after(Duration::from_secs(5));
+        let mut helper = ChildGuard::spawn_group(&mut command, Group::default(), deadline).unwrap();
+        drop(command);
+        // The helper is past getppid and exec. Losing the parent here
+        // closes the still-empty gate, including in a non-CLI host.
+        drop(gate);
+        assert!(
+            !helper
+                .wait_until(deadline, Duration::from_millis(5), || false)
+                .unwrap()
+                .success()
+        );
+        assert!(!marker.exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -995,7 +1197,12 @@ mod tests {
         if std::env::var_os(HOST).is_some() {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", "printf R >&0; read -r line"]);
-            let _ = run(command, Duration::from_secs(30), 0, &[], |_| {});
+            let _ = run(
+                command,
+                Duration::from_secs(30),
+                0,
+                ProbeIo::ControlSocket(|_| {}),
+            );
             panic!("probe returned before the host exited");
         }
 
@@ -1031,20 +1238,26 @@ mod tests {
             // Keep the probe in spawn until this process has timed out and exited.
             let mut command = Command::new("/bin/sh");
             command.args(["-c", "printf ran >&0"]);
-            // SAFETY: one-byte operations on the inherited test socket only.
-            unsafe {
-                command.pre_exec(|| {
-                    let mut go = 0_u8;
-                    if libc::write(0, b"R".as_ptr().cast(), 1) != 1
-                        || libc::read(0, (&raw mut go).cast(), 1) != 1
-                        || go != b'G'
-                    {
-                        libc::_exit(2);
+            let result = run(
+                command,
+                Duration::from_millis(500),
+                0,
+                ProbeIo::ControlSocket(|command| {
+                    // SAFETY: one-byte operations on the inherited test socket only.
+                    unsafe {
+                        command.pre_exec(|| {
+                            let mut go = 0_u8;
+                            if libc::write(0, b"R".as_ptr().cast(), 1) != 1
+                                || libc::read(0, (&raw mut go).cast(), 1) != 1
+                                || go != b'G'
+                            {
+                                libc::_exit(2);
+                            }
+                            Ok(())
+                        });
                     }
-                    Ok(())
-                });
-            }
-            let result = run(command, Duration::from_millis(500), 0, &[], |_| {});
+                }),
+            );
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
             std::process::exit(0);
         }

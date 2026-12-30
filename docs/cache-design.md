@@ -576,48 +576,52 @@ It reports new registrations for invalidation to cover changes during setup.
 Linked worktrees retain their shared root across eviction and redispatch.
 The live worktree watcher remains independently owned.
 
-On macOS, launch checks the remaining budget after acquiring the spawn
-lock. For a finite probe the CLI starts a copy of Chevron as group leader.
-It waits on a private socket for the worker to register the group ID and
-authorize execution within the deadline. If the CLI exits during spawn,
-the socket closes and the requested program never starts. On authorization
-the helper replaces itself with the target in the same process. The socket
-closes on successful exec or reports the original error on failure.
+### Probe registration and descendant cleanup
 
-By default, library hosts launch the probe directly. Immediately before
-exec, the child checks that the original host is still its parent. This
-covers a host that timed out and exited during setup. On macOS, exit
-after this check can still race exec and registration. An unprivileged
-CLI embedding Chevron can opt into the full handshake by calling
-`chevron::init_probe_launcher()` first in `main`. It must reserve the
-internal subcommand and allow its users to run arbitrary commands.
-Other hosts should stay alive through worker cleanup.
+The CLI and embedded library share the same macOS launch path. After
+checking the budget under the spawn lock, the worker starts
+`/usr/bin/sandbox-exec` as the group leader. The worker sends a fixed
+profile through a private pipe only after registering the group's PID and
+checking the deadline. If the host exits first, the empty pipe cannot
+supply a valid profile. The target never runs. No private subcommand or
+initialization is required in a macOS host.
 
-On Linux, finite probe leaders also request `SIGKILL` on death of the
-launching thread before checking their parent. This covers a running
-leader if the host is killed. [Linux parent-death signals](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)
-are cleared on fork and by some credential changes. They do not extend
-to the entire descendant tree. PTY sessions, scanners and daemon startup
-keep their own lifetimes.
+Captured probes read the profile through standard input and then see EOF.
+The renderer keeps standard input for its PNG stream and gets the profile
+on a separate read-only descriptor that reaches EOF before rendering.
+The profile denies `setsid`, `setpgid` and `posix_spawn`. The last syscall
+can change groups and sessions through spawn attributes, so this also
+affects ordinary uses of `posix_spawn`. Fork and exec remain available.
+A missing launcher or a host sandbox that prevents applying another profile
+can make probes unavailable. There is no unrestricted retry.
+
+On Linux, the CLI re-executes Chevron with a private socket. The worker
+authorizes exec only after group registration. Close-on-exec delivers EOF
+on success, and the helper returns the original errno on failure.
+An unprivileged CLI embedding the library can opt into this protocol by
+calling `chevron::init_probe_launcher()` first in `main`. Other Linux
+hosts launch directly. In both cases the child arms a
+[parent-death signal](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)
+and checks the original parent. The signal covers the leader, and is
+cleared on fork and by some credential changes.
+
+Linux installs an inherited [seccomp filter](https://man7.org/linux/man-pages/man2/seccomp.2.html)
+in the child after group assignment. It returns `EPERM` for `setsid` and
+`setpgid`. On the supported 64-bit architectures it checks the syscall ABI.
+The required [no-new-privileges flag](https://man7.org/linux/man-pages/man2/PR_SET_NO_NEW_PRIVS.2const.html)
+also prevents privilege gain on exec. Filter setup failure aborts the launch.
 
 Cancellation before registration is remembered. Once registered, the
 waiting caller can signal the group on timeout without waiting for reap.
 After draining the streams the worker observes exit with `waitid(WNOWAIT)`,
 signals any remaining group members, then reaps the leader and returns its
 original status. The caller and worker share a single right to signal the
-group, consumed under a mutex before reap can release the PID. Descendants
-that move to a different group or session escape this mechanism.
+group, consumed under a mutex before reap can release the PID.
 
-Keep process groups as the portable cleanup boundary for trusted probes.
-The isolated group test exercises both `setpgid` and `setsid` and releases
-the moved child over a private socket. Walking a process table and killing
-saved descendant PIDs would race reparenting and PID reuse.
-[macOS group signals](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kill.2.html)
-target current group members. On Linux, a dedicated
-[cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files)
-could cover group changes, but would require a writable, isolated subtree
-per probe and control over migration. Chevron cannot assume that delegation
-in a shell. Commands that require such containment need an external supervisor.
+This policy governs the lifetime of trusted finite probes. It leaves
+file and network access under the host's existing permissions. Work handed
+off to an independent service is outside the group. PTY sessions, scanners
+and daemon startup retain their own lifetimes.
 
 These bounds apply to a running process. A hung system call can consume
 capacity indefinitely. Shutdown still joins owned daemon workers and

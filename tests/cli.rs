@@ -44,6 +44,7 @@ fn init_repo(dir: &std::path::Path) {
         .unwrap();
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn probe_requires_launch_permission_and_reports_exec_errors() {
     use std::io::{Read as _, Write as _};
