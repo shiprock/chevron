@@ -583,9 +583,22 @@ authorize execution within the deadline. If the CLI exits during spawn,
 the socket closes and the requested program never starts. On authorization
 the helper replaces itself with the target in the same process. The socket
 closes on successful exec or reports the original error on failure.
-Embedded library callers cannot assume their executable supports this
-protocol. They launch directly and rely on the worker remaining alive
-to clean up a late spawn.
+
+By default, library hosts launch the probe directly. Immediately before
+exec, the child checks that the original host is still its parent. This
+covers a host that timed out and exited during setup. On macOS, exit
+after this check can still race exec and registration. An unprivileged
+CLI embedding Chevron can opt into the full handshake by calling
+`chevron::init_probe_launcher()` first in `main`. It must reserve the
+internal subcommand and allow its users to run arbitrary commands.
+Other hosts should stay alive through worker cleanup.
+
+On Linux, finite probe leaders also request `SIGKILL` on death of the
+launching thread before checking their parent. This covers a running
+leader if the host is killed. [Linux parent-death signals](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)
+are cleared on fork and by some credential changes. They do not extend
+to the entire descendant tree. PTY sessions, scanners and daemon startup
+keep their own lifetimes.
 
 Cancellation before registration is remembered. Once registered, the
 waiting caller can signal the group on timeout without waiting for reap.
@@ -594,6 +607,17 @@ signals any remaining group members, then reaps the leader and returns its
 original status. The caller and worker share a single right to signal the
 group, consumed under a mutex before reap can release the PID. Descendants
 that move to a different group or session escape this mechanism.
+
+Keep process groups as the portable cleanup boundary for trusted probes.
+The isolated group test exercises both `setpgid` and `setsid` and releases
+the moved child over a private socket. Walking a process table and killing
+saved descendant PIDs would race reparenting and PID reuse.
+[macOS group signals](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kill.2.html)
+target current group members. On Linux, a dedicated
+[cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files)
+could cover group changes, but would require a writable, isolated subtree
+per probe and control over migration. Chevron cannot assume that delegation
+in a shell. Commands that require such containment need an external supervisor.
 
 These bounds apply to a running process. A hung system call can consume
 capacity indefinitely. Shutdown still joins owned daemon workers and

@@ -306,6 +306,7 @@ impl ChildGuard {
     ///
     /// Returns the error from [`Command::spawn`].
     fn spawn_group(command: &mut Command, group: Group, deadline: Deadline) -> io::Result<Self> {
+        guard_probe_parent(command);
         Self::start(command.process_group(0), Some(group), Some(deadline))
     }
 
@@ -473,9 +474,13 @@ pub(crate) fn helper_executable() -> io::Result<std::path::PathBuf> {
 const PROBE: &str = "--internal-probe-v1";
 static CLI: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
-// Only the actual CLI can exec itself. A library host may have an unrelated
-// command line. Parse before normal dispatch to preserve raw argv bytes.
-#[doc(hidden)]
+/// Opt into the same finite-probe launch handshake as the Chevron CLI.
+///
+/// Call at the start of main, before argument parsing or other initialization.
+/// This reserves the internal probe subcommand and lets the current executable
+/// run arbitrary commands supplied by its caller. Only opt in for unprivileged
+/// command-line hosts where callers already have that ability. A helper
+/// invocation replaces the process or exits without returning to the host.
 pub fn init_probe_launcher() {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(PROBE)) {
@@ -515,6 +520,28 @@ fn socket_pair() -> io::Result<(UnixStream, UnixStream)> {
     #[cfg(target_os = "macos")]
     let _guard = spawn_lock();
     UnixStream::pair()
+}
+
+// If the host exits while its worker is stuck in spawn, reject the orphan
+// before exec. This also covers hosts without the CLI launch handshake.
+fn guard_probe_parent(command: &mut Command) {
+    let host = std::process::id().cast_signed();
+    // SAFETY: after fork only query the parent, and on Linux arm the
+    // parent-death signal via the kernel. No allocation or locks.
+    unsafe {
+        command.pre_exec(move || {
+            // Arm first. The signal covers subsequent worker exit, and
+            // getppid catches a host already gone when the signal was armed.
+            #[cfg(target_os = "linux")]
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != host {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
 }
 
 // Command::spawn can block until after exec. Start a copy of Chevron that
@@ -898,6 +925,154 @@ mod tests {
         assert_eq!(result.status.code(), Some(8));
         assert_eq!(result.stdout.len(), 100_000);
         assert_eq!(result.stderr.len(), 100_000);
+    }
+
+    fn test_socket(timeout: Duration) -> (UnixStream, Stdio) {
+        let (control, peer) = socket_pair().unwrap();
+        for socket in [&control, &peer] {
+            socket.set_read_timeout(Some(timeout)).unwrap();
+        }
+        (control, Stdio::from(std::os::fd::OwnedFd::from(peer)))
+    }
+
+    #[test]
+    fn cleanup_is_scoped_to_the_original_process_group() {
+        const MODE: &str = "CHEVRON_TEST_CHANGE_GROUP";
+        if let Ok(mode) = std::env::var(MODE) {
+            let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+            // SAFETY: only change this isolated grandchild's own group.
+            let changed = unsafe {
+                if mode == "session" {
+                    libc::setsid()
+                } else {
+                    libc::setpgid(0, 0)
+                }
+            };
+            assert_ne!(changed, -1, "{}", io::Error::last_os_error());
+            control.write_all(b"R").unwrap();
+            let mut byte = [0];
+            control.read_exact(&mut byte).unwrap();
+            control.write_all(&byte).unwrap();
+            return;
+        }
+
+        for mode in ["group", "session"] {
+            let timeout = Duration::from_secs(10);
+            let (mut control, peer) = test_socket(timeout);
+            // Save the control socket before sh redirects background stdin.
+            let shell = ChildGuard::spawn_group(
+                Command::new("/bin/sh")
+                    .args(["-c", r#"exec 3<&0; "$BIN" --exact "$CASE" <&3 3<&- & wait"#])
+                    .env("BIN", std::env::current_exe().unwrap())
+                    .env(
+                        "CASE",
+                        "process::tests::cleanup_is_scoped_to_the_original_process_group",
+                    )
+                    .env(MODE, mode)
+                    .stdin(peer)
+                    .stdout(Stdio::null()),
+                Group::default(),
+                Deadline::after(timeout),
+            )
+            .unwrap();
+            let mut ready = [0];
+            control.read_exact(&mut ready).unwrap();
+            assert_eq!(ready, [b'R']);
+            drop(shell);
+            // The escaped child replies and exits. EOF or timeout also
+            // releases it on test failure, without signaling a saved PID.
+            control.write_all(b"G").unwrap();
+            let mut reply = Vec::new();
+            control.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, b"G");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_probe_leader_dies_with_its_host() {
+        const HOST: &str = "CHEVRON_TEST_EXIT_AFTER_EXEC";
+        if std::env::var_os(HOST).is_some() {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "printf R >&0; read -r line"]);
+            let _ = run(command, Duration::from_secs(30), 0, &[], |_| {});
+            panic!("probe returned before the host exited");
+        }
+
+        let (mut control, peer) = test_socket(Duration::from_secs(30));
+        control
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let host = ChildGuard::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::tests::running_probe_leader_dies_with_its_host",
+                ])
+                .env(HOST, "1")
+                .stdin(peer)
+                .stdout(Stdio::null()),
+        )
+        .unwrap();
+        let mut byte = [0];
+        control.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'R']);
+        // The shell is waiting for input. Only the parent-death signal
+        // should close its end of the socket before the read timeout.
+        drop(host);
+        assert_eq!(control.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn embedded_probe_does_not_exec_after_host_exits_during_spawn() {
+        const HOST: &str = "CHEVRON_TEST_EXIT_DURING_SPAWN";
+        if std::env::var_os(HOST).is_some() {
+            // The test binary is a library host with no Chevron CLI dispatch.
+            // Keep the probe in spawn until this process has timed out and exited.
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "printf ran >&0"]);
+            // SAFETY: one-byte operations on the inherited test socket only.
+            unsafe {
+                command.pre_exec(|| {
+                    let mut go = 0_u8;
+                    if libc::write(0, b"R".as_ptr().cast(), 1) != 1
+                        || libc::read(0, (&raw mut go).cast(), 1) != 1
+                        || go != b'G'
+                    {
+                        libc::_exit(2);
+                    }
+                    Ok(())
+                });
+            }
+            let result = run(command, Duration::from_millis(500), 0, &[], |_| {});
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            std::process::exit(0);
+        }
+
+        let timeout = Duration::from_secs(10);
+        let (mut control, peer) = test_socket(timeout);
+        let mut host = ChildGuard::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::tests::embedded_probe_does_not_exec_after_host_exits_during_spawn",
+                ])
+                .env(HOST, "1")
+                .stdin(peer)
+                .stdout(Stdio::null()),
+        )
+        .unwrap();
+        let mut ready = [0];
+        control.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, [b'R']);
+        let status = host
+            .wait_until(Deadline::after(timeout), Duration::from_millis(5), || false)
+            .unwrap();
+        assert!(status.success());
+        control.write_all(b"G").unwrap();
+        let mut ran = Vec::new();
+        control.read_to_end(&mut ran).unwrap();
+        assert!(ran.is_empty(), "probe ran after its host exited: {ran:?}");
     }
 
     #[test]
