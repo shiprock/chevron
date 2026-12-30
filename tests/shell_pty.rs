@@ -25,6 +25,8 @@
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd as _, BorrowedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -106,7 +108,104 @@ enum Render {
     AsyncDelayed(Duration),
 }
 
+// A descendant can retain the slave after the shell exits. Wake the
+// reader directly instead of relying on EOF from the terminal.
+struct PtyReader {
+    file: std::fs::File,
+    stop: UnixStream,
+}
+
+impl PtyReader {
+    fn new(master: &dyn portable_pty::MasterPty) -> (Self, UnixStream) {
+        let (stop, wake) = UnixStream::pair().unwrap();
+        // SAFETY: master keeps the descriptor alive while it is duplicated.
+        let fd = unsafe { BorrowedFd::borrow_raw(master.as_raw_fd().unwrap()) };
+        let file = std::fs::File::from(fd.try_clone_to_owned().unwrap());
+        (Self { file, stop }, wake)
+    }
+}
+
+impl Read for PtyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut fds = [self.file.as_raw_fd(), self.stop.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        loop {
+            // SAFETY: both descriptors and the two pollfd entries outlive poll.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if fds[1].revents != 0 {
+                return Ok(0);
+            }
+            return self.file.read(buf);
+        }
+    }
+}
+
+struct TerminalThreads {
+    wake: UnixStream,
+    stop: Option<mpsc::Sender<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl TerminalThreads {
+    fn start(
+        master: &dyn portable_pty::MasterPty,
+        parser: &Arc<Mutex<vt100::Parser>>,
+        raw: &Arc<Mutex<Vec<u8>>>,
+        writer: Option<&Arc<Mutex<Box<dyn Write + Send>>>>,
+        dsr: Dsr,
+    ) -> Self {
+        let (mut reader, wake) = PtyReader::new(master);
+        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+        let (stop, stopped) = mpsc::channel::<()>();
+        let mut threads = Vec::new();
+        if let Some(writer) = writer {
+            let writer = Arc::clone(writer);
+            threads.push(std::thread::spawn(move || {
+                while let Ok((due, bytes)) = rx.recv() {
+                    let delay = due.saturating_duration_since(Instant::now());
+                    if stopped.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                    let mut w = writer.lock().unwrap();
+                    let _ = w.write_all(&bytes);
+                    let _ = w.flush();
+                }
+            }));
+        }
+        let parser = Arc::clone(parser);
+        let raw = Arc::clone(raw);
+        threads.push(std::thread::spawn(move || {
+            pump_output(&mut reader, &parser, &raw, dsr, &tx);
+        }));
+        Self {
+            wake,
+            stop: Some(stop),
+            threads,
+        }
+    }
+}
+
+impl Drop for TerminalThreads {
+    fn drop(&mut self) {
+        self.stop.take();
+        let _ = self.wake.shutdown(std::net::Shutdown::Both);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 struct Term {
+    _threads: TerminalThreads,
     parser: Arc<Mutex<vt100::Parser>>,
     raw: Arc<Mutex<Vec<u8>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -346,6 +445,36 @@ fn pump_output(
 }
 
 #[test]
+fn terminal_teardown_joins_helpers_with_the_slave_still_open() {
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let parser = Arc::new(Mutex::new(vt100::Parser::default()));
+    let raw = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+    let threads =
+        TerminalThreads::start(&*pair.master, &parser, &raw, Some(&writer), Dsr::Immediate);
+    std::thread::scope(|scope| {
+        let (done, wait) = mpsc::channel();
+        scope.spawn(move || {
+            drop(threads);
+            done.send(()).unwrap();
+        });
+        let result = wait.recv_timeout(Duration::from_secs(3));
+        // Release a blocked read even if the wakeup regresses.
+        drop(pair.slave);
+        result.expect("terminal teardown waited for slave EOF");
+    });
+    assert_eq!(Arc::strong_count(&parser), 1);
+    assert_eq!(Arc::strong_count(&writer), 1);
+}
+
+#[test]
 fn fish_startup_query_can_span_reads_before_a_cursor_report() {
     let mut reader = b"\x1b[0".as_slice().chain(b"cAB\x1b[6n".as_slice());
     let parser = Mutex::new(vt100::Parser::default());
@@ -506,29 +635,9 @@ impl Term {
         )));
         let raw = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
-        let mut reader = pair.master.try_clone_reader().unwrap();
-
-        // Responder thread: delivers DSR responses at their due time, in
-        // FIFO order, through the same writer the tests type through.
-        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
-        let responder_writer = Arc::clone(&writer);
-        std::thread::spawn(move || {
-            while let Ok((due, bytes)) = rx.recv() {
-                let now = Instant::now();
-                if due > now {
-                    std::thread::sleep(due - now);
-                }
-                let mut w = responder_writer.lock().unwrap();
-                let _ = w.write_all(&bytes);
-                let _ = w.flush();
-            }
-        });
-
-        let reader_parser = Arc::clone(&parser);
-        let reader_raw = Arc::clone(&raw);
-        std::thread::spawn(move || pump_output(&mut reader, &reader_parser, &reader_raw, dsr, &tx));
-
+        let threads = TerminalThreads::start(&*pair.master, &parser, &raw, Some(&writer), dsr);
         let term = Term {
+            _threads: threads,
             parser,
             raw,
             writer,
@@ -4897,18 +5006,9 @@ impl Term {
         )));
         let raw = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
-        let mut reader = pair.master.try_clone_reader().unwrap();
-
-        // Compose handles DSR internally. The overlay test disables transients.
-        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
-        std::thread::spawn(move || while rx.recv().is_ok() {});
-        let reader_parser = Arc::clone(&parser);
-        let reader_raw = Arc::clone(&raw);
-        std::thread::spawn(move || {
-            pump_output(&mut reader, &reader_parser, &reader_raw, Dsr::Silent, &tx);
-        });
-
+        let threads = TerminalThreads::start(&*pair.master, &parser, &raw, None, Dsr::Silent);
         let term = Term {
+            _threads: threads,
             parser,
             raw,
             writer,
@@ -5028,9 +5128,9 @@ fn host_survives_a_paste_the_command_does_not_read() {
     // The outer terminal: shows what the host prints, and pastes 5 KiB of
     // lines while the command sleeps. A real terminal never blocks on
     // either, hence a thread each.
-    let mut screen = pair.master.try_clone_reader().unwrap();
+    let (mut screen, wake) = PtyReader::new(&*pair.master);
     let (seen_tx, seen_rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         let mut seen = Vec::new();
         let mut buf = [0u8; 4096];
         while let Ok(n @ 1..) = screen.read(&mut buf) {
@@ -5039,11 +5139,11 @@ fn host_survives_a_paste_the_command_does_not_read() {
         let _ = seen_tx.send(seen);
     });
     let mut keyboard = pair.master.take_writer().unwrap();
-    std::thread::spawn(move || {
+    let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
         let _ = keyboard.write_all(&b"a line of a pasted block\r".repeat(200));
-        // Held open: dropping the writer would hang the terminal up.
-        std::thread::sleep(Duration::from_secs(30));
+        // The join handle holds the writer open until the host exits.
+        keyboard
     });
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -5053,14 +5153,17 @@ fn host_survives_a_paste_the_command_does_not_read() {
         }
         if Instant::now() > deadline {
             host.kill().unwrap();
-            let _ = host.wait();
-            panic!("chevron host never returned after the paste");
+            break host.wait().unwrap();
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(status.success(), "{status:?}");
+    drop(writer.join().unwrap());
     drop(pair.master);
-    let seen = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let seen = seen_rx.recv_timeout(Duration::from_secs(5));
+    let _ = wake.shutdown(std::net::Shutdown::Both);
+    reader.join().unwrap();
+    assert!(status.success(), "{status:?}");
+    let seen = seen.unwrap();
     assert!(
         seen.windows(4).any(|w| w == b"done"),
         "the command's output never reached the terminal: {:?}",

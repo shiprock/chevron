@@ -18,6 +18,16 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
+/// macOS sets close-on-exec after creating a pipe. Serialize that window
+/// with every Chevron spawn, including the pipes created inside Command.
+/// Never hold the guard while waiting for a child or performing I/O.
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A spawned child that is killed and reaped on drop unless it was
 /// already waited for.
 ///
@@ -57,6 +67,8 @@ impl ChildGuard {
     }
 
     fn start(command: &mut Command, group: bool) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        let _guard = spawn_lock();
         #[expect(
             clippy::disallowed_methods,
             reason = "the one place a Child is created; the guard reaps it"
@@ -280,9 +292,82 @@ fn run(
     Err(io::ErrorKind::TimedOut.into())
 }
 
+/// Bound the whole test, including joins on failure. Also isolates the
+/// worker registry and deliberately inheritable descriptors from parallel tests.
+/// Returns true in the parent once the child has completed the test.
+#[cfg(all(test, any(feature = "daemon", target_os = "macos")))]
+pub(crate) fn run_isolated_test(name: &str, timeout: Duration) -> bool {
+    const CHILD: &str = "CHEVRON_ISOLATED_TEST";
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(name)) {
+        return false;
+    }
+    let result = output(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, name),
+        timeout,
+        64 * 1024,
+    )
+    .unwrap_or_else(|err| panic!("{name}: {err}"));
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "{name}: {} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn concurrent_spawn_cannot_pin_another_pipe() {
+        // Expose an inheritable descriptor only in an isolated test process.
+        if run_isolated_test(
+            "process::tests::concurrent_spawn_cannot_pin_another_pipe",
+            Duration::from_secs(15),
+        ) {
+            return;
+        }
+
+        let guard = spawn_lock();
+        let (mut read, write) = std::io::pipe().unwrap();
+        set_nonblocking(read.as_fd()).unwrap();
+        // Recreate the window between pipe(2) and fcntl(2).
+        // SAFETY: write owns this descriptor throughout both fcntl calls.
+        assert_eq!(
+            unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+        std::thread::scope(|s| {
+            let (started, starting) = std::sync::mpsc::channel();
+            let (send, spawned) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                started.send(()).unwrap();
+                let child = ChildGuard::spawn(Command::new("/bin/sleep").arg("30")).unwrap();
+                send.send(child).unwrap();
+            });
+            starting.recv().unwrap();
+            let early = spawned.recv_timeout(Duration::from_millis(150));
+            // SAFETY: restore close-on-exec before allowing the spawn to proceed.
+            assert_eq!(
+                unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+            drop(guard);
+            let mut child = early.unwrap_or_else(|_| spawned.recv().unwrap());
+            drop(write);
+            assert!(child.try_wait().unwrap().is_none());
+            assert_eq!(
+                read.read(&mut [0]).unwrap(),
+                0,
+                "child inherited the pipe writer"
+            );
+        });
+    }
 
     #[test]
     fn probe_drains_both_pipes_and_preserves_status() {

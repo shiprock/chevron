@@ -29,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
 
-use super::lifecycle::Worker;
+use super::lifecycle::{Cancellation, Jobs, Worker};
 use super::proto::{CmdEndEvent, CmdStartEvent, EventPayload, Response};
 use super::worktree_watch::WorktreeWatches;
 use super::{git_scan, paths};
@@ -393,9 +393,9 @@ struct GitRefresh {
 }
 
 #[cfg(test)]
-type AfterScan = Arc<dyn Fn(&Path) + Send + Sync>;
+type AfterScan = Arc<dyn Fn(&Path, &Cancellation) + Send + Sync>;
 
-type GitScan = Arc<dyn Fn(&Path, &Path) -> Option<RepoStatus> + Send + Sync>;
+type GitScan = Arc<dyn Fn(&Path, &Path, &Cancellation) -> Option<RepoStatus> + Send + Sync>;
 
 /// A running scan may cover the command but predate metadata observed by
 /// the caller. Only a matching stamp permits that caller to join it.
@@ -616,12 +616,18 @@ struct State {
     scan_history: HashMap<PathBuf, ScanHistory>,
     /// `workdir → start of its running scan`.
     scan_started: HashMap<PathBuf, ScanStart>,
+    // Drop subscribers and their senders before draining scan supervisors.
+    refresh_jobs: Jobs,
 }
 
 impl State {
     #[cfg(test)]
     fn new(watcher: Option<RecommendedWatcher>, db: Connection) -> Self {
-        Self::with_scan(watcher, db, Arc::new(git_scan::compute))
+        Self::with_scan(
+            watcher,
+            db,
+            Arc::new(|workdir, git_dir, _| git_scan::compute(workdir, git_dir)),
+        )
     }
 
     fn with_scan(watcher: Option<RecommendedWatcher>, db: Connection, scan: GitScan) -> Self {
@@ -648,6 +654,7 @@ impl State {
             owed_redraws: HashSet::new(),
             scan_history: HashMap::new(),
             scan_started: HashMap::new(),
+            refresh_jobs: Jobs::default(),
         }
     }
 
@@ -933,16 +940,15 @@ impl State {
             // uses the actual worker start, recorded before reading metadata.
             let dispatched = ScanStart::now();
             let recheck = Arc::clone(&dispatched.recheck);
-            let worker = super::lifecycle::spawn_detached(
-                "chevrond-git-refresh",
-                "one admission-limited scan, completion send does not wait for the actor",
-                move || {
+            let worker = self
+                .refresh_jobs
+                .spawn("chevrond-git-refresh", move |cancel| {
                     let computed_at = Instant::now();
                     let stamp = MetadataStamp::at(&workdir, &git_dir);
-                    let status = scan(&workdir, &git_dir);
+                    let status = scan(&workdir, &git_dir, cancel);
                     #[cfg(test)]
                     if let Some(after_scan) = after_scan {
-                        after_scan(&workdir);
+                        after_scan(&workdir, cancel);
                     }
                     // Clear *before* reading. A notification racing this
                     // check leaves the flag set and forces rejection.
@@ -960,8 +966,7 @@ impl State {
                         status,
                         tx: tx.clone(),
                     });
-                },
-            );
+                });
             if worker.is_ok() {
                 self.scan_started.insert(refresh_key.clone(), dispatched);
                 self.refreshing.insert(refresh_key);
@@ -1852,7 +1857,12 @@ pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>
     }
     #[cfg(test)]
     {
-        spawn_inner(ttl, db, true, Arc::new(git_scan::compute))
+        spawn_inner(
+            ttl,
+            db,
+            true,
+            Arc::new(|workdir, git_dir, _| git_scan::compute(workdir, git_dir)),
+        )
     }
 }
 
@@ -2103,7 +2113,12 @@ pub(super) fn spawn_no_watcher(
     ttl: Duration,
     db: Connection,
 ) -> std::io::Result<(Sender<StateMsg>, Worker)> {
-    spawn_inner(ttl, db, false, Arc::new(git_scan::compute))
+    spawn_inner(
+        ttl,
+        db,
+        false,
+        Arc::new(|workdir, git_dir, _| git_scan::compute(workdir, git_dir)),
+    )
 }
 
 #[cfg(kani)]
@@ -3018,7 +3033,11 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut repo = crate::segments::testutil::init_repo(tmp.path());
         let before = RepoStatus::compute(&mut repo).untracked;
-        let state = State::with_scan(None, open_memory_db().unwrap(), Arc::new(git_scan::compute));
+        let state = State::with_scan(
+            None,
+            open_memory_db().unwrap(),
+            Arc::new(|workdir, git_dir, _| git_scan::compute(workdir, git_dir)),
+        );
         let (tx, rx) = mpsc::channel();
         let actor = spawn_actor(tx.clone(), move || run_inner(rx, TTL, state)).unwrap();
         let prompt = |after_command| {
@@ -3056,7 +3075,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         crate::segments::testutil::init_repo(tmp.path());
         let scan_delay = Duration::from_millis(300);
-        let scan: GitScan = Arc::new(move |workdir: &Path, git_dir: &Path| {
+        let scan: GitScan = Arc::new(move |workdir: &Path, git_dir: &Path, _| {
             std::thread::sleep(scan_delay);
             git_scan::compute(workdir, git_dir)
         });
@@ -3092,7 +3111,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo = init_repo(tmp.path());
         let (upstream, pushed) = one_ahead_of_upstream(&repo);
-        let scan: GitScan = Arc::new(|workdir: &Path, git_dir: &Path| {
+        let scan: GitScan = Arc::new(|workdir: &Path, git_dir: &Path, _| {
             std::thread::sleep(Duration::from_millis(300));
             git_scan::compute(workdir, git_dir)
         });
@@ -4833,7 +4852,7 @@ mod tests {
     /// [`MAX_WATCHES`], and the refresh queue and waiters drain.
     #[test]
     fn per_worktree_state_stays_within_watched_workdirs() {
-        let mut state = State::with_scan(None, open_memory_db().unwrap(), Arc::new(|_, _| None));
+        let mut state = State::with_scan(None, open_memory_db().unwrap(), Arc::new(|_, _, _| None));
         let (tx, rx) = mpsc::channel();
         let check = assert_within_watched_workdirs;
         let missing = PathBuf::from("/nonexistent/chevron-bounded-state");

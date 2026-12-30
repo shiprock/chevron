@@ -97,9 +97,7 @@ impl Drop for RelayGuard {
 /// and fall back to inline compute.
 ///
 /// Takes `conn` by value so the socket closes on return.
-#[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
-// Long but linear: one arm per opcode, no nested control flow. Splitting
-// it would hide the simple "match request, send response" shape.
+#[allow(clippy::needless_pass_by_value)] // The caller hands off socket ownership.
 pub fn handle_connection(
     conn: UnixStream,
     state_tx: &Sender<StateMsg>,
@@ -107,13 +105,32 @@ pub fn handle_connection(
     intake: &Intake,
     can_shutdown: bool,
 ) {
-    if super::client::peer_uid(&conn).ok() != Some(crate::private_dir::effective_uid()) {
+    serve_connection(
+        &conn,
+        state_tx,
+        relay_count,
+        intake,
+        can_shutdown,
+        &super::lifecycle::Cancellation::default(),
+    );
+}
+
+#[allow(clippy::too_many_lines)] // One arm per opcode keeps the protocol linear.
+fn serve_connection(
+    conn: &UnixStream,
+    state_tx: &Sender<StateMsg>,
+    relay_count: &Arc<AtomicUsize>,
+    intake: &Intake,
+    can_shutdown: bool,
+    cancel: &super::lifecycle::Cancellation,
+) {
+    if super::client::peer_uid(conn).ok() != Some(crate::private_dir::effective_uid()) {
         return;
     }
     let _ = conn.set_read_timeout(Some(CONN_TIMEOUT));
     let _ = conn.set_write_timeout(Some(CONN_TIMEOUT));
 
-    let mut reader = BufReader::new(&conn);
+    let mut reader = BufReader::new(conn);
     let mut line = String::new();
 
     // HELLO handshake.
@@ -122,7 +139,7 @@ pub fn handle_connection(
     }
     match proto::decode_request(&line) {
         Ok(Request::Hello(v)) if v == proto::PROTO_VERSION => {
-            if send_resp(&conn, &Response::Hello(v)).is_err() {
+            if send_resp(conn, &Response::Hello(v)).is_err() {
                 return;
             }
         }
@@ -130,15 +147,15 @@ pub fn handle_connection(
             return serve_json(reader, state_tx, intake, can_shutdown);
         }
         Ok(Request::Hello(_)) => {
-            let _ = send_resp(&conn, &Response::Err(proto::UNSUPPORTED_VERSION.into()));
+            let _ = send_resp(conn, &Response::Err(proto::UNSUPPORTED_VERSION.into()));
             return;
         }
         Ok(_) => {
-            let _ = send_resp(&conn, &Response::Err("expected HELLO".into()));
+            let _ = send_resp(conn, &Response::Err("expected HELLO".into()));
             return;
         }
         Err(_) => {
-            let _ = send_resp(&conn, &Response::Err("malformed HELLO".into()));
+            let _ = send_resp(conn, &Response::Err("malformed HELLO".into()));
             return;
         }
     }
@@ -149,7 +166,7 @@ pub fn handle_connection(
             return;
         }
         let Ok(req) = proto::decode_request(&line) else {
-            if send_resp(&conn, &Response::Err("malformed request".into())).is_err() {
+            if send_resp(conn, &Response::Err("malformed request".into())).is_err() {
                 return;
             }
             continue;
@@ -158,28 +175,28 @@ pub fn handle_connection(
             Request::Quit => return,
             Request::Shutdown => {
                 if can_shutdown {
-                    let _ = send_resp(&conn, &Response::Ack);
+                    let _ = send_resp(conn, &Response::Ack);
                     super::lifecycle::request_shutdown();
                 } else {
-                    let _ = send_resp(&conn, &Response::Err("shutdown unavailable".into()));
+                    let _ = send_resp(conn, &Response::Err("shutdown unavailable".into()));
                 }
                 return;
             }
             Request::Hello(_) => {
-                if send_resp(&conn, &Response::Err("HELLO already exchanged".into())).is_err() {
+                if send_resp(conn, &Response::Err("HELLO already exchanged".into())).is_err() {
                     return;
                 }
             }
             Request::Status(path) => {
                 let resp = handle_status(&path, state_tx);
-                if send_resp(&conn, &resp).is_err() {
+                if send_resp(conn, &resp).is_err() {
                     return;
                 }
             }
             Request::PromptStatus(path) => {
                 // Older clients give up shortly after the legacy wait.
                 let resp = handle_prompt_status(&path, state_tx, super::LEGACY_PROMPT_WAIT, false);
-                if send_resp(&conn, &resp).is_err() {
+                if send_resp(conn, &resp).is_err() {
                     return;
                 }
             }
@@ -190,19 +207,19 @@ pub fn handle_connection(
             } => {
                 let wait = wait.min(super::MAX_PROMPT_WAIT);
                 let resp = handle_prompt_status(&path, state_tx, wait, after_command);
-                if send_resp(&conn, &resp).is_err() {
+                if send_resp(conn, &resp).is_err() {
                     return;
                 }
             }
             Request::CmdStart(event) => {
                 let resp = lifecycle_ack(state_tx, intake, LifecycleEvent::Start(event));
-                if send_resp(&conn, &resp).is_err() {
+                if send_resp(conn, &resp).is_err() {
                     return;
                 }
             }
             Request::CmdEnd(event) => {
                 let resp = lifecycle_ack(state_tx, intake, LifecycleEvent::End(event));
-                if send_resp(&conn, &resp).is_err() {
+                if send_resp(conn, &resp).is_err() {
                     return;
                 }
             }
@@ -213,7 +230,7 @@ pub fn handle_connection(
                     schema: crate::daemon::state::CURRENT_SCHEMA_VERSION.to_string(),
                     build: env!("CHEVRON_BUILD_ID").to_string(),
                 });
-                if send_resp(&conn, &resp).is_err() {
+                if send_resp(conn, &resp).is_err() {
                     return;
                 }
             }
@@ -235,14 +252,14 @@ pub fn handle_connection(
                     })
                     .is_err()
                 {
-                    let _ = send_resp(&conn, &Response::Err("state thread gone".into()));
+                    let _ = send_resp(conn, &Response::Err("state thread gone".into()));
                     return;
                 }
                 let Ok(id) = reply_rx.recv_timeout(Duration::from_secs(1)) else {
-                    let _ = send_resp(&conn, &Response::Err("subscribe timed out".into()));
+                    let _ = send_resp(conn, &Response::Err("subscribe timed out".into()));
                     return;
                 };
-                if send_resp(&conn, &Response::Ack).is_err() {
+                if send_resp(conn, &Response::Ack).is_err() {
                     let _ = state_tx.send(StateMsg::Unsubscribe(id));
                     return;
                 }
@@ -253,8 +270,14 @@ pub fn handle_connection(
                 // mid-PING.
                 let _ = conn.set_read_timeout(None);
                 let _relay = RelayGuard::new(Arc::clone(relay_count));
-                relay_loop(&event_rx, &conn, HEARTBEAT_INTERVAL);
-                let _ = state_tx.send(StateMsg::Unsubscribe(id));
+                // A relay waits on its mailbox, so closing the socket alone
+                // would leave it asleep until the next peer check.
+                let unsubscribe = state_tx.clone();
+                cancel.on_cancel(move || {
+                    let _ = unsubscribe.send(StateMsg::Unsubscribe(id));
+                });
+                relay_loop(&event_rx, conn, HEARTBEAT_INTERVAL);
+                cancel.cancel();
                 return;
             }
         }
@@ -632,7 +655,11 @@ pub fn spawn_embedded(
     listener: UnixListener,
     state_tx: Sender<StateMsg>,
 ) -> std::io::Result<super::lifecycle::Worker> {
-    let (read, write) = std::io::pipe()?;
+    let (read, write) = {
+        #[cfg(target_os = "macos")]
+        let _guard = crate::process::spawn_lock();
+        std::io::pipe()?
+    };
     let mut hooks = ServeHooks::detached();
     hooks.wake = Some(read.into());
     super::lifecycle::Worker::spawn(
@@ -654,6 +681,7 @@ fn serve(
         eprintln!("chevrond: listener: {e}");
         return;
     }
+    let mut connections = super::lifecycle::Jobs::default();
     let mut fds = [
         libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -697,13 +725,10 @@ fn serve(
                 let tx = state_tx.clone();
                 let relay_count = Arc::clone(&hooks.relay_count);
                 let intake = Arc::clone(&hooks.intake);
-                let spawn_result = super::lifecycle::spawn_detached(
-                    "chevrond-conn",
-                    "socket I/O has deadlines and subscription relays exit when the actor drops senders",
-                    move || {
-                        handle_connection(conn, &tx, &relay_count, &intake, can_shutdown);
-                    },
-                );
+                let spawn_result = connections.spawn("chevrond-conn", move |cancel| {
+                    let conn = cancel.attach(conn);
+                    serve_connection(&conn, &tx, &relay_count, &intake, can_shutdown, cancel);
+                });
                 if let Err(e) = spawn_result {
                     eprintln!("chevrond: failed to spawn handler thread: {e}");
                 }

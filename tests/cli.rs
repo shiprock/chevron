@@ -2536,22 +2536,33 @@ fn spawned_daemon_lets_go_of_its_spawners_descriptors_and_directory() {
     wait_until("the prompt's daemon to come up", 10, || {
         pidfile(dir.path()).is_some()
     });
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1];
-        let _ = tx.send(ours.read(&mut buf));
-    });
-    let read = rx.recv_timeout(std::time::Duration::from_secs(10));
     assert!(
-        matches!(read, Ok(Ok(0))),
-        "the daemon still holds a descriptor it inherited: {read:?}"
+        pipe_ready(&ours, 10_000),
+        "the daemon still holds an inherited writer"
     );
+    assert_eq!(ours.read(&mut [0]).unwrap(), 0);
 
     let pid = pidfile(dir.path()).unwrap();
     match cwd_of(&pid) {
         Some(cwd) => assert_eq!(cwd, std::path::Path::new("/"), "daemon cwd"),
         None => eprintln!("SKIPPED: cannot read the daemon's cwd here (no /proc, no lsof)"),
     }
+}
+
+fn pipe_ready(pipe: &impl AsRawFd, timeout_ms: i32) -> bool {
+    let mut probe = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: probe is writable and the borrowed pipe remains open for poll.
+    let ready = unsafe { libc::poll(&raw mut probe, 1, timeout_ms) };
+    assert!(
+        ready >= 0,
+        "poll failed: {}",
+        std::io::Error::last_os_error()
+    );
+    ready > 0
 }
 
 /// One command, start to finish, through `daemon`'s socket: an event
@@ -3895,17 +3906,10 @@ fn subscribe_receives_git_event_from_real_daemon() {
     );
     let sub_stdout = sub_child.0.stdout.take().unwrap();
 
-    // Spawn the stdout reader first so no event can slip through the
-    // window between firing the trigger and starting to read. It
-    // relays the first line the subscriber prints.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut reader = std::io::BufReader::new(sub_stdout);
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_ok() {
-            let _ = tx.send(line);
-        }
-    });
+    // Pipe data remains buffered until read. Poll it directly so a failed
+    // assertion cannot leave a reader thread behind.
+    let mut reader = std::io::BufReader::new(sub_stdout);
+    let mut line = Vec::new();
 
     // Drive the gitdir event until the subscriber relays it. A single
     // fixed 150 ms sleep before one touch raced the subscriber's
@@ -3917,19 +3921,25 @@ fn subscribe_receives_git_event_from_real_daemon() {
     let head_path = repo_path.join(".git").join("HEAD");
     let head_bytes = std::fs::read(&head_path).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let line = loop {
+    loop {
         std::fs::write(&head_path, &head_bytes).unwrap();
-        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-            Ok(line) => break line,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => assert!(
-                std::time::Instant::now() < deadline,
-                "expected EVENT line within timeout"
-            ),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                panic!("subscriber reader thread exited without an EVENT line")
+        if pipe_ready(reader.get_ref(), 200) {
+            let bytes = reader.fill_buf().unwrap();
+            assert!(!bytes.is_empty(), "subscriber closed before an EVENT line");
+            let end = bytes.iter().position(|&b| b == b'\n');
+            let count = end.map_or(bytes.len(), |i| i + 1);
+            line.extend_from_slice(&bytes[..count]);
+            reader.consume(count);
+            if end.is_some() {
+                break;
             }
         }
-    };
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected EVENT line within timeout"
+        );
+    }
+    let line = String::from_utf8(line).unwrap();
     assert!(
         line.starts_with("EVENT type=git"),
         "unexpected line: {line:?}"

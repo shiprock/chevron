@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use super::lifecycle::Cancellation;
 use super::proto::{self, Response};
 use crate::segments::git::RepoStatus;
 
@@ -31,23 +32,29 @@ pub(super) fn daemon_executable() -> io::Result<std::path::PathBuf> {
     }
 }
 
-pub(super) fn scanner(executable: PathBuf) -> impl Fn(&Path, &Path) -> Option<RepoStatus> {
+pub(super) fn scanner(
+    executable: PathBuf,
+) -> impl Fn(&Path, &Path, &Cancellation) -> Option<RepoStatus> {
     #[cfg(target_os = "macos")]
     let standby = standby::Standby::start(executable.clone(), Duration::from_secs(30));
-    move |workdir, git_dir| {
+    move |workdir, git_dir, cancel| {
         let mut command = Command::new(&executable);
         command.arg(COMMAND).arg(workdir).arg(git_dir);
         #[cfg(target_os = "macos")]
         if let Some(standby) = &standby {
-            return standby.scan(command, workdir, git_dir);
+            return standby.scan(command, workdir, git_dir, cancel);
         }
-        supervise(command, SCAN_TIMEOUT)
+        supervise(command, SCAN_TIMEOUT, cancel)
     }
 }
 
-pub(super) fn supervise(command: Command, timeout: Duration) -> Option<RepoStatus> {
+pub(super) fn supervise(
+    command: Command,
+    timeout: Duration,
+    cancel: &Cancellation,
+) -> Option<RepoStatus> {
     let deadline = Instant::now() + timeout;
-    Worker::spawn(command)?.finish(deadline)
+    Worker::spawn(command)?.finish(deadline, cancel)
 }
 
 struct Worker {
@@ -57,7 +64,11 @@ struct Worker {
 
 impl Worker {
     fn spawn(mut command: Command) -> Option<Self> {
-        let (socket, child_io) = UnixStream::pair().ok()?;
+        let (socket, child_io) = {
+            #[cfg(target_os = "macos")]
+            let _guard = crate::process::spawn_lock();
+            UnixStream::pair().ok()?
+        };
         command
             .stdin(OwnedFd::from(child_io.try_clone().ok()?))
             .stdout(OwnedFd::from(child_io))
@@ -67,10 +78,16 @@ impl Worker {
         Some(Self { child, socket })
     }
 
-    fn finish(mut self, deadline: Instant) -> Option<RepoStatus> {
-        let result = read_result(&self.socket, deadline)?;
+    fn finish(mut self, deadline: Instant, cancel: &Cancellation) -> Option<RepoStatus> {
+        // Cancellation interrupts the socket read. ChildGuard kills and
+        // reaps the scanner even if it never writes or closes its output.
+        let socket = cancel.attach(self.socket);
+        let result = read_result(&socket, deadline)?;
         // EOF can become visible just before the kernel reports child exit.
         while let Some(remaining) = remaining(deadline) {
+            if cancel.cancelled() {
+                return None;
+            }
             match self.child.try_wait().ok()? {
                 Some(status) => return status.success().then_some(result),
                 None => std::thread::sleep(remaining.min(Duration::from_millis(1))),
@@ -132,6 +149,7 @@ mod standby {
             cold: Command,
             workdir: &Path,
             git_dir: &Path,
+            cancel: &super::Cancellation,
         ) -> Option<RepoStatus> {
             let deadline = Instant::now() + SCAN_TIMEOUT;
             // Never wait for another supervisor, a spawn, or a reap under
@@ -144,7 +162,7 @@ mod standby {
             let worker = ready
                 .filter(|worker| dispatch(&worker.socket, workdir, git_dir, deadline))
                 .or_else(|| remaining(deadline).and_then(|_| Worker::spawn(cold)))?;
-            let status = worker.finish(deadline)?;
+            let status = worker.finish(deadline, cancel)?;
             if let Some(tx) = &self.refill {
                 let _ = tx.try_send(());
             }
@@ -265,7 +283,11 @@ mod standby {
                 Path::new("/b"),
                 end
             ));
-            assert!(worker.finish(end).is_none());
+            assert!(
+                worker
+                    .finish(end, &super::super::Cancellation::default())
+                    .is_none()
+            );
             // SAFETY: signal zero only tests for existence.
             assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));

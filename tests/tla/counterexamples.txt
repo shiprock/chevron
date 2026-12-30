@@ -130,5 +130,7 @@ WireProtocol MatchLog INVARIANT Correlated
 WireProtocol KeepBudget INVARIANT OriginalDeadline
 WorkerShutdown WakeListener PROPERTY ShutdownCompletes
 WorkerShutdown WakeWatcher PROPERTY ShutdownCompletes
+WorkerShutdown InterruptClients PROPERTY ShutdownCompletes
+WorkerShutdown CancelScans PROPERTY ShutdownCompletes
 WorkerShutdown ReleaseSubscribers PROPERTY ShutdownCompletes
 WorkerShutdown JoinBeforeRelease INVARIANT OwnersJoined

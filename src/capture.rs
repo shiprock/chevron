@@ -945,7 +945,13 @@ mod tests {
     fn input_the_child_does_not_read_cannot_stall_the_loop() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::mpsc;
+
+        if crate::process::run_isolated_test(
+            "capture::tests::input_the_child_does_not_read_cannot_stall_the_loop",
+            Duration::from_secs(10),
+        ) {
+            return;
+        }
 
         let (master, slave) = crate::pty::openpty_pair().unwrap();
         // The "terminal": two megabytes of pasted lines, fed as fast as
@@ -953,40 +959,37 @@ mod tests {
         // the line discipline drops when its queue is full; complete
         // lines it keeps, and makes the writer wait.
         let (paste_r, mut paste_w) = std::io::pipe().unwrap();
-        std::thread::spawn(move || {
-            let _ = paste_w.write_all(&b"a line of a pasted block\r".repeat(80_000));
-        });
-        // The "command": busy for a while, never reading; then it says
-        // so and exits.
-        let exited = Arc::new(AtomicBool::new(false));
-        let command_exited = Arc::clone(&exited);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            let _ = File::from(slave).write_all(b"done\n");
-            command_exited.store(true, Ordering::SeqCst);
-        });
-
-        let (winch_r, _winch_w) = crate::pty::pipe_cloexec_nonblocking().unwrap();
         let output = tempfile::NamedTempFile::new().unwrap();
-        let file = output.reopen().unwrap();
-        let terminal = File::options().write(true).open("/dev/null").unwrap();
-        let (finished_tx, finished_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = pty_io_loop(
-                master.as_fd(),
-                Some(paste_r.as_fd()),
-                winch_r.as_fd(),
-                terminal.as_fd(),
-                file,
-                u64::MAX,
-                || Ok(exited.load(Ordering::SeqCst)),
-            );
-            let _ = finished_tx.send(result.map(|_| ()).map_err(|e| e.to_string()));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = paste_w.write_all(&b"a line of a pasted block\r".repeat(80_000));
+            });
+            // The "command": busy for a while, never reading; then it says
+            // so and exits.
+            let exited = Arc::new(AtomicBool::new(false));
+            let command_exited = Arc::clone(&exited);
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = File::from(slave).write_all(b"done\n");
+                command_exited.store(true, Ordering::SeqCst);
+            });
+
+            let (winch_r, _winch_w) = crate::pty::pipe_cloexec_nonblocking().unwrap();
+            let file = output.reopen().unwrap();
+            let terminal = File::options().write(true).open("/dev/null").unwrap();
+            scope.spawn(move || {
+                pty_io_loop(
+                    master.as_fd(),
+                    Some(paste_r.as_fd()),
+                    winch_r.as_fd(),
+                    terminal.as_fd(),
+                    file,
+                    u64::MAX,
+                    || Ok(exited.load(Ordering::SeqCst)),
+                )
+                .expect("PTY loop failed during the paste");
+            });
         });
-        let result = finished_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the loop stalled on input the command never read");
-        assert_eq!(result, Ok(()));
         let captured = std::fs::read(output.path()).unwrap();
         assert!(
             captured.windows(4).any(|w| w == b"done"),

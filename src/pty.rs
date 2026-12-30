@@ -52,6 +52,8 @@ pub(crate) const STDOUT: BorrowedFd<'static> =
     reason = "the one place a PTY is allocated; both ends leave as OwnedFd"
 )]
 pub(crate) fn openpty_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(target_os = "macos")]
+    let _guard = crate::process::spawn_lock();
     let mut master: libc::c_int = 0;
     let mut slave: libc::c_int = 0;
     // SAFETY: openpty writes the two fds and returns 0 on success.
@@ -165,6 +167,8 @@ impl Drop for TermiosGuard<'_> {
     reason = "the one place this pipe is created; both ends leave as OwnedFd"
 )]
 pub(crate) fn pipe_cloexec_nonblocking() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(target_os = "macos")]
+    let _guard = crate::process::spawn_lock();
     let mut fds: [libc::c_int; 2] = [0, 0];
     // pipe2 with O_CLOEXEC + O_NONBLOCK in one syscall avoids a TOCTOU
     // window where a fork could leak the fd. Available on Linux; on
@@ -174,27 +178,23 @@ pub(crate) fn pipe_cloexec_nonblocking() -> std::io::Result<(OwnedFd, OwnedFd)> 
     // returns 0 on success / -1 with errno.
     let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
     #[cfg(not(target_os = "linux"))]
-    // SAFETY: pipe writes two fds and returns 0 on success; fcntl
-    // with F_GETFD/F_SETFD/F_GETFL/F_SETFL on a valid fd is safe.
-    let rc = unsafe {
-        let r = libc::pipe(fds.as_mut_ptr());
-        if r == 0 {
-            for fd in &fds {
-                let flags = libc::fcntl(*fd, libc::F_GETFD);
-                libc::fcntl(*fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-                let sflags = libc::fcntl(*fd, libc::F_GETFL);
-                libc::fcntl(*fd, libc::F_SETFL, sflags | libc::O_NONBLOCK);
-            }
-        }
-        r
-    };
+    // SAFETY: pipe writes two descriptors into the array.
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: pipe2 succeeded → both fds are valid open file descriptors.
+    // SAFETY: pipe creation succeeded → both fds are valid open file descriptors.
     let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     // SAFETY: same.
     let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    #[cfg(not(target_os = "linux"))]
+    for fd in [&r, &w] {
+        // SAFETY: the descriptors are owned and still open.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        set_nonblocking(std::os::fd::AsFd::as_fd(fd))?;
+    }
     Ok((r, w))
 }
 

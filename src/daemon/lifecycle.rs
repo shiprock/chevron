@@ -105,7 +105,97 @@ mod proofs {
     }
 }
 
-/// A finite job or process-lifetime service. Document the exit condition at
+/// Register wakeups as a job acquires its socket or subscription. Taking
+/// the list and registering a wakeup are serialized so neither can miss
+/// the other. Run callbacks outside the lock.
+pub(super) struct Cancellation(Mutex<Option<Vec<Stop>>>);
+
+impl Default for Cancellation {
+    fn default() -> Self {
+        Self(Mutex::new(Some(Vec::new())))
+    }
+}
+
+impl Cancellation {
+    pub(super) fn on_cancel(&self, wake: impl FnOnce() + Send + Sync + 'static) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(actions) = state.as_mut() {
+            actions.push(Box::new(wake));
+        } else {
+            drop(state);
+            wake();
+        }
+    }
+
+    pub(super) fn attach(&self, stream: UnixStream) -> Arc<UnixStream> {
+        let stream = Arc::new(stream);
+        // A completed job must close its socket even before its handle is reaped.
+        let socket = Arc::downgrade(&stream);
+        self.on_cancel(move || {
+            if let Some(socket) = socket.upgrade() {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        stream
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+    }
+
+    pub(super) fn cancel(&self) {
+        let actions = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(actions) = actions {
+            for wake in actions {
+                wake();
+            }
+        }
+    }
+}
+
+/// A listener or actor owns its concurrent jobs. Reap completed handles on
+/// admission and interrupt every outstanding socket before joining any job.
+#[derive(Default)]
+pub(super) struct Jobs(Vec<(Arc<Cancellation>, std::thread::JoinHandle<()>)>);
+
+impl Jobs {
+    pub(super) fn spawn(
+        &mut self,
+        name: &'static str,
+        run: impl FnOnce(&Cancellation) + Send + 'static,
+    ) -> io::Result<()> {
+        let mut index = 0;
+        while index < self.0.len() {
+            if self.0[index].1.is_finished() {
+                let (_, handle) = self.0.swap_remove(index);
+                let _ = handle.join();
+            } else {
+                index += 1;
+            }
+        }
+        let cancel = Arc::new(Cancellation::default());
+        let token = Arc::clone(&cancel);
+        let handle = spawn_named(name, move || run(&token))?;
+        self.0.push((cancel, handle));
+        Ok(())
+    }
+}
+
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        for (cancel, _) in &self.0 {
+            cancel.cancel();
+        }
+        for (_, handle) in self.0.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// A process-lifetime service. Document the exit condition at
 /// each call site so a new long-lived worker cannot silently lose its owner.
 pub(super) fn spawn_detached(
     name: &'static str,
@@ -451,16 +541,15 @@ pub fn serve() -> io::Result<()> {
         retention,
     )?;
 
+    let mut startup = Jobs::default();
     if let Some(cwd) = std::env::var_os(super::INITIAL_CWD_ENV)
         .map(std::path::PathBuf::from)
         .filter(|cwd| cwd.is_absolute())
     {
         let tx = state_tx.clone();
-        let _ = spawn_detached(
-            "chevrond-initial-git",
-            "one initial worktree lookup, with no receive loop",
-            move || listener::warm_worktree(&cwd, &tx),
-        );
+        let _ = startup.spawn("chevrond-initial-git", move |_| {
+            listener::warm_worktree(&cwd, &tx);
+        });
     }
 
     listener::serve_loop(&unix_listener, &state_tx, &hooks);
@@ -474,6 +563,7 @@ pub fn serve() -> io::Result<()> {
     hooks.intake.close();
     // Spool ingestion can still need the actor to acknowledge a write.
     drop(watchdog);
+    drop(startup);
     let _ = state_join.join();
     claim.release();
     Ok(())
@@ -709,6 +799,18 @@ fn write_pidfile(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn cancellation_wakes_early_and_late_registrations_once() {
+        let cancel = Cancellation::default();
+        let (send, received) = std::sync::mpsc::channel();
+        let early = send.clone();
+        cancel.on_cancel(move || early.send(1).unwrap());
+        cancel.cancel();
+        cancel.on_cancel(move || send.send(2).unwrap());
+        cancel.cancel();
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), [1, 2]);
+    }
 
     #[test]
     fn flock_excludes_second_locker() {

@@ -198,26 +198,29 @@ original CLI or SIGTERM for the first upgrade.
 ### Worker shutdown
 
 `WorkerShutdown.tla` checks ordinary daemon shutdown and an embedded
-restart. The daemon stops accepting connections, joins the watchdog while
-the actor can still acknowledge spool writes, then joins the actor and its
-worktree watcher. During a restart the fixture joins the actor first and
-keeps the old listener bound until its replacement is ready. A private
-pipe wakes the old listener even after the socket path changes.
+restart. The daemon stops accepting connections, interrupts client sockets,
+and unsubscribes relays to wake their mailboxes before joining the handlers.
+It joins the watchdog while the actor can still acknowledge spool writes,
+then drains the initial lookup and stops the actor. During an embedded
+restart the fixture joins the actor first and keeps the old listener bound
+until its replacement is ready. A private pipe wakes the old listener even
+after the socket path changes.
 
-TLC checks that owned workers finish before the owner releases its
-resources and that shutdown eventually completes. A subscription relay
-needs its sender to close. The actor must be able to exit without waiting
-for the relay. A pending Git scan can finish independently. The model
-assumes fair scheduling and eventual completion of finite I/O and scans.
-Negative controls omit either wakeup, make the actor wait for the relay
-before dropping its sender, or release resources before joining.
+TLC checks that the owner waits for its workers before releasing resources.
+An ordinary scan can finish at any time. For a blocked scan the model
+disables the timeout so shutdown must interrupt the scanner socket and reap
+the child before the supervisor exits. The model assumes fair scheduling
+and eventual completion of filesystem operations and child reaping.
+Negative controls omit the listener or watcher wakeup, leave an idle client
+or subscriber blocked, leave a scan running, or release resources early.
 
 Kani checks the shared stop-and-join operation on both explicit join and
 drop. The isolated `embedded_daemon_releases_workers` test counts threads
-created through the daemon spawn helper and checks for subscriber EOF
+created through the daemon spawn helper and checks for idle client and subscriber EOF
 after socket removal. It excludes library-internal and unrelated process
 threads. `actor_shutdown_does_not_wait_for_a_pending_refresh` holds a
-refresh at completion while the actor joins.
+refresh at completion while the actor joins. `shutdown_reaps_a_blocked_scanner_before_returning`
+checks the child PID immediately after shutdown.
 
 ## Command history
 

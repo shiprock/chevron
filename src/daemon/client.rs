@@ -842,27 +842,10 @@ mod tests {
     #[test]
     fn embedded_daemon_releases_workers() {
         use crate::daemon::lifecycle::registry::names;
-        // An isolated test process keeps parallel tests out of the registry
-        // and bounds the whole exercise even if a join never returns.
-        const CHILD: &str = "CHEVRON_WORKER_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--exact",
-                    "daemon::client::tests::embedded_daemon_releases_workers",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1");
-            let result =
-                crate::process::output(&mut command, Duration::from_secs(20), 64 * 1024).unwrap();
-            assert!(
-                result.status.success()
-                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "{} {}",
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
-            );
+        if crate::process::run_isolated_test(
+            "daemon::client::tests::embedded_daemon_releases_workers",
+            Duration::from_secs(20),
+        ) {
             return;
         }
         assert!(names().is_empty());
@@ -873,11 +856,21 @@ mod tests {
             client
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
+            let mut idle = UnixStream::connect(paths::socket_path()).unwrap();
+            drop(handshake(&idle, TEST_TIMEOUT, None).unwrap());
+            idle.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let active = names();
+            assert!(
+                active
+                    .iter()
+                    .filter(|&&name| name == "chevrond-conn")
+                    .count()
+                    >= 2,
+                "{active:?}"
+            );
             for worker in [
                 "chevrond-listener",
                 "chevrond-state",
-                "chevrond-conn",
                 "chevrond-worktree-watches",
             ] {
                 assert!(active.contains(&worker), "missing {worker} in {active:?}");
@@ -885,16 +878,13 @@ mod tests {
             // A replaced socket path cannot be used to wake the old listener.
             std::fs::remove_file(daemon.dir.path().join("chevrond.sock")).unwrap();
             drop(daemon);
+            let remaining = names();
+            assert!(
+                remaining.is_empty(),
+                "workers survived teardown: {remaining:?}"
+            );
+            assert_eq!(std::io::Read::read(&mut idle, &mut [0]).unwrap(), 0);
             assert_eq!(std::io::Read::read(&mut client, &mut [0]).unwrap(), 0);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !names().is_empty() {
-                assert!(
-                    Instant::now() < deadline,
-                    "surviving workers: {:?}",
-                    names()
-                );
-                std::thread::yield_now();
-            }
         }
     }
 

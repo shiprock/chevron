@@ -26,9 +26,13 @@ impl Workers {
         if let Some(scan) = scan {
             state.scan = scan;
         }
-        state.after_scan = Some(std::sync::Arc::new(move |workdir| {
+        state.after_scan = Some(std::sync::Arc::new(move |workdir, cancel| {
             if pause_worktrees.contains(workdir) {
                 let (release, wait) = mpsc::channel();
+                let resume = release.clone();
+                cancel.on_cancel(move || {
+                    let _ = resume.send(());
+                });
                 if paused_tx
                     .send(PausedScan {
                         workdir: workdir.to_path_buf(),
@@ -101,8 +105,9 @@ fn actor_shutdown_does_not_wait_for_a_pending_refresh() {
         });
         let stopped = wait.recv_timeout(TEST_WAIT);
         // Release the scan even on timeout so a regression can report failure.
-        scan.release.send(()).unwrap();
+        let released = scan.release.send(());
         stopped.expect("actor waited for a pending refresh");
+        assert!(released.is_err(), "paused refresh outlived its actor");
     });
 }
 
@@ -258,7 +263,10 @@ fn pending_fallback_cannot_outlive_an_observed_checkout() {
     )
     .unwrap();
     // A failed scan immediately releases a waiting listener to its fallback.
-    let workers = Workers::with_scan(HashSet::from([root.clone()]), Some(Arc::new(|_, _| None)));
+    let workers = Workers::with_scan(
+        HashSet::from([root.clone()]),
+        Some(Arc::new(|_, _, _| None)),
+    );
     assert!(matches!(
         handle_status(&root, &workers.tx),
         Response::Status(Some(_))
@@ -560,6 +568,51 @@ fn saturated_workers_fall_back_then_resume_fifo_without_overwriting_newer_status
 }
 
 #[test]
+fn shutdown_reaps_a_blocked_scanner_before_returning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, _repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let workers = Workers::with_scan(
+        HashSet::new(),
+        Some(Arc::new(|workdir, _, cancel| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", r#"echo "$$" > "$1"; exec sleep 30"#, "scanner"])
+                .arg(workdir.join("scanner.pid"));
+            git_scan::supervise(command, Duration::from_secs(5), cancel)
+        })),
+    );
+    warm_worktree(&root, &workers.tx);
+    let deadline = Instant::now() + TEST_WAIT;
+    let pid = loop {
+        if let Some(pid) = std::fs::read_to_string(root.join("scanner.pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "scanner never started");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let start = Instant::now();
+    workers.actor.join().unwrap();
+    let elapsed = start.elapsed();
+    // SAFETY: signal zero only checks the fixture child's existence.
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "scanner outlived its owner"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "shutdown waited for scan timeout: {elapsed:?}"
+    );
+}
+
+#[test]
 fn timed_out_processes_are_reaped_and_queued_scan_recovers_without_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -570,7 +623,7 @@ fn timed_out_processes_are_reaped_and_queued_scan_recovers_without_restart() {
     let scan_blockers = blockers.clone();
     let workers = Workers::with_scan(
         HashSet::new(),
-        Some(Arc::new(move |workdir, git_dir| {
+        Some(Arc::new(move |workdir, git_dir, cancel| {
             if !scan_blockers.contains(workdir) {
                 return git_scan::compute(workdir, git_dir);
             }
@@ -590,7 +643,7 @@ fn timed_out_processes_are_reaped_and_queued_scan_recovers_without_restart() {
                 .arg(crate::daemon::proto::encode_response(&status));
             // The deadline includes process startup. Leave a loaded build
             // time to run the shell before the timeout kills it.
-            git_scan::supervise(command, Duration::from_secs(2))
+            git_scan::supervise(command, Duration::from_secs(2), cancel)
         })),
     );
     for blocked in &blockers {
