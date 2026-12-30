@@ -434,15 +434,18 @@ mod tests {
         input.push(writer.as_fd(), reply);
 
         let mut received = Vec::new();
-        while !input.is_empty() {
+        // Keep our writer open through the final drain. A concurrent fork
+        // can hold another copy until exec, so immediate EOF is unreliable.
+        loop {
             let err = reader.read_to_end(&mut received).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::WouldBlock);
+            if input.is_empty() {
+                break;
+            }
             let before = input.0.len();
             input.flush(writer.as_fd());
             assert!(input.0.len() < before);
         }
-        drop(writer);
-        reader.read_to_end(&mut received).unwrap();
         assert_eq!(&received[filled..], [typed.as_slice(), reply].concat());
     }
 
