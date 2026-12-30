@@ -183,12 +183,12 @@ fn run_pty(
 
     // 3. Set up the SIGWINCH self-pipe and route the handler into it
     //    until this function returns, on any path.
-    let winch = WinchRegistration::install()?;
+    let stdin_is_tty = is_tty(STDIN);
+    let winch = stdin_is_tty.then(WinchRegistration::install).transpose()?;
 
     // 4. Save current termios; put real stdin into raw mode so the
     //    child sees keystrokes byte-by-byte. The guard restores on
     //    drop, including on panic/unwind.
-    let stdin_is_tty = is_tty(STDIN);
     let _termios_guard = if stdin_is_tty {
         Some(TermiosGuard::install_raw_mode(STDIN)?)
     } else {
@@ -231,7 +231,7 @@ fn run_pty(
     let (bytes_written, truncated) = pty_io_loop(
         master.as_fd(),
         stdin_is_tty.then_some(STDIN),
-        winch.as_fd(),
+        winch.as_ref().map(AsFd::as_fd),
         STDOUT,
         output_file,
         max_bytes,
@@ -296,7 +296,7 @@ impl CaptureProgress {
 fn pty_io_loop(
     master: BorrowedFd<'_>,
     stdin: Option<BorrowedFd<'_>>,
-    winch: BorrowedFd<'_>,
+    winch: Option<BorrowedFd<'_>>,
     terminal: BorrowedFd<'_>,
     mut output_file: File,
     max_bytes: u64,
@@ -323,7 +323,7 @@ fn pty_io_loop(
             revents: 0,
         },
         libc::pollfd {
-            fd: winch.as_raw_fd(),
+            fd: winch.map_or(-1, |fd| fd.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -361,7 +361,9 @@ fn pty_io_loop(
         }
 
         // Drain the SIGWINCH self-pipe and propagate the new size.
-        if fds[2].revents & libc::POLLIN != 0 {
+        if let Some(winch) = winch
+            && fds[2].revents & libc::POLLIN != 0
+        {
             let mut drain = [0u8; 16];
             // SAFETY: drain is a stack buffer of length 16; reading
             // up to 16 bytes from a valid fd is well-defined.
@@ -943,14 +945,13 @@ mod tests {
                 command_exited.store(true, Ordering::SeqCst);
             });
 
-            let (winch_r, _winch_w) = crate::pty::pipe_cloexec_nonblocking().unwrap();
             let file = output.reopen().unwrap();
             let terminal = File::options().write(true).open("/dev/null").unwrap();
             scope.spawn(move || {
                 pty_io_loop(
                     master.as_fd(),
                     Some(paste_r.as_fd()),
-                    winch_r.as_fd(),
+                    None,
                     terminal.as_fd(),
                     file,
                     u64::MAX,
@@ -977,13 +978,12 @@ mod tests {
             let (master, mut peer) = buffered_capture_socket_pair();
             peer.write_all(&expected).unwrap();
             drop(peer);
-            let (winch_r, _winch_w) = crate::pty::pipe_cloexec_nonblocking().unwrap();
             let output = tempfile::NamedTempFile::new().unwrap();
             let terminal = tempfile::NamedTempFile::new().unwrap();
             let (written, truncated) = pty_io_loop(
                 master.as_fd(),
                 None,
-                winch_r.as_fd(),
+                None,
                 terminal.as_file().as_fd(),
                 output.reopen().unwrap(),
                 cap,
@@ -1020,7 +1020,6 @@ mod tests {
         paste_w.write_all(&[1; 64]).unwrap();
         drop(paste_w);
 
-        let (winch_r, _winch_w) = crate::pty::pipe_cloexec_nonblocking().unwrap();
         let output = tempfile::NamedTempFile::new().unwrap();
         let file = output.reopen().unwrap();
         let terminal = tempfile::NamedTempFile::new().unwrap();
@@ -1036,7 +1035,7 @@ mod tests {
             let result = pty_io_loop(
                 master.as_fd(),
                 Some(paste_r.as_fd()),
-                winch_r.as_fd(),
+                None,
                 screen.as_fd(),
                 file,
                 cap_bytes,

@@ -574,9 +574,10 @@ Dropping the reply or leaving the relay removes the mailbox and watch.
 Refresh workers report completion on drop after child cleanup, including
 a failed result on panic.
 
-Capture and host share an exclusive resize guard. It owns the self-pipe
-and restores the previous SIGWINCH handler on exit. A second overlapping
-PTY session in the same process fails while this guard is held.
+Capture and host with terminal input share an exclusive resize guard. It
+owns the self-pipe and restores the previous SIGWINCH handler on exit. A
+second interactive session in the same process fails while this guard is
+held. Piped and file input need no resize registration.
 
 The daemon sends typed Git work to its own executable through the scanner
 socket. Discovery returns raw path bytes, a metadata stamp and branch data.

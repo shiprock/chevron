@@ -119,7 +119,7 @@ fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> 
 
     // 3. SIGWINCH self-pipe + handler so resizes propagate to the master.
     //    The registration disarms the handler when this function returns.
-    let winch = WinchRegistration::install()?;
+    let winch = stdin_is_tty.then(WinchRegistration::install).transpose()?;
 
     // 4. Real stdin → raw mode. The guard restores cooked mode on drop.
     //    Only when stdin is a TTY (under a pipe it stays cooked).
@@ -175,7 +175,13 @@ fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> 
     };
 
     // 7. Pump until the child exits.
-    host_io_loop(master.as_fd(), winch.as_fd(), status, compose, &host)?;
+    host_io_loop(
+        master.as_fd(),
+        winch.as_ref().map(AsFd::as_fd),
+        status,
+        compose,
+        &host,
+    )?;
 
     // 8. Reap the child.
     let status_code = child.wait()?;
@@ -204,7 +210,7 @@ fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> 
 )]
 fn host_io_loop(
     master: BorrowedFd<'_>,
-    winch: BorrowedFd<'_>,
+    winch: Option<BorrowedFd<'_>>,
     status: bool,
     compose: bool,
     host: &str,
@@ -265,7 +271,7 @@ fn host_io_loop(
             revents: 0,
         },
         libc::pollfd {
-            fd: winch.as_raw_fd(),
+            fd: winch.map_or(-1, |fd| fd.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -291,7 +297,9 @@ fn host_io_loop(
         }
 
         // SIGWINCH: drain the pipe, re-query the real terminal, propagate.
-        if fds[2].revents & libc::POLLIN != 0 {
+        if let Some(winch) = winch
+            && fds[2].revents & libc::POLLIN != 0
+        {
             let mut drain = [0u8; 16];
             // SAFETY: reading up to 16 bytes from a valid fd into a stack buf.
             unsafe {
@@ -1483,8 +1491,16 @@ mod tests {
 
     #[test]
     fn status_flag_does_not_change_exit_code() {
-        // --status is inert without a TTY (the test runner's stdin is a
-        // pipe), so the command still runs and its code still mirrors.
+        if crate::process::run_isolated_test(
+            "host::tests::status_flag_does_not_change_exit_code",
+            Duration::from_secs(5),
+        ) {
+            return;
+        }
+        // The isolated host has no input terminal. Even with --status,
+        // it must leave an existing resize registration alone.
+        assert!(!is_tty(STDIN));
+        let _owner = WinchRegistration::install().unwrap();
         let code = run(&[
             "--status".to_string(),
             "--".to_string(),
