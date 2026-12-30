@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use notify::{RecursiveMode, Watcher};
@@ -580,6 +580,10 @@ pub enum StateMsg {
     /// The backend reported omitted paths, so all metadata may be stale.
     FsRescan,
     WorktreeChanged(PathBuf),
+    /// Drain the native Git metadata batch.
+    MetadataReady,
+    /// Drain the worktree roots with edits.
+    WorktreesReady,
     /// Resolution can finish after a new subscriber has joined.
     CommandReady {
         payload: EventPayload,
@@ -1896,6 +1900,26 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
                 state.invalidate_for_event_paths(&paths);
             }
             StateMsg::FsRescan => state.invalidate_watches(),
+            StateMsg::MetadataReady => {
+                if let Some(watcher) = &state.watcher {
+                    match watcher.changes.take() {
+                        Some(paths) => state.invalidate_for_event_paths(&paths),
+                        None => state.invalidate_watches(),
+                    }
+                }
+            }
+            StateMsg::WorktreesReady => {
+                if let Some(watches) = &state.worktree_watches {
+                    let roots = watches
+                        .changes
+                        .take()
+                        .unwrap_or_else(|| state.watches.keys().cloned().collect());
+                    let now = Instant::now();
+                    for root in roots {
+                        state.worktree_edited(root, now);
+                    }
+                }
+            }
             StateMsg::WorktreeChanged(workdir) => {
                 state.worktree_edited(workdir, Instant::now());
             }
@@ -1920,7 +1944,7 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
     }
 }
 
-pub(super) fn is_fs_change(event: &notify::Event) -> bool {
+fn is_fs_change(event: &notify::Event) -> bool {
     use notify::event::{AccessKind, AccessMode};
     // Linux reports opens while libgit2 reads the index and refs. Treating
     // those reads as changes makes every prompt render schedule another one.
@@ -1934,17 +1958,65 @@ pub(super) fn is_fs_change(event: &notify::Event) -> bool {
     )
 }
 
-fn forward_fs_event(tx: &Sender<StateMsg>, event: notify::Event) {
-    if event.need_rescan() {
-        let _ = tx.send(StateMsg::FsRescan);
-    } else if is_fs_change(&event) {
-        let _ = tx.send(StateMsg::FsEvent(event.paths));
+// One wake per nonempty batch. None means the backend or our own limit
+// lost detail, so the consumer must invalidate the whole watched scope.
+// Take the batch before doing any filesystem work so concurrent writes
+// start a fresh batch and cannot lose their wake.
+const MAX_PENDING_PATHS: usize = 256;
+
+pub(super) struct PendingPaths(Mutex<Option<HashSet<PathBuf>>>);
+
+impl Default for PendingPaths {
+    fn default() -> Self {
+        Self(Mutex::new(Some(HashSet::new())))
+    }
+}
+
+impl PendingPaths {
+    pub(super) fn record(&self, paths: impl IntoIterator<Item = PathBuf>) -> bool {
+        let mut batch = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(pending) = batch.as_mut() else {
+            return false;
+        };
+        let empty = pending.is_empty();
+        for path in paths {
+            pending.insert(path);
+            if pending.len() > MAX_PENDING_PATHS {
+                *batch = None;
+                return empty;
+            }
+        }
+        empty && !pending.is_empty()
+    }
+
+    pub(super) fn event(&self, event: notify::Event) -> bool {
+        if event.need_rescan() {
+            let mut batch = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            batch.take().is_some_and(|paths| paths.is_empty())
+        } else {
+            is_fs_change(&event) && self.record(event.paths)
+        }
+    }
+
+    pub(super) fn take(&self) -> Option<Vec<PathBuf>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(HashSet::new())
+            .map(|paths| paths.into_iter().collect())
+    }
+}
+
+fn forward_fs_event(tx: &Sender<StateMsg>, changes: &PendingPaths, event: notify::Event) {
+    if changes.event(event) {
+        let _ = tx.send(StateMsg::MetadataReady);
     }
 }
 
 // The worker reconciles the latest desired set. No filesystem call
 // runs with the shared lock held, and at most one wakeup can be pending.
 struct MetadataWatches {
+    changes: Arc<PendingPaths>,
     desired: Arc<RwLock<HashSet<PathBuf>>>,
     wake: SyncSender<()>,
     _worker: Worker,
@@ -1957,6 +2029,9 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
     let pending = Arc::clone(&desired);
     let (wake, rx) = mpsc::sync_channel(1);
     let state = tx.clone();
+    let changes = Arc::new(PendingPaths::default());
+    let registered = changes.clone();
+    let incoming = changes.clone();
     let events = tx.clone();
     #[cfg(test)]
     let installed = Arc::new(RwLock::new(HashSet::new()));
@@ -1975,7 +2050,7 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
             let Ok(mut watcher) =
                 notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                     if let Ok(event) = res {
-                        forward_fs_event(&events, event);
+                        forward_fs_event(&events, &incoming, event);
                     }
                 })
             else {
@@ -1999,7 +2074,9 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
                         && watcher.watch(&path, RecursiveMode::Recursive).is_ok()
                     {
                         // Cover the interval between logical and native registration.
-                        let _ = state.send(StateMsg::FsEvent(vec![path.clone()]));
+                        if registered.record([path.clone()]) {
+                            let _ = state.send(StateMsg::MetadataReady);
+                        }
                         active.insert(path);
                     }
                 }
@@ -2012,6 +2089,7 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
     )
     .ok()?;
     Some(MetadataWatches {
+        changes,
         desired,
         wake,
         _worker: worker,
@@ -4353,11 +4431,73 @@ mod tests {
     }
 
     #[test]
+    fn filesystem_burst_behind_slow_actor() {
+        // Deliberately leave the actor stopped until a burst, a history
+        // write and shutdown have all entered the same FIFO.
+        let (tx, rx) = mpsc::channel();
+        let watcher = make_watcher(&tx).unwrap();
+        for i in 0..100_000 {
+            let path = PathBuf::from(format!("/repo-{}/.git/objects/{i}", i % 8));
+            forward_fs_event(
+                &tx,
+                &watcher.changes,
+                notify::Event::new(notify::EventKind::Any).add_path(path),
+            );
+        }
+        let ready = rx.try_recv().unwrap();
+        assert!(matches!(ready, StateMsg::MetadataReady));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // The paths that overflowed don't even mention this repo. Omitted
+        // details must revoke every watched metadata snapshot.
+        let mut state = State::new(Some(watcher), open_memory_db().unwrap());
+        let root = PathBuf::from("/other");
+        let git_dir = root.join(".git");
+        assert!(state.insert(&root, &git_dir, fixture("main"), Instant::now()));
+        assert!(state.get(&root, &git_dir, test_ttl()).is_some());
+        let (reply, result) = mpsc::channel();
+        tx.send(ready).unwrap();
+        tx.send(StateMsg::Get {
+            workdir: root,
+            git_dir,
+            stamp: MetadataStamp::default(),
+            reply,
+        })
+        .unwrap();
+        let (committed, receipt) = mpsc::channel();
+        tx.send(StateMsg::Lifecycle {
+            event: LifecycleEvent::Start(fixture_cmd_start("burst")),
+            committed: Some(committed),
+        })
+        .unwrap();
+        tx.send(StateMsg::Shutdown).unwrap();
+        run_inner(rx, test_ttl(), state);
+        assert_eq!(receipt.try_recv().unwrap(), HistoryWrite::Committed);
+        assert!(result.try_recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_deduplicates_rearms_and_preserves_rescan() {
+        use notify::{Event, EventKind, event::Flag};
+        let changes = PendingPaths::default();
+        let path = PathBuf::from("/repo/.git/HEAD");
+        assert!(changes.record(std::iter::repeat_n(path.clone(), MAX_PENDING_PATHS + 1)));
+        assert_eq!(changes.take(), Some(vec![path.clone()]));
+        assert!(changes.record((0..MAX_PENDING_PATHS).map(|i| PathBuf::from(i.to_string()))));
+        assert!(!changes.event(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+        assert!(!changes.record([path.clone()]));
+        assert_eq!(changes.take(), None);
+        assert!(changes.record([path.clone()]));
+        assert_eq!(changes.take(), Some(vec![path]));
+    }
+
+    #[test]
     fn watcher_reads_do_not_invalidate_but_writes_still_do() {
         use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
         use notify::{Event, EventKind};
         let (tx, rx) = mpsc::channel();
         let path = PathBuf::from("/repo/.git/HEAD");
+        let changes = PendingPaths::default();
         for kind in [
             AccessKind::Open(AccessMode::Any),
             AccessKind::Open(AccessMode::Read),
@@ -4367,6 +4507,7 @@ mod tests {
         ] {
             forward_fs_event(
                 &tx,
+                &changes,
                 Event::new(EventKind::Access(kind)).add_path(path.clone()),
             );
             assert!(
@@ -4380,9 +4521,10 @@ mod tests {
             EventKind::Create(notify::event::CreateKind::Any),
             EventKind::Remove(notify::event::RemoveKind::Any),
         ] {
-            forward_fs_event(&tx, Event::new(kind).add_path(path.clone()));
+            forward_fs_event(&tx, &changes, Event::new(kind).add_path(path.clone()));
             assert!(
-                matches!(rx.try_recv(), Ok(StateMsg::FsEvent(paths)) if paths == vec![path.clone()])
+                matches!(rx.try_recv(), Ok(StateMsg::MetadataReady))
+                    && changes.take() == Some(vec![path.clone()])
             );
         }
     }
@@ -4654,11 +4796,13 @@ mod tests {
             &reply,
             tx,
         );
-        let attached = || {
-            matches!(notices.recv_timeout(Duration::from_secs(5)),
-            Ok(StateMsg::WorktreeChanged(ref path)) if path == &root)
+        let attached = |state: &State| {
+            matches!(
+                notices.recv_timeout(Duration::from_secs(5)),
+                Ok(StateMsg::WorktreesReady)
+            ) && state.worktree_watches.as_ref().unwrap().changes.take() == Some(vec![root.clone()])
         };
-        assert!(attached());
+        assert!(attached(&state));
         drop(listener);
         let StateMsg::Unsubscribe(id) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
             panic!("expected release")
@@ -4675,7 +4819,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .add(id + 1, root.clone());
-        assert!(attached());
+        assert!(attached(&state));
     }
 
     #[test]
@@ -4992,7 +5136,8 @@ mod tests {
         // A second registration is a FIFO barrier for the first discovery.
         watches.add(2, control.clone());
         let wait = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(wait(), StateMsg::WorktreeChanged(path) if path == control));
+        assert!(matches!(wait(), StateMsg::WorktreesReady));
+        assert_eq!(watches.changes.take(), Some(vec![control]));
         let repo = crate::segments::testutil::init_repo(&root);
         let mut state = State::new(None, open_memory_db().unwrap());
         state.worktree_watches = Some(watches);
@@ -5016,7 +5161,16 @@ mod tests {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("worktree registration after git init");
-            if matches!(event, StateMsg::WorktreeChanged(path) if path == root) {
+            if matches!(event, StateMsg::WorktreesReady)
+                && state
+                    .worktree_watches
+                    .as_ref()
+                    .unwrap()
+                    .changes
+                    .take()
+                    .unwrap()
+                    .contains(&root)
+            {
                 break;
             }
         }

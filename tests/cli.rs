@@ -2825,6 +2825,199 @@ fn history_and_spool_in_the_runtime_directory_move_to_the_state_directory() {
     assert!(legacy.exists(), "the original database must be left alone");
 }
 
+#[cfg(all(feature = "daemon", any(target_os = "linux", target_os = "macos")))]
+mod daemon_resources {
+    use super::{TempDir, init_repo, wait_until};
+    use chevron::daemon::{
+        listener,
+        proto::{self, Request, Response, SubscribeSpec},
+        state,
+    };
+    use predicates::prelude::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "linux")]
+    fn sample() -> (usize, u64, u64) {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        (
+            std::fs::read_dir("/proc/self/fd").unwrap().count(),
+            field("Threads:"),
+            field("VmRSS:") * 1024,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sample() -> (usize, u64, u64) {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let size = i32::try_from(size_of::<libc::proc_taskinfo>()).unwrap();
+        // SAFETY: PROC_PIDTASKINFO fills one proc_taskinfo for this process.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        assert_eq!(read, size);
+        // SAFETY: the kernel returned the complete structure.
+        let info = unsafe { info.assume_init() };
+        (
+            std::fs::read_dir("/dev/fd").unwrap().count(),
+            u64::try_from(info.pti_threadnum).unwrap(),
+            info.pti_resident_size,
+        )
+    }
+
+    fn subscribe(repo: &std::path::Path) -> BufReader<UnixStream> {
+        let mut conn = BufReader::new(UnixStream::connect("socket").unwrap());
+        conn.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut ask = |request| {
+            writeln!(conn.get_mut(), "{}", proto::encode_request(&request)).unwrap();
+            let mut line = String::new();
+            conn.read_line(&mut line).unwrap();
+            proto::decode_response(&line).unwrap()
+        };
+        assert!(matches!(
+            ask(Request::Hello(proto::PROTO_VERSION)),
+            Response::Hello(_)
+        ));
+        // Initial watch registration may revoke the first scan.
+        wait_until("scanner result", 5, || {
+            matches!(
+                ask(Request::PromptStatusWait {
+                    path: repo.to_path_buf(),
+                    wait: Duration::from_secs(1),
+                    after_command: false
+                }),
+                Response::Status(Some(_))
+            )
+        });
+        assert_eq!(
+            ask(Request::Subscribe(SubscribeSpec {
+                cwd: Some(repo.to_path_buf()),
+                watch_cwd: Some(repo.to_path_buf()),
+                ..Default::default()
+            })),
+            Response::Ack
+        );
+        let mut line = String::new();
+        conn.read_line(&mut line).unwrap();
+        assert!(
+            matches!(proto::decode_response(&line), Ok(Response::Event(event)) if event.topic == "git" && event.cwd.as_deref() == Some(repo))
+        );
+        conn
+    }
+
+    #[test]
+    fn daemon_restarts_release_resources_after_filesystem_bursts() {
+        // Count only our own resources, with no concurrent test or helper process.
+        const CHILD: &str = "CHEVRON_TEST_RESTARTS";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = TempDir::new().unwrap();
+            assert_cmd::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "daemon_resources::daemon_restarts_release_resources_after_filesystem_bursts",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .env("CHEVRON_SOCKET_DIR", dir.path())
+                .env("CHEVRON_STATE_DIR", dir.path())
+                .timeout(Duration::from_mins(1))
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("1 passed"));
+            return;
+        }
+
+        let root = std::env::current_dir().unwrap();
+        let repos = [root.join("first"), root.join("second")];
+        for repo in &repos {
+            init_repo(repo);
+        }
+        let (fds, initial_threads, _) = sample();
+        let restart = || {
+            let (tx, actor) = state::spawn_with_scanner(
+                state::TTL,
+                state::open_db(&root).unwrap(),
+                true,
+                env!("CARGO_BIN_EXE_chevron").into(),
+            )
+            .unwrap();
+            let server =
+                listener::spawn_embedded(UnixListener::bind("socket").unwrap(), tx).unwrap();
+            let clients = repos.each_ref().map(|repo| subscribe(repo));
+            for i in 0..300 {
+                for repo in &repos {
+                    std::fs::write(repo.join(format!("file-{i}")), b"edit").unwrap();
+                }
+            }
+            // Both subscription relays are still connected during shutdown.
+            let start = Instant::now();
+            server.join().unwrap();
+            actor.join().unwrap();
+            drop(clients);
+            std::fs::remove_file("socket").unwrap();
+            // SAFETY: this isolated test owns every child. A live child or a
+            // zombie would mean the scanner outlived the actor.
+            let child = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+            assert_eq!(child, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            start.elapsed()
+        };
+        // Warm up SQLite, the notification backends and allocator arenas.
+        for _ in 0..3 {
+            restart();
+        }
+        let (_, warm_threads, rss) = sample();
+        // Core Foundation keeps dispatch workers after the first FSEvents
+        // stream. Linux inotify workers must all return to the initial count.
+        let threads = if cfg!(target_os = "macos") {
+            warm_threads + 1
+        } else {
+            initial_threads
+        };
+        for _ in 0..10 {
+            let shutdown = restart();
+            assert!(
+                shutdown < Duration::from_secs(5),
+                "shutdown took {shutdown:?}"
+            );
+            // notify's native workers may finish asynchronously after Drop.
+            // Compare descriptors to the process before starting any watches.
+            wait_until("watcher teardown", 5, || {
+                let (open, running, _) = sample();
+                open <= fds && running <= threads
+            });
+            let counts = sample();
+            eprintln!("shutdown {shutdown:?}, (fds, threads, RSS bytes) {counts:?}");
+            // Permit allocator retention across restarts.
+            assert!(counts.2 <= rss + 8 * 1024 * 1024, "warm RSS {rss}");
+        }
+    }
+}
+
 #[cfg(feature = "daemon")]
 #[test]
 fn embedded_status_cannot_launch_or_detach_the_host() {

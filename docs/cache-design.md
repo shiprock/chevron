@@ -594,6 +594,21 @@ It reports new registrations for invalidation to cover changes during setup.
 Linked worktrees retain their shared root across eviction and redispatch.
 The live worktree watcher remains independently owned.
 
+Filesystem callbacks merge repeated paths while a consumer is busy. Each
+live worktree registration, the metadata watcher and the set of edited
+roots waiting for the actor each retain up to 256 distinct paths. The
+worktree worker shares one pending wake across registrations. The actor
+can have one wake for metadata and one for edited roots. Replacing a
+registration drops its pending paths. A late callback from the old watch
+can wake the worker but cannot change the new registration's batch.
+
+On overflow, the metadata watcher invalidates all watched snapshots.
+A live watch instead reports an edit and recomputes its directory list.
+If the edited roots overflow, the actor treats every cached worktree as
+edited. These edits preserve the usual snapshot fallback policy. Only
+filesystem notifications are batched. Subscription removal, history
+commit receipts and shutdown keep their FIFO delivery.
+
 ### Probe registration and descendant cleanup
 
 The CLI and embedded library share the same macOS launch path. After

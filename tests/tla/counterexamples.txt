@@ -132,6 +132,8 @@ WireProtocol FreshSocket INVARIANT SeparateStreams
 WireProtocol FreshId INVARIANT UniqueIds
 WireProtocol MatchLog INVARIANT Correlated
 WireProtocol KeepBudget INVARIANT OriginalDeadline
+WorkerShutdown CoalesceEvents INVARIANT OneWake
+WorkerShutdown RescanOverflow INVARIANT Covered
 WorkerShutdown OwnReply INVARIANT NoOrphanedSubscription
 WorkerShutdown WakeListener PROPERTY ShutdownCompletes
 WorkerShutdown WakeWatcher PROPERTY ShutdownCompletes

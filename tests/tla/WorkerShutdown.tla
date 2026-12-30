@@ -1,11 +1,15 @@
 ------------------------- MODULE WorkerShutdown -------------------------
+EXTENDS Naturals
 CONSTANTS WakeListener, WakeWatcher, ReleaseSubscribers, JoinBeforeRelease,
-          InterruptClients, CancelScans, OwnReply
+          InterruptClients, CancelScans, OwnReply, CoalesceEvents, RescanOverflow
 
 \* One busy daemon or an embedded restart. In the latter case the old
 \* listener stays bound until after the actor exits and the socket is replaced.
 VARIABLES restart, stopping, live, receipt, released, blocked, reaped
-vars == <<restart, stopping, live, receipt, released, blocked, reaped>>
+VARIABLES dirty, batch, wakes
+events == <<dirty, batch, wakes>>
+workers == <<restart, stopping, live, receipt, released, blocked, reaped>>
+vars == <<workers, events>>
 
 Owned == {"listener", "watchdog", "actor", "watcher", "metadata", "startup",
           "connection", "relay", "scan"}
@@ -18,6 +22,27 @@ Init ==
     /\ reaped = FALSE
     /\ receipt \in (IF restart THEN {FALSE} ELSE BOOLEAN)
     /\ released = FALSE
+    /\ dirty = {} /\ batch = {} /\ wakes = 0
+
+\* Model one slow consumer with room for one distinct path. Repeated
+\* notifications may queue at most one wake before the FIFO stop marker.
+\* Later arrivals cannot get ahead of the marker.
+Edit ==
+    /\ ~stopping
+    /\ \E path \in {"a", "b"} :
+         /\ dirty' = dirty \cup {path}
+         /\ batch' = IF batch = {} \/ batch = {path} THEN {path}
+                      ELSE IF RescanOverflow THEN {"rescan"} ELSE batch
+    /\ wakes' = IF CoalesceEvents THEN 1 ELSE wakes + 1
+    /\ UNCHANGED workers
+
+Drain ==
+    /\ wakes > 0
+    /\ dirty' = {} /\ batch' = {} /\ wakes' = 0
+    /\ UNCHANGED workers
+
+OneWake == wakes <= 1
+Covered == dirty = {} \/ (wakes = 1 /\ (batch = {"rescan"} \/ batch = dirty))
 
 \* Registration succeeds but the listener times out before receiving
 \* the reply. Dropping the reply must release the subscription, even
@@ -25,19 +50,19 @@ Init ==
 AbandonReply ==
     /\ ~stopping /\ "relay" \in live
     /\ live' = (live \ {"relay"}) \cup (IF OwnReply THEN {} ELSE {"orphan"})
-    /\ UNCHANGED <<restart, stopping, receipt, released, blocked, reaped>>
+    /\ UNCHANGED <<events, restart, stopping, receipt, released, blocked, reaped>>
 
 Stop ==
     /\ ~stopping
     /\ stopping' = TRUE
-    /\ UNCHANGED <<restart, live, receipt, released, blocked, reaped>>
+    /\ UNCHANGED <<events, restart, live, receipt, released, blocked, reaped>>
 
 \* A watchdog draining the spool can be waiting for an actor reply.
 Commit ==
     /\ receipt
     /\ "actor" \in live
     /\ receipt' = FALSE
-    /\ UNCHANGED <<restart, stopping, live, released, blocked, reaped>>
+    /\ UNCHANGED <<events, restart, stopping, live, released, blocked, reaped>>
 
 ListenerStopping ==
     /\ stopping /\ WakeListener
@@ -54,7 +79,7 @@ Reap ==
     /\ ~reaped
     /\ ~blocked \/ (ActorStopping /\ CancelScans)
     /\ reaped' = TRUE
-    /\ UNCHANGED <<restart, stopping, live, receipt, released, blocked>>
+    /\ UNCHANGED <<events, restart, stopping, live, receipt, released, blocked>>
 
 CanExit(w) ==
     CASE w = "orphan" -> ActorStopping
@@ -63,23 +88,23 @@ CanExit(w) ==
       [] w = "relay" -> (ListenerStopping /\ ReleaseSubscribers) \/ ActorStopping
       [] w = "watchdog" -> stopping /\ "listener" \notin live /\ ~receipt
       [] w = "startup" -> stopping /\ "watchdog" \notin live
-      [] w \in {"watcher", "metadata"} -> ActorStopping /\ WakeWatcher
+      [] w \in {"watcher", "metadata"} -> ActorStopping /\ WakeWatcher /\ wakes = 0
       [] w = "actor" -> ActorStopping /\ live \cap {"watcher", "metadata", "scan"} = {}
       [] w = "scan" -> reaped
 
 Exit ==
     /\ \E w \in live : CanExit(w) /\ live' = live \ {w}
-    /\ UNCHANGED <<restart, stopping, receipt, released, blocked, reaped>>
+    /\ UNCHANGED <<events, restart, stopping, receipt, released, blocked, reaped>>
 
 Release ==
     /\ stopping /\ ~released
     /\ ~JoinBeforeRelease \/ live \cap Owned = {}
     /\ released' = TRUE
-    /\ UNCHANGED <<restart, stopping, live, receipt, blocked, reaped>>
+    /\ UNCHANGED <<events, restart, stopping, live, receipt, blocked, reaped>>
 
 Done == released /\ live = {}
-Next == AbandonReply \/ Stop \/ Commit \/ Reap \/ Exit \/ Release \/ (Done /\ UNCHANGED vars)
-\* Each nonterminal step consumes one pending action, so weak fairness
+Next == Edit \/ Drain \/ AbandonReply \/ Stop \/ Commit \/ Reap \/ Exit \/ Release \/ (Done /\ UNCHANGED vars)
+\* After Stop each nonterminal step consumes one action, so weak fairness
 \* suffices. A circular wait can stutter forever even with this assumption.
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 NoOrphanedSubscription == "orphan" \notin live

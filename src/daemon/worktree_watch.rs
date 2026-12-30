@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 
 use notify::event::Flag;
 use notify::{Event, EventKind, PathOp, RecommendedWatcher, Watcher};
 
-use super::state::{StateMsg, excludes_file, is_fs_change, worktree_watch_dirs_for_repo};
+use super::state::{PendingPaths, StateMsg, excludes_file, worktree_watch_dirs_for_repo};
 
 const MAX_LIVE_WORKTREES: usize = 8;
 const MAX_DIRS_PER_WORKTREE: usize = 128;
@@ -16,21 +18,68 @@ const MAX_DIRS_PER_WORKTREE: usize = 128;
 pub(super) struct WorktreeWatches {
     tx: Sender<Message>,
     _worker: super::lifecycle::Worker,
+    pub(super) changes: Arc<PendingPaths>,
 }
 
 enum Message {
     Add(u64, PathBuf),
     Remove(u64),
     Observe { root: PathBuf, replan: bool },
-    Changed(PathBuf, u64, Event),
+    Changed,
     Stop,
+}
+
+// Each registration owns its own batch, so a callback from a replaced
+// watcher can only cause a harmless wake. The wake is shared across all
+// registrations, even during repeated reconfiguration.
+struct WatchWake {
+    tx: Sender<Message>,
+    queued: AtomicBool,
+}
+
+impl WatchWake {
+    fn new(tx: Sender<Message>) -> Arc<Self> {
+        Arc::new(Self {
+            tx,
+            queued: AtomicBool::new(false),
+        })
+    }
+
+    fn record(&self, pending: &PendingPaths, event: Event) {
+        if pending.event(event) && !self.queued.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.send(Message::Changed);
+        }
+    }
+
+    fn drain(
+        self: &Arc<Self>,
+        worktrees: &mut BTreeMap<PathBuf, Worktree>,
+        mut edited: impl FnMut(&Path),
+    ) {
+        // Rearm before draining. A concurrent edit either joins
+        // this pass or queues another wake after the reset.
+        self.queued.store(false, Ordering::Release);
+        for (root, tree) in worktrees {
+            let Some(watch) = &tree.watch else { continue };
+            let (changed, topology) = watch
+                .pending
+                .take()
+                .map_or((true, true), |paths| classify(root, tree, watch, &paths));
+            if topology {
+                configure(root, tree, self);
+            }
+            if changed {
+                edited(root);
+            }
+        }
+    }
 }
 
 struct ActiveWatch {
     _watcher: RecommendedWatcher,
     dirs: HashSet<PathBuf>,
     excludes: Option<PathBuf>,
-    generation: u64,
+    pending: Arc<PendingPaths>,
 }
 
 struct Worktree {
@@ -42,7 +91,14 @@ struct Worktree {
 impl WorktreeWatches {
     pub(super) fn spawn(state: Sender<StateMsg>) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
-        let events = tx.clone();
+        let events = WatchWake::new(tx.clone());
+        let changes = Arc::new(PendingPaths::default());
+        let roots = changes.clone();
+        let edited = move |root: &Path| {
+            if roots.record([root.to_path_buf()]) {
+                let _ = state.send(StateMsg::WorktreesReady);
+            }
+        };
         let stop = tx.clone();
         let worker = super::lifecycle::Worker::spawn(
             "chevrond-worktree-watches",
@@ -53,7 +109,6 @@ impl WorktreeWatches {
                 let mut subscriptions = HashMap::new();
                 let mut pending = HashMap::new();
                 let mut worktrees = BTreeMap::<PathBuf, Worktree>::new();
-                let mut next_generation = 0u64;
 
                 while let Ok(message) = rx.recv() {
                     match message {
@@ -71,8 +126,7 @@ impl WorktreeWatches {
                                 && let Some(tree) = worktrees.get_mut(&root)
                                 && tree.watch.is_some()
                             {
-                                next_generation = next_generation.wrapping_add(1);
-                                configure(&root, tree, &events, next_generation);
+                                configure(&root, tree, &events);
                             }
                             if pending.is_empty() {
                                 continue;
@@ -95,20 +149,8 @@ impl WorktreeWatches {
                             };
                             detach(&mut worktrees, &root);
                         }
-                        Message::Changed(root, generation, event) => {
-                            if let Some(tree) = worktrees.get_mut(&root)
-                                && let Some(watch) = tree.watch.as_ref()
-                                && watch.generation == generation
-                            {
-                                let (changed, topology) = classify(&root, tree, watch, &event);
-                                if topology {
-                                    next_generation = next_generation.wrapping_add(1);
-                                    configure(&root, tree, &events, next_generation);
-                                }
-                                if changed {
-                                    let _ = state.send(StateMsg::WorktreeChanged(root));
-                                }
-                            }
+                        Message::Changed => {
+                            events.drain(&mut worktrees, &edited);
                             continue;
                         }
                         Message::Stop => break,
@@ -126,12 +168,11 @@ impl WorktreeWatches {
                         if available == 0 {
                             break;
                         }
-                        next_generation = next_generation.wrapping_add(1);
-                        configure(root, tree, &events, next_generation);
+                        configure(root, tree, &events);
                         if tree.watch.is_some() {
                             available -= 1;
                             // An edit may have landed before registration completed.
-                            let _ = state.send(StateMsg::WorktreeChanged(root.clone()));
+                            edited(root);
                         }
                     }
                 }
@@ -141,6 +182,7 @@ impl WorktreeWatches {
         Some(Self {
             tx,
             _worker: worker,
+            changes,
         })
     }
 
@@ -183,7 +225,7 @@ fn discover(cwd: &Path) -> Option<(PathBuf, git2::Repository)> {
     Some((repo.workdir()?.canonicalize().ok()?, repo))
 }
 
-fn configure(root: &Path, tree: &mut Worktree, events: &Sender<Message>, generation: u64) {
+fn configure(root: &Path, tree: &mut Worktree, events: &Arc<WatchWake>) {
     let dirs = list_dirs(root, tree);
     // Keep the filename intact across atomic replacements. Filesystem
     // notifications use the physical spelling of the parent directory.
@@ -194,7 +236,7 @@ fn configure(root: &Path, tree: &mut Worktree, events: &Sender<Message>, generat
         .as_ref()
         .is_none_or(|watch| watch.dirs != dirs || watch.excludes != excludes)
     {
-        replace_watch(root, tree, &dirs, excludes, events, generation);
+        replace_watch(root, tree, &dirs, excludes, events);
     }
 }
 
@@ -213,46 +255,36 @@ fn replace_watch(
     tree: &mut Worktree,
     dirs: &HashSet<PathBuf>,
     excludes: Option<PathBuf>,
-    events: &Sender<Message>,
-    generation: u64,
+    events: &Arc<WatchWake>,
 ) {
     // Drop the previous set before starting another so reconfiguration
     // cannot temporarily exceed the directory budget.
     tree.watch = None;
-    tree.watch =
-        open_watch(root, dirs.clone(), excludes.clone(), events, generation).or_else(|| {
-            open_watch(
-                root,
-                HashSet::from([root.to_path_buf()]),
-                excludes,
-                events,
-                generation,
-            )
-        });
+    tree.watch = open_watch(dirs.clone(), excludes.clone(), events)
+        .or_else(|| open_watch(HashSet::from([root.to_path_buf()]), excludes, events));
     // A directory created or removed between the listing and the start of the
     // watch raises no event, so compare again now that the watch is running.
     // Queue the repair instead of looping so that constant directory churn in
     // one worktree cannot hold up the others.
-    if list_dirs(root, tree) != *dirs {
+    if list_dirs(root, tree) != *dirs
+        && let Some(watch) = &tree.watch
+    {
         let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
-        let _ = events.send(Message::Changed(root.to_path_buf(), generation, rescan));
+        events.record(&watch.pending, rescan);
     }
 }
 
 fn open_watch(
-    root: &Path,
     dirs: HashSet<PathBuf>,
     excludes: Option<PathBuf>,
-    events: &Sender<Message>,
-    generation: u64,
+    events: &Arc<WatchWake>,
 ) -> Option<ActiveWatch> {
-    let event_root = root.to_path_buf();
+    let pending = Arc::new(PendingPaths::default());
+    let incoming = pending.clone();
     let events = events.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        if let Ok(event) = event
-            && (event.need_rescan() || is_fs_change(&event))
-        {
-            let _ = events.send(Message::Changed(event_root.clone(), generation, event));
+        if let Ok(event) = event {
+            events.record(&incoming, event);
         }
     })
     .ok()?;
@@ -270,17 +302,14 @@ fn open_watch(
         excludes,
         _watcher: watcher,
         dirs,
-        generation,
+        pending,
     })
 }
 
-fn classify(root: &Path, tree: &Worktree, watch: &ActiveWatch, event: &Event) -> (bool, bool) {
-    if event.need_rescan() {
-        return (true, true);
-    }
+fn classify(root: &Path, tree: &Worktree, watch: &ActiveWatch, paths: &[PathBuf]) -> (bool, bool) {
     let mut changed = false;
     let mut topology = false;
-    for path in &event.paths {
+    for path in paths {
         if watch.excludes.as_ref() == Some(path) {
             return (true, true);
         }
@@ -327,6 +356,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slow_worker_shares_one_wake_and_rearms_during_drain() {
+        let (tx, rx) = mpsc::channel();
+        let events = WatchWake::new(tx.clone());
+        let first = PendingPaths::default();
+        let second = PendingPaths::default();
+        let edit = |name: &str| Event::new(EventKind::Any).add_path(name.into());
+        for i in 0..10_000 {
+            events.record(&first, edit(&format!("/first/{i}")));
+            events.record(&second, edit("/second/edit"));
+        }
+        tx.send(Message::Remove(1)).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Message::Changed)));
+        events.queued.store(false, Ordering::Release);
+        assert_eq!(first.take(), None);
+        events.record(&first, edit("/first/late"));
+        events.record(&second, edit("/second/late"));
+        let mut paths = second.take().unwrap();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [PathBuf::from("/second/edit"), PathBuf::from("/second/late")]
+        );
+        tx.send(Message::Stop).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Message::Remove(1))));
+        assert!(matches!(rx.try_recv(), Ok(Message::Changed)));
+        assert_eq!(first.take().unwrap(), [PathBuf::from("/first/late")]);
+        assert!(matches!(rx.try_recv(), Ok(Message::Stop)));
+    }
+
+    #[test]
     fn large_live_worktree_falls_back_to_its_root_watch() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -335,12 +394,13 @@ mod tests {
             std::fs::create_dir(root.join(format!("dir-{i}"))).unwrap();
         }
         let (events, _rx) = mpsc::channel();
+        let events = WatchWake::new(events);
         let mut tree = Worktree {
             repo,
             subscribers: 1,
             watch: None,
         };
-        configure(&root, &mut tree, &events, 1);
+        configure(&root, &mut tree, &events);
         let watch = tree.watch.as_ref().unwrap();
         assert_eq!(watch.dirs, HashSet::from([root.clone()]));
     }
@@ -349,30 +409,36 @@ mod tests {
     /// the watch thread does with the rescan. Returns the watched directories.
     fn watched_after_stale_listing(root: &Path, change: impl FnOnce()) -> HashSet<PathBuf> {
         let (events, rx) = mpsc::channel();
+        let events = WatchWake::new(events);
         let mut tree = Worktree {
             repo: git2::Repository::init(root).unwrap(),
             subscribers: 1,
             watch: None,
         };
-        let rescan = || {
-            rx.try_iter().find_map(|message| match message {
-                Message::Changed(_, generation, event) if event.need_rescan() => {
-                    Some((generation, event))
-                }
-                _ => None,
-            })
-        };
-
         let listed = list_dirs(root, &mut tree);
         change();
-        replace_watch(root, &mut tree, &listed, None, &events, 1);
+        replace_watch(root, &mut tree, &listed, None, &events);
 
-        let (generation, event) = rescan().expect("the stale listing went unnoticed");
-        let watch = tree.watch.as_ref().unwrap();
-        assert_eq!(generation, watch.generation);
-        assert_eq!(classify(root, &tree, watch, &event), (true, true));
-        configure(root, &mut tree, &events, 2);
-        assert!(rescan().is_none(), "a listing that held was repeated");
+        assert!(matches!(rx.try_recv(), Ok(Message::Changed)));
+        let retired = tree.watch.as_ref().unwrap().pending.clone();
+        let mut trees = BTreeMap::from([(root.to_path_buf(), tree)]);
+        let mut edits = Vec::new();
+        events.drain(&mut trees, |path| {
+            edits.push(path.to_owned());
+            // The old backend finishes a callback during the drain.
+            // It can wake the worker but cannot mark the new watch dirty.
+            events.record(
+                &retired,
+                Event::new(EventKind::Other).set_flag(Flag::Rescan),
+            );
+        });
+        assert_eq!(edits, [root]);
+        assert!(matches!(rx.try_recv(), Ok(Message::Changed)));
+        let tree = trees.remove(root).unwrap();
+        assert!(
+            tree.watch.as_ref().unwrap().pending.take().is_some(),
+            "a listing that held was repeated"
+        );
         tree.watch.unwrap().dirs
     }
 

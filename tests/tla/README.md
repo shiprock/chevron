@@ -215,6 +215,25 @@ restart the fixture joins the actor first and keeps the old listener bound
 until its replacement is ready. A private pipe wakes the old listener even
 after the socket path changes.
 
+The model represents a paused watcher with space for one distinct path
+and two possible paths. `OneWake` limits notifications waiting ahead of
+the stop message. `Covered` requires the batch to cover every edit or
+request a rescan. Disabling `CoalesceEvents` or `RescanOverflow` produces
+the corresponding counterexample. The model abstracts batch handoff as
+atomic. Rust tests separately exercise arrivals during a drain, a burst
+of 100,000 events before shutdown and commit acknowledgment under load.
+
+Run `cargo test --test cli --locked daemon_restarts_release_resources`
+on Linux or macOS for the process-level regression. In an isolated host
+it starts a listener, actor, scanners and two live subscriptions, writes
+600 files and joins the workers with the clients connected. After three
+warmup cycles, ten restarts must each leave no children and return to
+the initial descriptor count or below. Linux must return to the initial
+thread count. macOS allows one thread above the warm count for system
+dispatch workers. The test allows 8 MiB of resident growth above the
+warm baseline for allocator retention. These thresholds detect sustained
+growth and cannot exclude smaller leaks.
+
 `AbandonReply` covers a listener that times out while the actor sends
 a registration. Dropping the queued reply causes the actor to remove the
 subscriber and its worktree watch. Disabling `OwnReply` strands the
