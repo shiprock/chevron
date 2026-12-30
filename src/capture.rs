@@ -65,13 +65,12 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::daemon::{client, paths, proto};
-use crate::process::ChildGuard;
+use crate::process::{ChildGuard, TerminalInput};
 use crate::pty::{
     PendingInput, STDIN, STDOUT, TermiosGuard, WinchRegistration, get_winsize, is_tty,
     openpty_pair, pipe_cloexec_nonblocking, set_nonblocking, set_winsize, write_all,
@@ -211,42 +210,12 @@ fn run_pty(
         // behind the ~1 KB input queue — and its end could only be
         // passed on as a typed ^D, which the discipline echoed into the
         // capture and which ends nothing after an unfinished line.
-        cmd.stdin(if stdin_is_tty {
-            Stdio::from(slave.try_clone()?)
+        let input = if stdin_is_tty {
+            TerminalInput::Slave
         } else {
-            Stdio::inherit()
-        });
-        cmd.stdout(Stdio::from(slave.try_clone()?));
-        cmd.stderr(Stdio::from(slave));
-
-        // SAFETY: pre_exec runs in the child between fork and exec. The
-        // operations are async-signal-safe: setsid() and ioctl(TIOCSCTTY).
-        // No allocator or Rust-side state is touched. After exec, the
-        // child's process image is replaced so any Rust state from the
-        // parent is irrelevant.
-        unsafe {
-            cmd.pre_exec(|| {
-                // New session, detach from controlling terminal.
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // Make stdout (the slave PTY post-Stdio dup2, whatever
-                // stdin is) our controlling terminal. TIOCSCTTY is u32 on
-                // macOS (widened to ioctl's c_ulong request) but already
-                // c_ulong on Linux, where the `.into()` is a no-op — keep
-                // it for the macOS build and allow
-                // clippy::useless_conversion, which fires only on Linux.
-                #[allow(clippy::useless_conversion)]
-                let request: libc::c_ulong = libc::TIOCSCTTY.into();
-                if libc::ioctl(libc::STDOUT_FILENO, request, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-
-        // Killed and reaped if anything below fails before `wait`.
-        ChildGuard::spawn(&mut cmd)?
+            TerminalInput::Inherit
+        };
+        ChildGuard::terminal(cmd, slave, input)?
     };
 
     // 6. Open the capture file. We hold an OwnedFd via the File so

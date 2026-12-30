@@ -2,10 +2,13 @@
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS HasTimeout, ReapBeforeReuse, DiscardExpired, HonorBudget, SingleStandby
 Slots == 1..4
-VARIABLES slots, queue, requested, reply, ticks, cached, stale, orphans, standby
-vars == <<slots, queue, requested, reply, ticks, cached, stale, orphans, standby>>
+VARIABLES slots, queue, requested, reply, ticks, cached, stale, orphans, standby, stuck
+vars == <<slots, queue, requested, reply, ticks, cached, stale, orphans, standby, stuck>>
 
 Init ==
+    \* Slots are interchangeable. Cover zero through four permanently
+    \* blocked children without assuming that a kill always makes progress.
+    /\ stuck \in {1..n : n \in 0..Cardinality(Slots)}
     /\ slots = [i \in Slots |-> "hung"]
     /\ queue = <<>>
     /\ requested = FALSE /\ reply = "none" /\ ticks = 0
@@ -17,31 +20,31 @@ Init ==
 Prepare ==
     /\ standby < (IF SingleStandby THEN 1 ELSE 2)
     /\ standby' = standby + 1
-    /\ UNCHANGED <<slots, queue, requested, reply, ticks, cached, stale, orphans>>
+    /\ UNCHANGED <<slots, queue, requested, reply, ticks, cached, stale, orphans, stuck>>
 
 Retire ==
     /\ standby > 0
     /\ standby' = standby - 1
-    /\ UNCHANGED <<slots, queue, requested, reply, ticks, cached, stale, orphans>>
+    /\ UNCHANGED <<slots, queue, requested, reply, ticks, cached, stale, orphans, stuck>>
 
 OfferQuiet ==
     /\ ~requested
     /\ requested' = TRUE /\ reply' = "pending"
     /\ queue' = Append(queue, "quiet")
-    /\ UNCHANGED <<slots, ticks, cached, stale, orphans, standby>>
+    /\ UNCHANGED <<slots, ticks, cached, stale, orphans, standby, stuck>>
 
 OfferNoisy ==
     /\ \A i \in Slots : slots[i] \notin {"retry", "killingRetry"}
     /\ "retry" \notin {queue[j] : j \in DOMAIN queue}
     /\ queue' = Append(queue, "retry")
-    /\ UNCHANGED <<slots, requested, reply, ticks, cached, stale, orphans, standby>>
+    /\ UNCHANGED <<slots, requested, reply, ticks, cached, stale, orphans, standby, stuck>>
 
 Dispatch(i) ==
     /\ slots[i] = "idle" /\ Len(queue) > 0
     /\ slots' = [slots EXCEPT ![i] = Head(queue)]
     /\ queue' = Tail(queue)
     /\ standby' = IF standby > 0 THEN standby - 1 ELSE 0
-    /\ UNCHANGED <<requested, reply, ticks, cached, stale, orphans>>
+    /\ UNCHANGED <<requested, reply, ticks, cached, stale, orphans, stuck>>
 
 Expire(i) ==
     /\ HasTimeout /\ slots[i] \in {"hung", "retry"}
@@ -50,27 +53,28 @@ Expire(i) ==
         THEN IF slots[i] = "hung" THEN "killing" ELSE "killingRetry"
         ELSE "idle"]
     /\ orphans' = IF ReapBeforeReuse THEN orphans ELSE orphans \cup {i}
-    /\ UNCHANGED <<queue, requested, reply, ticks, cached, stale, standby>>
+    /\ UNCHANGED <<queue, requested, reply, ticks, cached, stale, standby, stuck>>
 
 Reap(i) ==
+    /\ i \notin stuck
     /\ slots[i] \in {"killing", "killingRetry"}
     /\ slots' = [slots EXCEPT ![i] = "idle"]
     \* The process may have buffered a complete result before it stalled.
     /\ stale' = (stale \/ ~DiscardExpired)
-    /\ UNCHANGED <<queue, requested, reply, ticks, cached, orphans, standby>>
+    /\ UNCHANGED <<queue, requested, reply, ticks, cached, orphans, standby, stuck>>
 
 FinishQuiet(i) ==
     /\ slots[i] = "quiet"
     /\ slots' = [slots EXCEPT ![i] = "idle"]
     /\ cached' = TRUE
     /\ reply' = IF reply = "pending" THEN "full" ELSE reply
-    /\ UNCHANGED <<queue, requested, ticks, stale, orphans, standby>>
+    /\ UNCHANGED <<queue, requested, ticks, stale, orphans, standby, stuck>>
 
 Tick ==
     /\ reply = "pending" /\ ticks < 2
     /\ ticks' = ticks + 1
     /\ reply' = IF HonorBudget /\ ticks' = 2 THEN "branch" ELSE reply
-    /\ UNCHANGED <<slots, queue, requested, cached, stale, orphans, standby>>
+    /\ UNCHANGED <<slots, queue, requested, cached, stale, orphans, standby, stuck>>
 
 DispatchAny == \E i \in Slots : Dispatch(i)
 Next ==
@@ -88,5 +92,7 @@ BoundedScans == Active <= Cardinality(Slots)
 BoundedChildren == Active + standby <= Cardinality(Slots) + 1
 NoExpiredPublication == ~stale
 CallerBudgetPreserved == ticks = 2 => reply = "branch"
-HealthyRepoRecovers == requested ~> cached
+StuckSlotsRetained == \A i \in stuck : slots[i] \in {"hung", "killing"}
+CallerReturns == requested ~> (reply \in {"branch", "full"})
+HealthyRepoRecovers == (stuck # Slots) => (requested ~> cached)
 ====

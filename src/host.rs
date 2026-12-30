@@ -26,12 +26,11 @@
 
 use std::cell::RefCell;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::Stdio;
+use std::os::unix::process::ExitStatusExt;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::process::ChildGuard;
+use crate::process::{ChildGuard, TerminalInput};
 use crate::pty::{
     PendingInput, STDIN, STDOUT, TermiosGuard, WinchRegistration, get_winsize, is_tty,
     openpty_pair, pipe_cloexec_nonblocking, set_nonblocking, set_winsize, write_all,
@@ -173,32 +172,7 @@ fn run_pty(cmd_args: &[String], requested_status: bool) -> std::io::Result<i32> 
             cmd.env("CHEVRON_TRANSIENT", "0");
             cmd.env("CHEVRON_OSC133", "1");
         }
-        cmd.stdin(Stdio::from(slave.try_clone()?));
-        cmd.stdout(Stdio::from(slave.try_clone()?));
-        cmd.stderr(Stdio::from(slave));
-
-        // SAFETY: pre_exec runs in the child between fork and exec. setsid()
-        // and ioctl(TIOCSCTTY) are async-signal-safe and touch no Rust-side
-        // state; after exec the process image is replaced regardless.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // Make the slave (now fd 0 post-dup2) the controlling tty.
-                // TIOCSCTTY is u32 on macOS, c_ulong on Linux; the
-                // conversion is a no-op on Linux (allow the lint there).
-                #[allow(clippy::useless_conversion)]
-                let request: libc::c_ulong = libc::TIOCSCTTY.into();
-                if libc::ioctl(0, request, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-
-        // Killed and reaped if the loop below fails before `wait`.
-        ChildGuard::spawn(&mut cmd)?
+        ChildGuard::terminal(cmd, slave, TerminalInput::Slave)?
     };
 
     // 7. Pump until the child exits.

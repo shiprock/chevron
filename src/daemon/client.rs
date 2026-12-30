@@ -6,9 +6,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::{lifecycle, paths, proto};
@@ -630,44 +628,8 @@ pub(super) fn try_spawn_for_cwd(cwd: Option<&Path>) -> bool {
     let Ok(_lock) = lifecycle::try_lock_exclusive(&paths::lock_path()) else {
         return true;
     };
-    let _ = spawn_detached(cwd);
+    let _ = crate::process::spawn_daemon(cwd);
     true
-}
-
-fn spawn_detached(cwd: Option<&Path>) -> std::io::Result<()> {
-    let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("daemon")
-        .arg("serve")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute()) {
-        cmd.env(super::INITIAL_CWD_ENV, cwd);
-    } else {
-        cmd.env_remove(super::INITIAL_CWD_ENV);
-    }
-    // SAFETY: setsid() is async-signal-safe and the only effect we want in
-    // the forked child — it detaches us from the controlling terminal so
-    // the daemon survives the spawning shell's exit.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    // The daemon outlives this process, which exits right after the
-    // prompt it serves; init adopts and reaps the daemon then. Callers
-    // are the one-shot prompt, `git`, `tmux-title`, and `daemon start`
-    // commands — never a long-lived process.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a detached daemon is deliberately not waited for"
-    )]
-    cmd.spawn()?;
-    Ok(())
 }
 
 #[cfg(test)]

@@ -509,6 +509,76 @@ Watcher overflow/errors invalidate affected scopes (all if scope is unknown), re
 resync, and fall back to TTL checks. Daemon restart invalidates old response tokens;
 client reconnect does not require a new filesystem change to refresh the prompt.
 
+## Shared process supervision
+
+### Current launch paths
+
+[`src/process.rs`](../src/process.rs) owns the single production call to
+`Command::spawn`. On macOS, `launch` serializes it with descriptor creation
+that needs a separate close-on-exec step. Clippy flags direct uses of
+`spawn`, `status` and `output` on `Command`. Callers choose the command,
+arguments, environment, working directory and interpretation of the result.
+
+| Caller | Entry point | Lifetime and I/O |
+|---|---|---|
+| System health and repository probes | `process::output` | Separate arguments, bounded stdout and stderr, process group |
+| Custom commands and weather location | `process::shell_output` | Explicitly configured shell text, bounded stdout, process group |
+| Banner renderer | `process::render` | Pipe input, inherit terminal output, process group |
+| Cold and standby Git scanners | `ChildGuard::socket` | One child, duplex socket, Git owns framing, cancellation and size limits |
+| Capture and host | `ChildGuard::terminal` | New session with a controlling PTY. Capture can inherit piped or file input. Each caller owns its terminal loop. |
+| Daemon bootstrap | `process::spawn_daemon` | New session, null streams. Only this child deliberately outlives the launching CLI. |
+
+`ChildGuard` keeps the raw child private and records every reap. Finite
+probes and scanners spend one monotonic `Deadline` on launch or handoff,
+I/O and exit. They drain output before waiting. EOF alone cannot establish
+success. Keeping a group leader unreaped also prevents its PID from being
+reused while cleanup may still signal the group.
+
+Today, dropping an unreaped guard requests termination and waits synchronously.
+Git runs its supervisor off the state actor. A stuck scan can therefore retain
+one refresh slot indefinitely. A synchronous probe, process launch, filesystem
+operation or shutdown join can still block its caller.
+
+### Proposed migration for blocking work
+
+1. **Separate the caller from the job.** Give the coordinator a ticket with
+   a job ID and generation. A prompt that reaches its cold wait limit
+   (300 ms by default) drops its interest and uses an already available
+   branch or omits Git. It performs no new filesystem lookup on timeout.
+   A shared scan may continue warming the cache under its independent
+   five-second budget.
+2. **Reserve capacity before launch.** Use a fixed number of supervisor
+   workers behind a bounded FIFO. Coalesce duplicate requests by worktree.
+   Keep the four scan permits and at most one macOS standby. Transfer the
+   standby to an admitted job on dispatch. If full, return the safe fallback
+   without spawning a replacement or another waiting thread. Only workers
+   may wait for the spawn lock or enter process creation.
+3. **Keep one cleanup owner.** The worker owns the permit through launch,
+   I/O and reap. A failed launch with no child releases it. On cancellation
+   or expiry, reject buffered output, stop I/O and request termination once.
+   If launch returns late, apply the same cleanup immediately. Retain the
+   guard and permit until exit is confirmed, even when killing takes forever.
+   The coordinator never drops a live guard or joins a blocked worker while
+   replying. Accept success only after a timely exit and a generation check.
+4. **Migrate Git first.** Reuse the socket worker for discovery, path
+   resolution, metadata checks, branch reads and standalone scans. Isolate
+   blocking watch setup from the state actor while preserving watch ownership
+   and invalidation ordering. Then use the same admission and cleanup logic
+   for finite probes, retaining their pipe transport and limits. Keep PTYs
+   interactive and daemon bootstrap explicit. Expose only typed internal
+   jobs over daemon IPC, never an arbitrary command execution endpoint.
+
+The bound applies to one running supervisor. A bound across CLI invocations
+or daemon restarts requires an owner that survives those invocations and
+retains outstanding permits. Restarting with a fresh counter loses that
+guarantee. Keep history commit acknowledgements and state ownership separate
+from disposable read-only jobs.
+
+[RefreshRecovery](../tests/tla/README.md) checks the slot and reply rules.
+Before rollout, inject stalls before spawn returns, during I/O and during
+reap. At saturation, check timely fallback and constant child and thread
+counts. Release one slot and check FIFO recovery and rejection of late results.
+
 ## Deadlines, observability and rollout gates
 
 Use one end-to-end render deadline and pass remaining budget to each probe. A set

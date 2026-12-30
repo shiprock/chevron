@@ -506,26 +506,28 @@ fn saturated_workers_fall_back_then_resume_fifo_without_overwriting_newer_status
     let (reply, answers) = mpsc::channel();
     let prompt_dir = quiet.clone();
     let prompt_tx = workers.tx.clone();
+    let budgets = [
+        Duration::ZERO,
+        super::super::LEGACY_PROMPT_WAIT,
+        super::super::DEFAULT_PROMPT_WAIT,
+    ];
     let caller = std::thread::spawn(move || {
-        for _ in 0..3 {
-            let answer = handle_prompt_status(
-                &prompt_dir,
-                &prompt_tx,
-                super::super::LEGACY_PROMPT_WAIT,
-                false,
-            );
+        for wait in budgets {
+            let answer = handle_prompt_status(&prompt_dir, &prompt_tx, wait, false);
             if reply.send(answer).is_err() {
                 break;
             }
         }
     });
-    for _ in 0..3 {
+    for wait in budgets {
         assert_eq!(
             answers
                 .recv_timeout(TEST_WAIT)
                 .expect("prompt waited on a stalled worker"),
             Response::Branch(RepoStatus::branch_only(&quiet_repo)),
+            "expected fallback while all slots are retained, wait={wait:?}",
         );
+        assert_eq!(workers.cached(&quiet, quiet_repo.path()), None);
     }
     caller.join().unwrap();
     warm_worktree(&trailing, &workers.tx);

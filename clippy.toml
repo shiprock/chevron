@@ -1,8 +1,8 @@
 # Resource ownership. File descriptors are created as `OwnedFd` (or a std
 # type that owns one) and lent out as `BorrowedFd<'_>`, so the compiler
 # rejects a descriptor used after its owner closes it. Child processes are
-# spawned through `crate::process::ChildGuard`, which reaps on every exit
-# path. A site that must step outside this takes a scoped
+# launched in `crate::process`. ChildGuard owns cleanup except for daemon
+# startup, which deliberately outlives the CLI. Exceptions require a scoped
 # `#[expect(clippy::disallowed_methods, reason = "...")]` that says why.
 disallowed-methods = [
     { path = "std::thread::spawn", reason = "use thread::scope or daemon::lifecycle::Worker, or document the detached lifetime" },
@@ -15,7 +15,7 @@ disallowed-methods = [
     { path = "std::fs::File::open", reason = "use crate::file_io to check file type without blocking" },
     { path = "std::process::Command::output", reason = "use crate::process::output for bounded probes" },
     { path = "std::process::Command::status", reason = "use crate::process::output for bounded probes" },
-    { path = "std::process::Command::spawn", reason = "spawn through crate::process::ChildGuard so the child is reaped on every path" },
+    { path = "std::process::Command::spawn", reason = "use crate::process for launch, descriptor setup and child ownership" },
     { path = "std::os::fd::FromRawFd::from_raw_fd", reason = "take ownership of a new descriptor in the one place that creates it" },
     { path = "std::os::fd::IntoRawFd::into_raw_fd", reason = "keep descriptors owned; lend them as BorrowedFd" },
     { path = "std::os::fd::BorrowedFd::borrow_raw", reason = "borrow from an owner (AsFd) so the compiler checks the lifetime" },

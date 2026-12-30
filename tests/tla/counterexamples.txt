@@ -68,6 +68,8 @@ RefreshRecovery HasTimeout PROPERTY HealthyRepoRecovers
 RefreshRecovery ReapBeforeReuse INVARIANT BoundedScans
 RefreshRecovery DiscardExpired INVARIANT NoExpiredPublication
 RefreshRecovery HonorBudget INVARIANT CallerBudgetPreserved
+RefreshRecovery HonorBudget PROPERTY CallerReturns
+RefreshRecovery ReapBeforeReuse INVARIANT StuckSlotsRetained
 LateRefresh RewatchOnDispatch INVARIANT InvalidatedScanRejected
 LateRefresh OrderResults INVARIANT NoRegression
 LateRefresh RecheckDelayed INVARIANT DelayedScanRetained

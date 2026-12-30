@@ -2,21 +2,21 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use super::lifecycle::Cancellation;
 use super::proto::{self, Response};
+use crate::process::{ChildGuard, Deadline};
 use crate::segments::git::RepoStatus;
 
 #[doc(hidden)]
 pub const COMMAND: &str = "--internal-git-scan-v1";
 
-// Independent of the prompt's 100 ms budget. A slow repo can still fill
-// the cache for the next prompt, but it cannot hold a refresh slot forever.
+// Independent of the prompt budget. Expiry rejects the result and starts
+// cleanup. A child that cannot be reaped still occupies its slot.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESULT_BYTES: usize = 64 * 1024;
 
@@ -53,49 +53,32 @@ pub(super) fn supervise(
     timeout: Duration,
     cancel: &Cancellation,
 ) -> Option<RepoStatus> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Deadline::after(timeout);
     Worker::spawn(command)?.finish(deadline, cancel)
 }
 
 struct Worker {
-    child: crate::process::ChildGuard,
+    child: ChildGuard,
     socket: UnixStream,
 }
 
 impl Worker {
-    fn spawn(mut command: Command) -> Option<Self> {
-        let (socket, child_io) = {
-            #[cfg(target_os = "macos")]
-            let _guard = crate::process::spawn_lock();
-            UnixStream::pair().ok()?
-        };
-        command
-            .stdin(OwnedFd::from(child_io.try_clone().ok()?))
-            .stdout(OwnedFd::from(child_io))
-            .stderr(Stdio::null());
-        let child = crate::process::ChildGuard::spawn(&mut command).ok()?;
-        // Drop the builder's stdio copies so we can see EOF on child exit.
+    fn spawn(command: Command) -> Option<Self> {
+        let (child, socket) = ChildGuard::socket(command).ok()?;
         Some(Self { child, socket })
     }
 
-    fn finish(mut self, deadline: Instant, cancel: &Cancellation) -> Option<RepoStatus> {
+    fn finish(mut self, deadline: Deadline, cancel: &Cancellation) -> Option<RepoStatus> {
         // Cancellation interrupts the socket read. ChildGuard kills and
         // reaps the scanner even if it never writes or closes its output.
         let socket = cancel.attach(self.socket);
         let result = read_result(&socket, deadline)?;
-        // EOF can become visible just before the kernel reports child exit.
-        while let Some(remaining) = remaining(deadline) {
-            if cancel.cancelled() {
-                return None;
-            }
-            match self.child.try_wait().ok()? {
-                Some(status) => return status.success().then_some(result),
-                None => std::thread::sleep(remaining.min(Duration::from_millis(1))),
-            }
-        }
-        // On all failures ChildGuard kills and reaps before the supervisor
-        // returns its slot. No partial result can be published.
-        None
+        // EOF can precede process exit. Keep the original scan budget.
+        let status = self
+            .child
+            .wait_until(deadline, Duration::from_millis(1), || cancel.cancelled())
+            .ok()?;
+        status.success().then_some(result)
     }
 }
 
@@ -103,7 +86,7 @@ impl Worker {
 // child off the critical path, independent of worktree and refresh slots.
 #[cfg(target_os = "macos")]
 mod standby {
-    use super::{COMMAND, SCAN_TIMEOUT, Worker, remaining};
+    use super::{COMMAND, Deadline, SCAN_TIMEOUT, Worker};
     use crate::segments::git::RepoStatus;
     use std::ffi::OsString;
     use std::io::{self, BufRead, Read, Write};
@@ -113,7 +96,7 @@ mod standby {
     use std::process::Command;
     use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     pub(super) const ARG: &str = "--standby-v1";
     const PATH_LIMIT: usize = libc::PATH_MAX as usize;
@@ -151,7 +134,7 @@ mod standby {
             git_dir: &Path,
             cancel: &super::Cancellation,
         ) -> Option<RepoStatus> {
-            let deadline = Instant::now() + SCAN_TIMEOUT;
+            let deadline = Deadline::after(SCAN_TIMEOUT);
             // Never wait for another supervisor, a spawn, or a reap under
             // the lock. A failed handoff uses the original scan budget.
             let ready = self
@@ -161,7 +144,7 @@ mod standby {
                 .take();
             let worker = ready
                 .filter(|worker| dispatch(&worker.socket, workdir, git_dir, deadline))
-                .or_else(|| remaining(deadline).and_then(|_| Worker::spawn(cold)))?;
+                .or_else(|| deadline.remaining().and_then(|_| Worker::spawn(cold)))?;
             let status = worker.finish(deadline, cancel)?;
             if let Some(tx) = &self.refill {
                 let _ = tx.try_send(());
@@ -218,9 +201,9 @@ mod standby {
         mut socket: &UnixStream,
         workdir: &Path,
         git_dir: &Path,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> bool {
-        let Some(timeout) = remaining(deadline) else {
+        let Some(timeout) = deadline.remaining() else {
             return false;
         };
         let mut request = Vec::new();
@@ -258,7 +241,7 @@ mod standby {
                 &parent,
                 workdir,
                 git_dir,
-                Instant::now() + SCAN_TIMEOUT
+                Deadline::after(SCAN_TIMEOUT)
             ));
             drop(parent);
             let mut input = io::BufReader::new(child);
@@ -276,7 +259,7 @@ mod standby {
             command.args(["-c", "kill -STOP $$"]);
             let worker = Worker::spawn(command).unwrap();
             let pid = i32::try_from(worker.child.id()).unwrap();
-            let end = Instant::now() + Duration::from_millis(250);
+            let end = Deadline::after(Duration::from_millis(250));
             assert!(dispatch(
                 &worker.socket,
                 Path::new("/a"),
@@ -295,17 +278,11 @@ mod standby {
     }
 }
 
-fn remaining(deadline: Instant) -> Option<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|time| !time.is_zero())
-}
-
-fn read_result(mut stream: &UnixStream, deadline: Instant) -> Option<RepoStatus> {
+fn read_result(mut stream: &UnixStream, deadline: Deadline) -> Option<RepoStatus> {
     let mut result = Vec::new();
     let mut chunk = [0; 1024];
     loop {
-        super::bound_next_read(stream, remaining(deadline)?).ok()?;
+        super::bound_next_read(stream, deadline.remaining()?).ok()?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) if result.len() + n <= MAX_RESULT_BYTES => result.extend_from_slice(&chunk[..n]),
@@ -390,7 +367,7 @@ mod tests {
         writeln!(scanner, "{response}").unwrap();
         drop(scanner);
         assert_eq!(
-            read_result(&parent, Instant::now() + Duration::from_secs(5)),
+            read_result(&parent, Deadline::after(Duration::from_secs(5))),
             Some(status)
         );
     }

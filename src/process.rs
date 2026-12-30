@@ -1,19 +1,16 @@
-//! Child processes that are reaped on every exit path.
+//! One production launch site for all Chevron subprocesses.
 //!
-//! Dropping a `std::process::Child` neither kills nor waits for it, so an
-//! early return or `?` between `spawn` and `wait` leaves the child running
-//! and, once it exits, a zombie for as long as this process lives.
-//! [`ChildGuard`] closes that gap. `Command::spawn` is disallowed elsewhere
-//! (see `clippy.toml`), so every child goes through here.
-//!
-//! Killing the child alone leaves its descendants running, so a shell
-//! command abandoned on timeout can orphan the programs it started.
-//! [`ChildGuard::spawn_group`] puts the child in a new process group and
-//! kills the whole group on drop.
+//! Finite probes own a process group. Socket workers and PTY children
+//! own a single child. Only daemon startup deliberately transfers lifetime
+//! beyond the launching CLI. Keep the raw Child private so a wait cannot
+//! bypass PID accounting. See docs/cache-design.md for supervision policy.
 
 use std::io::{self, Read, Write};
-use std::ops::{Deref, DerefMut};
+#[cfg(any(feature = "daemon", feature = "host"))]
+use std::os::fd::OwnedFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+#[cfg(feature = "daemon")]
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -28,12 +25,95 @@ pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn launch(command: &mut Command) -> io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    let _guard = spawn_lock();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sole production spawn site, including detached daemon startup"
+    )]
+    command.spawn()
+}
+
+#[cfg(any(feature = "daemon", feature = "host"))]
+fn new_session(command: &mut Command, controlling_fd: Option<libc::c_int>) {
+    // SAFETY: after fork, use only the captured descriptor number, setsid
+    // and TIOCSCTTY. Command has already installed the child stdio.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(fd) = controlling_fd {
+                // macOS needs widening, Linux already supplies c_ulong.
+                #[allow(clippy::useless_conversion)]
+                let request: libc::c_ulong = libc::TIOCSCTTY.into();
+                if libc::ioctl(fd, request, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Only a one-shot CLI may start the daemon. The new session outlives
+/// that CLI, and the system adopts the child when the launcher exits.
+#[cfg(feature = "daemon")]
+pub(crate) fn spawn_daemon(cwd: Option<&std::path::Path>) -> io::Result<()> {
+    use crate::daemon::INITIAL_CWD_ENV;
+
+    let mut command = Command::new(std::env::current_exe()?);
+    if let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute()) {
+        command.env(INITIAL_CWD_ENV, cwd);
+    } else {
+        command.env_remove(INITIAL_CWD_ENV);
+    }
+    command
+        .args(["daemon", "serve"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    new_session(&mut command, None);
+    launch(&mut command).map(drop)
+}
+
+#[cfg(any(feature = "daemon", feature = "host"))]
+#[derive(Clone, Copy)]
+pub(crate) enum TerminalInput {
+    Slave,
+    #[cfg(feature = "daemon")]
+    Inherit,
+}
+
+/// A single monotonic budget, including startup, protocol I/O and exit.
+/// A relative duration avoids overflow for very large configured timeouts.
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline {
+    start: Instant,
+    budget: Duration,
+}
+
+impl Deadline {
+    pub(crate) fn after(budget: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            budget,
+        }
+    }
+
+    pub(crate) fn remaining(self) -> Option<Duration> {
+        self.budget
+            .checked_sub(self.start.elapsed())
+            .filter(|left| !left.is_zero())
+    }
+}
+
 /// A spawned child that is killed and reaped on drop unless it was
 /// already waited for.
 ///
-/// The inherent [`wait`](Self::wait) and [`try_wait`](Self::try_wait)
-/// shadow the `Child` methods so the guard knows when the child's pid has
-/// been released.
+/// All waits go through the guard so group cleanup never signals a
+/// released PID.
 pub(crate) struct ChildGuard {
     child: Child,
     /// The child leads its own process group, and drop kills the group.
@@ -48,7 +128,8 @@ impl ChildGuard {
     /// # Errors
     ///
     /// Returns the error from [`Command::spawn`].
-    pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+    #[cfg(any(test, feature = "daemon", feature = "host"))]
+    fn spawn(command: &mut Command) -> io::Result<Self> {
         Self::start(command, false)
     }
 
@@ -62,23 +143,76 @@ impl ChildGuard {
     /// # Errors
     ///
     /// Returns the error from [`Command::spawn`].
-    pub(crate) fn spawn_group(command: &mut Command) -> io::Result<Self> {
+    fn spawn_group(command: &mut Command) -> io::Result<Self> {
         Self::start(command.process_group(0), true)
     }
 
     fn start(command: &mut Command, group: bool) -> io::Result<Self> {
-        #[cfg(target_os = "macos")]
-        let _guard = spawn_lock();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the one place a Child is created; the guard reaps it"
-        )]
-        let child = command.spawn()?;
         Ok(Self {
-            child,
+            child: launch(command)?,
             group,
             reaped: false,
         })
+    }
+
+    /// Consume the command so parent copies of the slave close before
+    /// the caller pumps the master. Capture retains its own drain guard.
+    #[cfg(any(feature = "daemon", feature = "host"))]
+    pub(crate) fn terminal(
+        mut command: Command,
+        slave: OwnedFd,
+        input: TerminalInput,
+    ) -> io::Result<Self> {
+        command.stdin(match input {
+            TerminalInput::Slave => Stdio::from(slave.try_clone()?),
+            #[cfg(feature = "daemon")]
+            TerminalInput::Inherit => Stdio::inherit(),
+        });
+        command.stdout(slave.try_clone()?).stderr(slave);
+        // stdout is the slave even when capture inherits a pipe as stdin.
+        new_session(&mut command, Some(libc::STDOUT_FILENO));
+        Self::spawn(&mut command)
+    }
+
+    /// The worker speaks its own protocol over stdin/stdout. Dropping
+    /// the builder here is necessary for the parent to observe EOF.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn socket(mut command: Command) -> io::Result<(Self, UnixStream)> {
+        let (parent, peer) = {
+            #[cfg(target_os = "macos")]
+            let _guard = spawn_lock();
+            UnixStream::pair()?
+        };
+        command
+            .stdin(OwnedFd::from(peer.try_clone()?))
+            .stdout(OwnedFd::from(peer))
+            .stderr(Stdio::null());
+        Ok((Self::spawn(&mut command)?, parent))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Call after draining the transport. Until then, a group leader's
+    /// unreaped PID protects its group from reuse on a timeout.
+    pub(crate) fn wait_until(
+        &mut self,
+        deadline: Deadline,
+        interval: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<ExitStatus> {
+        while let Some(left) = deadline.remaining() {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(left.min(interval));
+        }
+        Err(io::ErrorKind::TimedOut.into())
     }
 
     /// [`Child::try_wait`], recording that the child was reaped.
@@ -97,24 +231,11 @@ impl ChildGuard {
     /// # Errors
     ///
     /// Returns the error from [`Child::wait`].
+    #[cfg(any(test, feature = "daemon", feature = "host"))]
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait()?;
         self.reaped = true;
         Ok(status)
-    }
-}
-
-impl Deref for ChildGuard {
-    type Target = Child;
-
-    fn deref(&self) -> &Child {
-        &self.child
-    }
-}
-
-impl DerefMut for ChildGuard {
-    fn deref_mut(&mut self) -> &mut Child {
-        &mut self.child
     }
 }
 
@@ -134,8 +255,6 @@ impl Drop for ChildGuard {
                 libc::kill(-pid, libc::SIGKILL);
             }
         }
-        // Child::kill and wait return the recorded status without a system
-        // call if the child was reaped through Deref.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -235,11 +354,11 @@ fn run(
     limit: usize,
     mut input: &[u8],
 ) -> io::Result<Output> {
-    let start = Instant::now();
-    let mut child = ChildGuard::spawn_group(command)?;
-    let mut stdin = child.stdin.take();
-    let mut out = child.stdout.take();
-    let mut err = child.stderr.take();
+    let deadline = Deadline::after(timeout);
+    let mut guard = ChildGuard::spawn_group(command)?;
+    let mut stdin = guard.child.stdin.take();
+    let mut out = guard.child.stdout.take();
+    let mut err = guard.child.stderr.take();
     for fd in [
         stdin.as_ref().map(AsFd::as_fd),
         out.as_ref().map(AsFd::as_fd),
@@ -251,7 +370,7 @@ fn run(
         set_nonblocking(fd)?;
     }
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    while start.elapsed() < timeout {
+    while let Some(left) = deadline.remaining() {
         let mut progressed = drain(&mut out, &mut stdout, limit)?;
         progressed |= drain(&mut err, &mut stderr, limit)?;
         if let Some(writer) = stdin.as_mut() {
@@ -270,13 +389,8 @@ fn run(
                 stdin = None;
             }
         }
-        // Keep the leader unreaped until the last writer closes. Its PID
-        // reserves the group ID for ChildGuard cleanup on every error.
-        if stdin.is_none()
-            && out.is_none()
-            && err.is_none()
-            && let Some(status) = child.try_wait()?
-        {
+        if stdin.is_none() && out.is_none() && err.is_none() {
+            let status = guard.wait_until(deadline, Duration::from_millis(5), || false)?;
             return Ok(Output {
                 status,
                 stdout,
@@ -284,9 +398,7 @@ fn run(
             });
         }
         if !progressed {
-            std::thread::sleep(
-                Duration::from_millis(5).min(timeout.saturating_sub(start.elapsed())),
-            );
+            std::thread::sleep(Duration::from_millis(5).min(left));
         }
     }
     Err(io::ErrorKind::TimedOut.into())
@@ -420,6 +532,44 @@ mod tests {
     }
 
     #[test]
+    fn timeout_and_cancellation_keep_the_child_owned_until_cleanup() {
+        for (budget, cancel, expected) in [
+            (Duration::ZERO, false, io::ErrorKind::TimedOut),
+            (Duration::from_secs(5), true, io::ErrorKind::Interrupted),
+        ] {
+            let mut child = ChildGuard::spawn(Command::new("sleep").arg("30")).unwrap();
+            let pid = child.id();
+            let err = child
+                .wait_until(Deadline::after(budget), Duration::from_millis(1), || cancel)
+                .unwrap_err();
+            assert_eq!(err.kind(), expected);
+            assert!(exists(pid));
+            drop(child);
+            assert!(!exists(pid));
+        }
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn socket_worker_closes_parent_copies_so_eof_precedes_reap() {
+        let budget = Duration::from_secs(5);
+        let deadline = Deadline::after(budget);
+        let (mut child, mut socket) = ChildGuard::socket(Command::new("cat")).unwrap();
+        socket.set_read_timeout(Some(budget)).unwrap();
+        socket.write_all(b"hello").unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        socket.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"hello");
+        assert!(
+            child
+                .wait_until(deadline, Duration::from_millis(1), || false)
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
     fn dropping_a_running_child_kills_and_reaps_it() {
         let child = ChildGuard::spawn(Command::new("sleep").arg("30")).unwrap();
         let pid = child.id();
@@ -445,19 +595,19 @@ mod tests {
         use std::process::Stdio;
         use std::time::{Duration, Instant};
 
-        let mut child = ChildGuard::spawn_group(
+        let mut guard = ChildGuard::spawn_group(
             Command::new("sh")
                 .args(["-c", script])
                 .stdout(Stdio::piped()),
         )
         .unwrap();
         let mut line = String::new();
-        io::BufReader::new(child.stdout.take().unwrap())
+        io::BufReader::new(guard.child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
         let grandchild: u32 = line.trim().parse().unwrap();
         assert!(exists(grandchild));
-        drop(child);
+        drop(guard);
         // The grandchild is not ours to reap; wait for its new parent to
         // reap it after the kill.
         let deadline = Instant::now() + Duration::from_secs(30);

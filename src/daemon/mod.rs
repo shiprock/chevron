@@ -71,7 +71,7 @@ pub(crate) fn prompt_wait(config: &crate::config::Config) -> std::time::Duration
         .min(MAX_PROMPT_WAIT)
 }
 #[cfg(feature = "daemon")]
-const INITIAL_CWD_ENV: &str = "CHEVRON_DAEMON_INITIAL_CWD";
+pub(crate) const INITIAL_CWD_ENV: &str = "CHEVRON_DAEMON_INITIAL_CWD";
 
 /// Bound the next read on `conn` by `timeout`. Once the peer has closed,
 /// macOS refuses every socket option with `EINVAL`, even while the peer's
