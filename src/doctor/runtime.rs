@@ -167,55 +167,59 @@ fn scope_check(scope: Option<&str>) -> Check {
 
 #[cfg(feature = "daemon")]
 mod probe {
+    use crate::daemon::client;
     use crate::daemon::proto::{self, DaemonVersion, Request, Response};
-    use std::io::{BufReader, Write};
+    use crate::process::{Deadline, Supervisor};
+    use std::io::ErrorKind;
     use std::os::unix::net::UnixStream;
-    use std::path::{Path, PathBuf};
-    use std::sync::mpsc;
+    use std::path::Path;
     use std::time::{Duration, Instant};
+
+    pub(super) const CAPACITY: usize = 4;
+    static PROBES: Supervisor = Supervisor::new("doctor-daemon-probe", CAPACITY);
 
     #[derive(Debug)]
     pub(super) enum Failure {
-        Io(std::io::ErrorKind),
+        Io(ErrorKind),
         Protocol,
         InvalidReply,
-        Timeout,
+        Busy,
     }
 
-    /// The outer deadline also covers connect backlog stalls and a peer
-    /// trickling bytes indefinitely. No daemon spawn, restart or subscription.
+    /// A blocked connect retains its slot even after the caller times out.
+    /// No daemon spawn, restart or subscription.
     pub(super) fn version(
         path: &Path,
         budget: Duration,
     ) -> Result<(DaemonVersion, Duration), Failure> {
-        let (tx, rx) = mpsc::channel();
-        let path: PathBuf = path.into();
         let started = Instant::now();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the doctor process owns this probe and must return on deadline even if connect blocks"
-        )]
-        std::thread::Builder::new()
-            .name("doctor-daemon-probe".into())
-            .spawn(move || {
-                let _ = tx.send(exchange(&path, budget));
-            })
-            .map_err(|e| Failure::Io(e.kind()))?;
-        rx.recv_timeout(budget)
-            .map_err(|_| Failure::Timeout)?
+        let deadline = started + budget;
+        let path = path.to_owned();
+        PROBES
+            .run(Deadline::until(deadline), move || exchange(&path, deadline))
+            .map_err(|e| match e.kind() {
+                ErrorKind::WouldBlock => Failure::Busy,
+                kind => Failure::Io(kind),
+            })?
             .map(|version| (version, started.elapsed()))
     }
 
-    fn exchange(path: &Path, budget: Duration) -> Result<DaemonVersion, Failure> {
-        let mut conn = UnixStream::connect(path).map_err(|e| Failure::Io(e.kind()))?;
-        conn.set_read_timeout(Some(budget))
-            .map_err(|e| Failure::Io(e.kind()))?;
-        conn.set_write_timeout(Some(budget))
-            .map_err(|e| Failure::Io(e.kind()))?;
-        let reader_conn = conn.try_clone().map_err(|e| Failure::Io(e.kind()))?;
-        let mut reader = BufReader::new(reader_conn);
-        send(&mut conn, &Request::Hello(proto::PROTO_VERSION))?;
-        match receive(&mut reader)? {
+    fn exchange(path: &Path, deadline: Instant) -> Result<DaemonVersion, Failure> {
+        let conn = UnixStream::connect(path).map_err(|e| Failure::Io(e.kind()))?;
+        let mut reader = client::request_reader(
+            &conn,
+            deadline.saturating_duration_since(Instant::now()),
+            Some(deadline),
+        );
+        let mut request = |req| {
+            let text = client::exchange_frame(&mut reader, &proto::encode_request(&req), 4096)
+                .map_err(|e| match e.kind() {
+                    ErrorKind::InvalidData => Failure::InvalidReply,
+                    kind => Failure::Io(kind),
+                })?;
+            proto::decode_response(&text).map_err(|_| Failure::InvalidReply)
+        };
+        match request(Request::Hello(proto::PROTO_VERSION))? {
             Response::Hello(v) if v == proto::PROTO_VERSION => {}
             Response::Hello(_) => return Err(Failure::Protocol),
             Response::Err(reason) if reason == proto::UNSUPPORTED_VERSION => {
@@ -223,24 +227,10 @@ mod probe {
             }
             _ => return Err(Failure::InvalidReply),
         }
-        send(&mut conn, &Request::Version)?;
-        match receive(&mut reader)? {
+        match request(Request::Version)? {
             Response::Version(version) => Ok(version),
             _ => Err(Failure::InvalidReply),
         }
-    }
-
-    fn send(conn: &mut UnixStream, req: &Request) -> Result<(), Failure> {
-        writeln!(conn, "{}", proto::encode_request(req)).map_err(|e| Failure::Io(e.kind()))
-    }
-
-    fn receive(reader: &mut BufReader<UnixStream>) -> Result<Response, Failure> {
-        let mut text = String::new();
-        proto::read_frame(reader, &mut text, 4096).map_err(|e| match e.kind() {
-            std::io::ErrorKind::InvalidData => Failure::InvalidReply,
-            kind => Failure::Io(kind),
-        })?;
-        proto::decode_response(&text).map_err(|_| Failure::InvalidReply)
     }
 }
 
@@ -328,14 +318,18 @@ fn daemon_check(path: &Path, expected: bool) -> Check {
             "protocol mismatch",
             restart,
         ),
-        Err(Failure::Timeout | Failure::Io(ErrorKind::TimedOut | ErrorKind::WouldBlock)) => {
-            Check::warn(
-                "daemon_connection",
-                "daemon connection",
-                "no complete response within 500 ms",
-                "daemon may be overloaded or stuck; check `chevron daemon status`",
-            )
-        }
+        Err(Failure::Busy) => Check::warn(
+            "daemon_connection",
+            "daemon connection",
+            "all local daemon probes are busy",
+            "retry when an earlier check finishes",
+        ),
+        Err(Failure::Io(ErrorKind::TimedOut | ErrorKind::WouldBlock)) => Check::warn(
+            "daemon_connection",
+            "daemon connection",
+            "no complete response within 500 ms",
+            "daemon may be overloaded or stuck; check `chevron daemon status`",
+        ),
         Err(Failure::InvalidReply) => Check::warn(
             "daemon_connection",
             "daemon connection",
@@ -460,29 +454,88 @@ mod tests {
     #[cfg(feature = "daemon")]
     fn unresponsive_daemon_cannot_stall_doctor() {
         use std::time::{Duration, Instant};
+        if crate::process::run_isolated_test(
+            "doctor::runtime::tests::unresponsive_daemon_cannot_stall_doctor",
+            Duration::from_secs(10),
+        ) {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("daemon.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let join = std::thread::spawn(move || {
-            let (_stream, _) = listener.accept().unwrap();
-            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            use std::io::Write;
+            let (mut stream, _) = listener.accept().unwrap();
+            // Each byte arrives within the per-read timeout, but the frame never ends.
+            let start = Instant::now();
+            while stream.write_all(b"x").is_ok() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "probe still reading after timeout"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         });
         let start = Instant::now();
-        let result = probe::version(&path, Duration::from_millis(30));
+        let result = probe::version(&path, Duration::from_millis(200));
         assert!(
             matches!(
                 result,
-                Err(probe::Failure::Timeout
-                    | probe::Failure::Io(
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ))
+                Err(probe::Failure::Io(
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ))
             ),
             "{result:?}"
         );
         assert!(start.elapsed() < Duration::from_secs(1));
-        done_tx.send(()).unwrap();
         join.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "daemon")]
+    fn stalled_probes_limit_connections_until_workers_exit() {
+        use crate::daemon::proto::{PROTO_VERSION, Response};
+        use std::io::ErrorKind;
+        use std::time::Duration;
+
+        // Isolate the process-wide slots from other doctor tests.
+        if crate::process::run_isolated_test(
+            "doctor::runtime::tests::stalled_probes_limit_connections_until_workers_exit",
+            Duration::from_secs(10),
+        ) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("daemon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::scope(|scope| {
+            let mut peers = Vec::new();
+            for _ in 0..probe::CAPACITY {
+                scope.spawn(|| {
+                    assert!(probe::version(&path, Duration::from_secs(5)).is_err());
+                });
+                peers.push(listener.accept().unwrap().0);
+            }
+            for _ in 0..32 {
+                let check = daemon_check(&path, true);
+                assert_eq!(check.severity, Severity::Warn);
+                assert!(check.value.contains("busy"), "{}", check.value);
+            }
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            drop(peers);
+        });
+
+        let (tmp, join) = peer(vec![Response::Hello(PROTO_VERSION + 1)]);
+        let path = tmp.path().join("daemon.sock");
+        loop {
+            match probe::version(&path, Duration::from_secs(1)) {
+                Err(probe::Failure::Busy) => std::thread::yield_now(),
+                Err(probe::Failure::Protocol) => break,
+                result => panic!("unexpected probe result: {result:?}"),
+            }
+        }
+        assert_eq!(join.join().unwrap(), [format!("HELLO {PROTO_VERSION}")]);
     }
 
     #[test]

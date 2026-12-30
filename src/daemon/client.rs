@@ -253,12 +253,7 @@ fn request_response(
 ) -> Option<proto::Response> {
     use proto::v2::{self, Answer, Call};
     let deadline = deadline.or_else(|| Instant::now().checked_add(timeout));
-    let mut reader = BufReader::new(RequestSocket {
-        conn,
-        deadline,
-        read_timeout: Some(timeout),
-        write_timeout: timeout,
-    });
+    let mut reader = request_reader(conn, timeout, deadline);
     let mut call = Call::from_request(request)?;
     if let Call::Prompt {
         after_cmd: true,
@@ -270,7 +265,7 @@ fn request_response(
             .ok()
             .and_then(|s| command_end_us(&s));
     }
-    let hello = exchange_frame(&mut reader, "HELLO 2", v2::LIMIT)?;
+    let hello = exchange_frame(&mut reader, "HELLO 2", v2::LIMIT).ok()?;
     if hello == "ERR unsupported%20version\n" {
         // Only an explicit rejection before any application bytes allows a
         // fresh v1 connection. V1 would lossy-convert a non-UTF-8 path.
@@ -292,7 +287,7 @@ fn request_response(
     if !greeting.supports(&call) {
         return None;
     }
-    let line = exchange_frame(&mut reader, &v2::encode(&call)?, v2::LIMIT)?;
+    let line = exchange_frame(&mut reader, &v2::encode(&call)?, v2::LIMIT).ok()?;
     Answer::parse(&line)?.response(&call)
 }
 
@@ -343,12 +338,7 @@ fn handshake(
     timeout: Duration,
     deadline: Option<Instant>,
 ) -> Option<BufReader<RequestSocket<'_>>> {
-    let mut reader = BufReader::new(RequestSocket {
-        conn,
-        deadline,
-        read_timeout: Some(timeout),
-        write_timeout: timeout,
-    });
+    let mut reader = request_reader(conn, timeout, deadline);
     let hello = proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION));
     match exchange(&mut reader, &hello)? {
         proto::Response::Hello(v) if v == proto::PROTO_VERSION => (),
@@ -376,30 +366,43 @@ pub(crate) fn subscribe(
 }
 
 fn exchange(reader: &mut BufReader<RequestSocket<'_>>, request: &str) -> Option<proto::Response> {
-    proto::decode_response(&exchange_frame(reader, request, proto::RESPONSE_LIMIT)?).ok()
+    proto::decode_response(&exchange_frame(reader, request, proto::RESPONSE_LIMIT).ok()?).ok()
 }
 
-fn exchange_frame(
+pub(crate) fn request_reader(
+    conn: &UnixStream,
+    timeout: Duration,
+    deadline: Option<Instant>,
+) -> BufReader<RequestSocket<'_>> {
+    BufReader::new(RequestSocket {
+        conn,
+        deadline,
+        read_timeout: Some(timeout),
+        write_timeout: timeout,
+    })
+}
+
+pub(crate) fn exchange_frame(
     reader: &mut BufReader<RequestSocket<'_>>,
     request: &str,
     limit: u64,
-) -> Option<String> {
+) -> io::Result<String> {
     let mut line = String::new();
-    write_line(reader.get_mut(), request).ok()?;
-    proto::read_frame(reader, &mut line, limit).ok()?;
+    write_line(reader.get_mut(), request)?;
+    proto::read_frame(reader, &mut line, limit)?;
     if reader
         .get_ref()
         .deadline
         .is_some_and(|deadline| Instant::now() >= deadline)
     {
-        return None;
+        return Err(io::ErrorKind::TimedOut.into());
     }
-    Some(line)
+    Ok(line)
 }
 
 /// Apply the remaining request deadline on each syscall. A socket timeout
 /// set once before `read_line` or `write_all` applies separately to every syscall.
-struct RequestSocket<'a> {
+pub(crate) struct RequestSocket<'a> {
     conn: &'a UnixStream,
     deadline: Option<Instant>,
     read_timeout: Option<Duration>,
@@ -702,12 +705,7 @@ mod tests {
         let (client, mut daemon) = UnixStream::pair().unwrap();
         daemon.write_all(b"ACK\n").unwrap();
         drop(daemon);
-        let mut reader = BufReader::new(RequestSocket {
-            conn: &client,
-            deadline: Some(Instant::now() + TEST_TIMEOUT),
-            read_timeout: Some(TEST_TIMEOUT),
-            write_timeout: TEST_TIMEOUT,
-        });
+        let mut reader = request_reader(&client, TEST_TIMEOUT, Some(Instant::now() + TEST_TIMEOUT));
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         assert_eq!(line, "ACK\n");

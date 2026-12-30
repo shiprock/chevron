@@ -552,6 +552,7 @@ cannot reach a subsequent caller.
 | Finite probes including renderers | 16 | Return an error to the probe's existing fallback policy. |
 | CLI Git lookup and repo-relative path discovery | 16 each | Omit unavailable Git data or render the ordinary path. |
 | Prompt RPC and branch lookup | 4 each | Use an available branch or omit Git. Explicit daemon start has one separate slot. |
+| Doctor daemon checks | 4 | Warn that local probes are busy. The caller and socket I/O share a 500 ms deadline. A blocked connect keeps its slot until it returns. |
 | Command event path resolution | 4 | Broadcast the recorded path if admission fails. Commit acknowledgements are independent. |
 
 The prompt starts local branch resolution alongside the daemon request.
