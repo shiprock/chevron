@@ -511,6 +511,12 @@ metadata change or command as the invalidation time.
 The [Git cache models](tests/tla/README.md#git-cache)
 and Rust tests check event sequences, including revocation during a wait.
 
+For [daemon workers](src/daemon/lifecycle.rs), Kani checks the shared
+cleanup function with an explicit join followed by drop and with drop
+alone. The stop callback runs once before the single join, and an
+explicit join returns the worker's result. The [shutdown model](tests/tla/README.md#worker-shutdown)
+and isolated daemon tests cover progress and worker lifetimes.
+
 For the [history spool](src/daemon/spool.rs), Kani checks the minimum
 number of slots a writer must reclaim for a request and any new reservation.
 It covers every capacity and every possible directory entry count held in
@@ -568,6 +574,7 @@ cargo install --locked kani-verifier --version '=0.69.0'
 cargo kani setup
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
+cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness lifecycle::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness spool::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness capture::proofs
 cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness history::proofs

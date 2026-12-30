@@ -673,7 +673,7 @@ fn spawn_detached(cwd: Option<&Path>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{listener, state};
+    use crate::daemon::{lifecycle::Worker, listener, state};
     use serial_test::serial;
     use std::os::unix::net::UnixListener;
     use tempfile::TempDir;
@@ -806,10 +806,15 @@ mod tests {
         matches!(proto::decode_response(&line), Ok(proto::Response::Ack))
     }
 
-    /// Spin up a one-off daemon bound to a tempdir socket and return its
-    /// socket path. Sets `CHEVRON_SOCKET_DIR` so `try_query` picks it up.
-    /// Returns the dir so it lives as long as the test.
-    fn spawn_daemon() -> TempDir {
+    struct TestDaemon {
+        // Stop accepting connections before the actor closes its subscribers.
+        _listener: Worker,
+        _actor: Worker,
+        dir: TempDir,
+    }
+
+    #[deny(clippy::disallowed_methods)]
+    fn spawn_daemon() -> TestDaemon {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
         // Clients connect only through an owner-only runtime directory.
@@ -818,18 +823,79 @@ mod tests {
         let sock = dir.path().join("chevrond.sock");
         let listener_sock = UnixListener::bind(&sock).unwrap();
         let db = state::open_db(dir.path()).unwrap();
-        let (state_tx, _state_join) = state::spawn(state::TTL, db).unwrap();
-        std::thread::spawn(move || {
-            listener::serve_loop(&listener_sock, &state_tx, &listener::ServeHooks::detached());
-        });
+        let (state_tx, actor) = state::spawn(state::TTL, db).unwrap();
+        let listener = listener::spawn_embedded(listener_sock, state_tx).unwrap();
         // Block until the daemon is ready to serve requests.
         for _ in 0..10 {
             if try_version_patient().is_some() {
-                return dir;
+                return TestDaemon {
+                    _listener: listener,
+                    _actor: actor,
+                    dir,
+                };
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("spawn_daemon: daemon did not become ready");
+    }
+
+    #[test]
+    fn embedded_daemon_releases_workers() {
+        use crate::daemon::lifecycle::registry::names;
+        // An isolated test process keeps parallel tests out of the registry
+        // and bounds the whole exercise even if a join never returns.
+        const CHILD: &str = "CHEVRON_WORKER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "daemon::client::tests::embedded_daemon_releases_workers",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1");
+            let result =
+                crate::process::output(&mut command, Duration::from_secs(20), 64 * 1024).unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        assert!(names().is_empty());
+        for _ in 0..4 {
+            let daemon = spawn_daemon();
+            let mut client = UnixStream::connect(paths::socket_path()).unwrap();
+            drop(subscribe(&client, proto::SubscribeSpec::default(), TEST_TIMEOUT).unwrap());
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let active = names();
+            for worker in [
+                "chevrond-listener",
+                "chevrond-state",
+                "chevrond-conn",
+                "chevrond-worktree-watches",
+            ] {
+                assert!(active.contains(&worker), "missing {worker} in {active:?}");
+            }
+            // A replaced socket path cannot be used to wake the old listener.
+            std::fs::remove_file(daemon.dir.path().join("chevrond.sock")).unwrap();
+            drop(daemon);
+            assert_eq!(std::io::Read::read(&mut client, &mut [0]).unwrap(), 0);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !names().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "surviving workers: {:?}",
+                    names()
+                );
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// The peer check reads the uid of the listening process; another
@@ -854,7 +920,7 @@ mod tests {
     #[test]
     #[serial]
     fn try_query_against_live_daemon_returns_repo_status() {
-        let _dir = spawn_daemon();
+        let _daemon = spawn_daemon();
         let repo_tmp = TempDir::new().unwrap();
         crate::segments::testutil::init_repo(repo_tmp.path());
         let cwd = repo_tmp.path().canonicalize().unwrap();
@@ -870,7 +936,7 @@ mod tests {
         // The daemon answered: it is there, and must not be taken for
         // absent — that used to trigger a spawn attempt on every prompt
         // outside a repository.
-        let _dir = spawn_daemon();
+        let _daemon = spawn_daemon();
         let other = TempDir::new().unwrap();
         let conn = UnixStream::connect(paths::socket_path()).unwrap();
         assert_eq!(query(&conn, other.path(), TEST_TIMEOUT), None);
@@ -895,7 +961,7 @@ mod tests {
         // current schema version. The CLI's print_version() uses the
         // same source of truth, so a clean upgrade-restart always
         // shows matching binaries.
-        let _dir = spawn_daemon();
+        let _daemon = spawn_daemon();
         let v = try_version_patient().expect("expected a VERSION response");
         assert_eq!(v.binary, env!("CARGO_PKG_VERSION"));
         assert_eq!(v.build, env!("CHEVRON_BUILD_ID"));
@@ -933,7 +999,7 @@ mod tests {
         // correct completion fields. This is the integration that proves
         // the wire layer, the actor's SQLite path, and the lifecycle
         // helpers compose correctly.
-        let dir = spawn_daemon();
+        let daemon = spawn_daemon();
 
         let start = proto::CmdStartEvent {
             id: "test-cmd-1".to_string(),
@@ -969,7 +1035,7 @@ mod tests {
         // read transaction, so a fresh snapshot is taken every retry.
         // finished_at IS NOT NULL also waits out the intermediate
         // CmdStart-only state (finished_at would read as NULL).
-        let conn = rusqlite::Connection::open(dir.path().join("commands.db")).unwrap();
+        let conn = rusqlite::Connection::open(daemon.dir.path().join("commands.db")).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let (cmd, finished_at, exit_status): (String, i64, i64) = loop {
             match conn.query_row(
@@ -1002,7 +1068,7 @@ mod tests {
     #[test]
     #[serial]
     fn invariant_daemon_matches_inline() {
-        let _dir = spawn_daemon();
+        let _daemon = spawn_daemon();
 
         // Build a repo with at least one of every signal we render:
         // an untracked file, a staged file, a modified-since-staged change.

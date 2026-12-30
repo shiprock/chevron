@@ -24,12 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
 
+use super::lifecycle::Worker;
 use super::proto::{CmdEndEvent, CmdStartEvent, EventPayload, Response};
 use super::worktree_watch::WorktreeWatches;
 use super::{git_scan, paths};
@@ -933,9 +933,10 @@ impl State {
             // uses the actual worker start, recorded before reading metadata.
             let dispatched = ScanStart::now();
             let recheck = Arc::clone(&dispatched.recheck);
-            let worker = std::thread::Builder::new()
-                .name("chevrond-git-refresh".into())
-                .spawn(move || {
+            let worker = super::lifecycle::spawn_detached(
+                "chevrond-git-refresh",
+                "one admission-limited scan, completion send does not wait for the actor",
+                move || {
                     let computed_at = Instant::now();
                     let stamp = MetadataStamp::at(&workdir, &git_dir);
                     let status = scan(&workdir, &git_dir);
@@ -959,7 +960,8 @@ impl State {
                         status,
                         tx: tx.clone(),
                     });
-                });
+                },
+            );
             if worker.is_ok() {
                 self.scan_started.insert(refresh_key.clone(), dispatched);
                 self.refreshing.insert(refresh_key);
@@ -1837,13 +1839,13 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<RecommendedWatcher> {
 }
 
 /// Spawn the state actor on a named thread. Returns the channel sender plus a
-/// join handle. The actor takes ownership of `db` for its lifetime.
+/// worker that drains and joins the actor on drop. The actor owns `db`.
 ///
 /// # Errors
 ///
 /// Returns an error if the scanner executable cannot be located or the
 /// actor thread cannot be started.
-pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>, JoinHandle<()>)> {
+pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>, Worker)> {
     #[cfg(not(test))]
     {
         spawn_with_scanner(ttl, db, true, git_scan::daemon_executable()?)
@@ -1861,9 +1863,23 @@ pub fn spawn_with_scanner(
     db: Connection,
     watch: bool,
     executable: PathBuf,
-) -> std::io::Result<(Sender<StateMsg>, JoinHandle<()>)> {
+) -> std::io::Result<(Sender<StateMsg>, Worker)> {
     let scan = Arc::new(git_scan::scanner(executable));
     spawn_inner(ttl, db, watch, scan)
+}
+
+fn spawn_actor(
+    stop: Sender<StateMsg>,
+    run: impl FnOnce() + Send + 'static,
+) -> std::io::Result<Worker> {
+    Worker::spawn(
+        "chevrond-state",
+        move || {
+            // Watchers retain senders, so dropping the caller's sender is insufficient.
+            let _ = stop.send(StateMsg::Shutdown);
+        },
+        run,
+    )
 }
 
 fn spawn_inner(
@@ -1871,23 +1887,21 @@ fn spawn_inner(
     db: Connection,
     watch: bool,
     scan: GitScan,
-) -> std::io::Result<(Sender<StateMsg>, JoinHandle<()>)> {
+) -> std::io::Result<(Sender<StateMsg>, Worker)> {
     let (tx, rx) = mpsc::channel();
     let tx_for_run = tx.clone();
-    let handle = std::thread::Builder::new()
-        .name("chevrond-state".into())
-        .spawn(move || {
-            let watcher = if watch {
-                make_watcher(&tx_for_run)
-            } else {
-                None
-            };
-            let mut state = State::with_scan(watcher, db, scan);
-            if watch {
-                state.worktree_watches = WorktreeWatches::spawn(tx_for_run);
-            }
-            run_inner(rx, ttl, state);
-        })?;
+    let handle = spawn_actor(tx.clone(), move || {
+        let watcher = if watch {
+            make_watcher(&tx_for_run)
+        } else {
+            None
+        };
+        let mut state = State::with_scan(watcher, db, scan);
+        if watch {
+            state.worktree_watches = WorktreeWatches::spawn(tx_for_run);
+        }
+        run_inner(rx, ttl, state);
+    })?;
     Ok((tx, handle))
 }
 
@@ -2088,7 +2102,7 @@ fn migrate_v1_to_v2(conn: &Connection) -> rusqlite::Result<()> {
 pub(super) fn spawn_no_watcher(
     ttl: Duration,
     db: Connection,
-) -> std::io::Result<(Sender<StateMsg>, JoinHandle<()>)> {
+) -> std::io::Result<(Sender<StateMsg>, Worker)> {
     spawn_inner(ttl, db, false, Arc::new(git_scan::compute))
 }
 
@@ -3006,7 +3020,7 @@ mod tests {
         let before = RepoStatus::compute(&mut repo).untracked;
         let state = State::with_scan(None, open_memory_db().unwrap(), Arc::new(git_scan::compute));
         let (tx, rx) = mpsc::channel();
-        let actor = std::thread::spawn(move || run_inner(rx, TTL, state));
+        let actor = spawn_actor(tx.clone(), move || run_inner(rx, TTL, state)).unwrap();
         let prompt = |after_command| {
             super::super::listener::handle_prompt_status(
                 tmp.path(),
@@ -3032,7 +3046,6 @@ mod tests {
             }
         }
         assert!(current > 0, "no prompt waited for its scan");
-        tx.send(StateMsg::Shutdown).unwrap();
         actor.join().unwrap();
     }
 
@@ -3049,7 +3062,7 @@ mod tests {
         });
         let state = State::with_scan(None, open_memory_db().unwrap(), scan);
         let (tx, rx) = mpsc::channel();
-        let actor = std::thread::spawn(move || run_inner(rx, TTL, state));
+        let actor = spawn_actor(tx.clone(), move || run_inner(rx, TTL, state)).unwrap();
         let prompt =
             |wait| super::super::listener::handle_prompt_status(tmp.path(), &tx, wait, false);
 
@@ -3066,7 +3079,6 @@ mod tests {
             "the prompt waited for the scan"
         );
 
-        tx.send(StateMsg::Shutdown).unwrap();
         actor.join().unwrap();
     }
 
@@ -3086,7 +3098,7 @@ mod tests {
         });
         let state = State::with_scan(None, open_memory_db().unwrap(), scan);
         let (tx, rx) = mpsc::channel();
-        let actor = std::thread::spawn(move || run_inner(rx, TTL, state));
+        let actor = spawn_actor(tx.clone(), move || run_inner(rx, TTL, state)).unwrap();
         let prompt =
             |wait| super::super::listener::handle_prompt_status(tmp.path(), &tx, wait, false);
 
@@ -3114,7 +3126,6 @@ mod tests {
             }
         }
 
-        tx.send(StateMsg::Shutdown).unwrap();
         actor.join().unwrap();
     }
 
@@ -3140,7 +3151,6 @@ mod tests {
         std::fs::write(repo.commondir().join(name), format!("{target}\n")).unwrap();
         let first = handle_prompt_status(tmp.path(), &tx, Duration::ZERO, false);
         let full = handle_status(tmp.path(), &tx);
-        tx.send(StateMsg::Shutdown).unwrap();
         actor.join().unwrap();
         assert!(matches!(first, Response::Branch(_)), "{first:?}");
         assert!(
@@ -3594,7 +3604,6 @@ mod tests {
     fn get_miss_returns_none() {
         let (tx, handle) = spawn(test_ttl(), open_memory_db().unwrap()).unwrap();
         assert!(query(&tx, PathBuf::from("/nonexistent")).is_none());
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -3606,7 +3615,6 @@ mod tests {
         insert(&tx, &workdir, &git_dir, "master");
         let got = query(&tx, workdir).expect("expected fresh hit");
         assert_eq!(got.branch, "master");
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -3624,7 +3632,6 @@ mod tests {
         })
         .unwrap();
         assert!(query(&tx, workdir).is_none());
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -3637,7 +3644,6 @@ mod tests {
         insert(&tx, &workdir, &git_dir, "new");
         let got = query(&tx, workdir).unwrap();
         assert_eq!(got.branch, "new");
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -3650,7 +3656,6 @@ mod tests {
         insert(&tx, &b, &b.join(".git"), "branch-b");
         assert_eq!(query(&tx, a).unwrap().branch, "branch-a");
         assert_eq!(query(&tx, b).unwrap().branch, "branch-b");
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -3695,7 +3700,6 @@ mod tests {
         let git_dir = workdir.join(".git");
         insert(&tx, &workdir, &git_dir, "alive");
         assert_eq!(query(&tx, workdir).unwrap().branch, "alive");
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -3725,7 +3729,6 @@ mod tests {
             "cache should be dropped after FS event on watched gitdir"
         );
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -3746,7 +3749,6 @@ mod tests {
             .unwrap();
         assert!(query(&tx, workdir).is_some());
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -3824,14 +3826,6 @@ mod tests {
         }
     }
 
-    /// Drain by sending Shutdown and joining the thread, which releases
-    /// the actor's owned connection so a fresh reader can open the file
-    /// without write-lock contention.
-    fn drain(tx: &Sender<StateMsg>, handle: JoinHandle<()>) {
-        tx.send(StateMsg::Shutdown).unwrap();
-        handle.join().unwrap();
-    }
-
     #[test]
     fn cmd_start_inserts_row_with_pending_completion() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -3841,7 +3835,7 @@ mod tests {
             "id-1",
         ))))
         .unwrap();
-        drain(&tx, handle);
+        handle.join().unwrap();
 
         let conn = Connection::open(tmp.path().join("commands.db")).unwrap();
         let (cmd, started_at, finished_at, exit_status): (String, i64, Option<i64>, Option<i64>) =
@@ -3869,7 +3863,7 @@ mod tests {
         .unwrap();
         tx.send(StateMsg::from(LifecycleEvent::End(fixture_cmd_end("id-2"))))
             .unwrap();
-        drain(&tx, handle);
+        handle.join().unwrap();
 
         let conn = Connection::open(tmp.path().join("commands.db")).unwrap();
         let (finished_at, duration_ms, exit_status): (i64, i64, i64) = conn
@@ -3895,7 +3889,7 @@ mod tests {
         // A retry without capture metadata preserves the earlier capture.
         end.output_bytes = None;
         tx.send(LifecycleEvent::End(end.clone()).into()).unwrap();
-        drain(&tx, handle);
+        handle.join().unwrap();
 
         let db = open_db(tmp.path()).unwrap();
         let count: i64 = db
@@ -3910,12 +3904,12 @@ mod tests {
         tx.send(LifecycleEvent::End(other.clone()).into()).unwrap();
         tx.send(LifecycleEvent::Start(fixture_cmd_start(&end.id)).into())
             .unwrap();
-        drain(&tx, handle);
+        handle.join().unwrap();
 
         let db = open_db(tmp.path()).unwrap();
         let (tx, handle) = spawn(test_ttl(), db).unwrap();
         tx.send(LifecycleEvent::End(end.clone()).into()).unwrap();
-        drain(&tx, handle);
+        handle.join().unwrap();
 
         let db = open_db(tmp.path()).unwrap();
         for (event, bytes) in [(&end, 42), (&other, 17)] {
@@ -3952,7 +3946,7 @@ mod tests {
         second.cmd = "second insert wins? (no)".to_string();
         tx.send(StateMsg::from(LifecycleEvent::Start(second)))
             .unwrap();
-        drain(&tx, handle);
+        handle.join().unwrap();
 
         let conn = Connection::open(tmp.path().join("commands.db")).unwrap();
         let cmd: String = conn
@@ -4085,7 +4079,6 @@ mod tests {
         let (_rx1, id1) = subscribe(&tx);
         let (_rx2, id2) = subscribe(&tx);
         assert_ne!(id1, id2);
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4112,7 +4105,6 @@ mod tests {
         assert_eq!(event.topic, "git");
         assert_eq!(event.cwd, Some(workdir));
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4144,7 +4136,6 @@ mod tests {
         let second = event_rx.recv_timeout(Duration::from_millis(100));
         assert!(second.is_err(), "expected coalescing but got: {second:?}");
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4214,7 +4205,6 @@ mod tests {
             "transient churn must not invalidate the cache"
         );
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4242,7 +4232,6 @@ mod tests {
             .expect("a real ref change must still broadcast");
         assert_eq!(event.cwd, Some(workdir));
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4285,7 +4274,6 @@ mod tests {
             "the suppressed change must still be flushed, not dropped"
         );
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4402,7 +4390,6 @@ mod tests {
                 break;
             }
         }
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
         assert!(
             received,
@@ -4437,7 +4424,6 @@ mod tests {
             events.recv_timeout(Duration::from_secs(1)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4461,7 +4447,6 @@ mod tests {
         ))))
         .unwrap();
         let event = events.recv_timeout(Duration::from_secs(1)).unwrap();
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
         assert_eq!(event.cwd, Some(real));
     }
@@ -4573,7 +4558,6 @@ mod tests {
         let event = event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(event.cwd, Some(workdir_a));
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4615,7 +4599,6 @@ mod tests {
         let event = event_rx2.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(event.topic, "git");
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4644,7 +4627,6 @@ mod tests {
         assert_eq!(event.id.as_deref(), Some("cmd-evt-1"));
         assert!(event.cwd.is_some());
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 
@@ -4669,7 +4651,6 @@ mod tests {
         // The most recent one is still present.
         assert!(query(&tx, workdirs[MAX_WATCHES].clone()).is_some());
 
-        tx.send(StateMsg::Shutdown).unwrap();
         handle.join().unwrap();
     }
 

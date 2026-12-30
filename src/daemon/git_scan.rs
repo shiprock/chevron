@@ -112,6 +112,10 @@ mod standby {
             let slot = Arc::new(Mutex::new(None));
             let (tx, rx) = mpsc::sync_channel(1);
             let shared = Arc::clone(&slot);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Standby::drop disconnects the refill channel and joins this manager"
+            )]
             let manager = thread::Builder::new()
                 .name("chevron-scan-standby".into())
                 .spawn(move || maintain(&shared, &rx, &executable, idle))
@@ -324,6 +328,10 @@ fn scan_paths(mut args: impl Iterator<Item = OsString>) -> io::Result<(OsString,
 #[doc(hidden)]
 pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (workdir, git_dir) = scan_paths(args)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "scan child exits on parent EOF or scan completion, whichever happens first"
+    )]
     std::thread::Builder::new()
         .name("chevron-scan-parent".into())
         .spawn(|| {

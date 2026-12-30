@@ -618,6 +618,36 @@ fn lifecycle_ack(state_tx: &Sender<StateMsg>, intake: &Intake, event: LifecycleE
 /// stayed parked in `accept` for good, deaf to SIGTERM, its idle
 /// watchdog already gone.
 pub fn serve_loop(listener: &UnixListener, state_tx: &Sender<StateMsg>, hooks: &ServeHooks) {
+    serve(listener, state_tx, hooks, hooks.wake.is_some());
+}
+
+/// Run an embedded listener without installing process-wide signal handlers.
+/// Closing its private pipe wakes poll even after the socket path is replaced.
+///
+/// # Errors
+///
+/// Returns an error if pipe creation or thread startup fails.
+#[doc(hidden)]
+pub fn spawn_embedded(
+    listener: UnixListener,
+    state_tx: Sender<StateMsg>,
+) -> std::io::Result<super::lifecycle::Worker> {
+    let (read, write) = std::io::pipe()?;
+    let mut hooks = ServeHooks::detached();
+    hooks.wake = Some(read.into());
+    super::lifecycle::Worker::spawn(
+        "chevrond-listener",
+        move || drop(write),
+        move || serve(&listener, &state_tx, &hooks, false),
+    )
+}
+
+fn serve(
+    listener: &UnixListener,
+    state_tx: &Sender<StateMsg>,
+    hooks: &ServeHooks,
+    can_shutdown: bool,
+) {
     // Nonblocking, so a connection that went away between `poll` and
     // `accept` cannot park the loop out of the wake descriptor's reach.
     if let Err(e) = listener.set_nonblocking(true) {
@@ -667,12 +697,13 @@ pub fn serve_loop(listener: &UnixListener, state_tx: &Sender<StateMsg>, hooks: &
                 let tx = state_tx.clone();
                 let relay_count = Arc::clone(&hooks.relay_count);
                 let intake = Arc::clone(&hooks.intake);
-                let can_shutdown = hooks.wake.is_some();
-                let spawn_result = std::thread::Builder::new()
-                    .name("chevrond-conn".into())
-                    .spawn(move || {
+                let spawn_result = super::lifecycle::spawn_detached(
+                    "chevrond-conn",
+                    "socket I/O has deadlines and subscription relays exit when the actor drops senders",
+                    move || {
                         handle_connection(conn, &tx, &relay_count, &intake, can_shutdown);
-                    });
+                    },
+                );
                 if let Err(e) = spawn_result {
                     eprintln!("chevrond: failed to spawn handler thread: {e}");
                 }
@@ -705,8 +736,6 @@ mod tests {
         let relay_count = Arc::new(AtomicUsize::new(0));
         let join = std::thread::spawn(move || {
             handle_connection(b, &state_tx, &relay_count, &Intake::default(), false);
-            // Watchers hold senders, so dropping the handler cannot stop the actor.
-            state_tx.send(StateMsg::Shutdown).unwrap();
             state_join.join().unwrap();
         });
         (Client::new(a), join)
@@ -1067,7 +1096,6 @@ mod tests {
                 }
                 response => panic!("watch={watch}: expected a current status: {response:?}"),
             }
-            tx.send(StateMsg::Shutdown).unwrap();
             join.join().unwrap();
         }
     }

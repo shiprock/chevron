@@ -324,7 +324,6 @@ exec "$dir/real" "$@"
     std::fs::write(second.join("edit"), "new").unwrap();
     assert_eq!(scan(second), 1);
     wait_until("replacement standby", 5, || pids().len() == 2);
-    tx.send(state::StateMsg::Shutdown).unwrap();
     actor.join().unwrap();
     for pid in pids() {
         // SAFETY: signal zero only tests whether the child still exists.

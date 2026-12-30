@@ -20,12 +20,14 @@ pub(super) fn record(request_id: String, op: &'static str, outcome: &str, elapse
     let Some(tx) = LOG.get_or_init(|| {
         crate::config::env_dir("CHEVRON_LOG_DIR")?;
         let (tx, rx) = mpsc::sync_channel(256);
-        std::thread::Builder::new()
-            .name("service-log".into())
-            .spawn(move || {
+        super::lifecycle::spawn_detached(
+            "service-log",
+            "one process-wide writer owned by the static LOG channel",
+            move || {
                 write_log(&super::paths::log_path(), &rx);
-            })
-            .ok()?;
+            },
+        )
+        .ok()?;
         Some(tx)
     }) else {
         return;

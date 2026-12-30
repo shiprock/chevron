@@ -191,6 +191,10 @@ mod probe {
         let (tx, rx) = mpsc::channel();
         let path: PathBuf = path.into();
         let started = Instant::now();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the doctor process owns this probe and must return on deadline even if connect blocks"
+        )]
         std::thread::Builder::new()
             .name("doctor-daemon-probe".into())
             .spawn(move || {

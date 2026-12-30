@@ -373,7 +373,6 @@ mod tests {
             let db = state::open_memory_db().unwrap();
             let (tx, join) = state::spawn_no_watcher(state::TTL, db).unwrap();
             assert_eq!(ingest(&tx, &Intake::default()), 2);
-            tx.send(StateMsg::Shutdown).unwrap();
             join.join().unwrap();
 
             assert!(
@@ -417,7 +416,6 @@ mod tests {
                     .to_string_lossy()
                     .contains("-retry-")
             );
-            tx.send(StateMsg::Shutdown).unwrap();
             join.join().unwrap();
 
             let (tx, join) =
@@ -428,7 +426,6 @@ mod tests {
                     .iter()
                     .all(|path| is_reservation_path(path))
             );
-            tx.send(StateMsg::Shutdown).unwrap();
             join.join().unwrap();
         });
     }
@@ -581,7 +578,6 @@ mod tests {
             entries(&dir),
             vec![reservation_path(&dir, "runs-across-restart")]
         );
-        tx.send(StateMsg::Shutdown).unwrap();
         join.join().unwrap();
 
         assert!(spool_event_in(&dir, &start_event("newer"), 3, now));
@@ -596,7 +592,6 @@ mod tests {
         let (tx, join) =
             state::spawn_no_watcher(state::TTL, state::open_db(tmp.path()).unwrap()).unwrap();
         assert_eq!(ingest_from(&dir, &tx, &Intake::default()), 2);
-        tx.send(StateMsg::Shutdown).unwrap();
         join.join().unwrap();
 
         let db = state::open_db(tmp.path()).unwrap();

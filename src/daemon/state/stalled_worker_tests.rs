@@ -11,7 +11,7 @@ struct PausedScan {
 struct Workers {
     tx: Sender<StateMsg>,
     paused: Receiver<PausedScan>,
-    actor: Option<JoinHandle<()>>,
+    actor: Worker,
 }
 
 impl Workers {
@@ -40,12 +40,11 @@ impl Workers {
                 }
             }
         }));
-        let actor = std::thread::spawn(move || run_inner(rx, Duration::from_mins(1), state));
-        Self {
-            tx,
-            paused,
-            actor: Some(actor),
-        }
+        let actor = spawn_actor(tx.clone(), move || {
+            run_inner(rx, Duration::from_mins(1), state);
+        })
+        .unwrap();
+        Self { tx, paused, actor }
     }
 
     fn next_paused(&self) -> PausedScan {
@@ -79,19 +78,32 @@ impl Workers {
     }
 }
 
-impl Drop for Workers {
-    fn drop(&mut self) {
-        let _ = self.tx.send(StateMsg::Shutdown);
-        self.actor.take().unwrap().join().unwrap();
-    }
-}
-
 fn repo_at(root: &Path, name: &str) -> (PathBuf, git2::Repository) {
     let workdir = root.join(name);
     (
         workdir.clone(),
         crate::segments::testutil::init_repo(&workdir),
     )
+}
+
+#[test]
+fn actor_shutdown_does_not_wait_for_a_pending_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, _repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
+    let workers = Workers::start(HashSet::from([root.clone()]));
+    warm_worktree(&root, &workers.tx);
+    let scan = workers.next_paused();
+    std::thread::scope(|scope| {
+        let (done, wait) = mpsc::channel();
+        scope.spawn(move || {
+            workers.actor.join().unwrap();
+            done.send(()).unwrap();
+        });
+        let stopped = wait.recv_timeout(TEST_WAIT);
+        // Release the scan even on timeout so a regression can report failure.
+        scan.release.send(()).unwrap();
+        stopped.expect("actor waited for a pending refresh");
+    });
 }
 
 #[test]

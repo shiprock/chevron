@@ -36,6 +36,135 @@ use std::time::{Duration, Instant, SystemTime};
 use super::{client, listener, paths, spool, state};
 use crate::capture;
 
+type Stop = Box<dyn FnOnce() + Send + Sync>;
+
+/// A long-lived thread whose owner requests shutdown before joining it.
+/// The stop action must wake the worker even if it is idle or already exiting.
+#[must_use = "dropping a worker stops and joins it"]
+pub struct Worker {
+    owned: Option<(Stop, std::thread::JoinHandle<()>)>,
+}
+
+impl Worker {
+    pub(super) fn spawn(
+        name: &'static str,
+        stop: impl FnOnce() + Send + Sync + 'static,
+        run: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            owned: Some((Box::new(stop), spawn_named(name, run)?)),
+        })
+    }
+
+    /// Request shutdown and wait for the worker to finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns the panic payload if the worker panicked.
+    pub fn join(mut self) -> std::thread::Result<()> {
+        finish(&mut self.owned, std::thread::JoinHandle::join).unwrap_or(Ok(()))
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Never resume a worker panic while its owner may already be unwinding.
+        let _ = finish(&mut self.owned, std::thread::JoinHandle::join);
+    }
+}
+
+fn finish<S: FnOnce(), H, R>(owned: &mut Option<(S, H)>, join: impl FnOnce(H) -> R) -> Option<R> {
+    let (stop, handle) = owned.take()?;
+    stop();
+    Some(join(handle))
+}
+
+#[cfg(kani)]
+mod proofs {
+    #[kani::proof]
+    fn stop_precedes_join_exactly_once() {
+        let phase = std::cell::Cell::new(0_u8);
+        let stop = || {
+            assert_eq!(phase.get(), 0);
+            phase.set(1);
+        };
+        let join = |result| {
+            assert_eq!(phase.get(), 1);
+            phase.set(2);
+            result
+        };
+        let result: bool = kani::any();
+        let mut owned = Some((stop, result));
+        if kani::any() {
+            assert_eq!(super::finish(&mut owned, join), Some(result));
+        }
+        // Drop runs on both paths, including after an explicit join.
+        super::finish(&mut owned, join);
+        assert_eq!(phase.get(), 2);
+        assert!(owned.is_none());
+    }
+}
+
+/// A finite job or process-lifetime service. Document the exit condition at
+/// each call site so a new long-lived worker cannot silently lose its owner.
+pub(super) fn spawn_detached(
+    name: &'static str,
+    _exit_condition: &'static str,
+    run: impl FnOnce() + Send + 'static,
+) -> io::Result<()> {
+    spawn_named(name, run).map(drop)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "single spawn point for owned and explicitly detached daemon threads"
+)]
+fn spawn_named(
+    name: &'static str,
+    run: impl FnOnce() + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    // Register before spawn so a slow start cannot look like a clean shutdown.
+    #[cfg(test)]
+    let active = registry::Registration::new(name);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            #[cfg(test)]
+            let _active = active;
+            run();
+        })
+}
+
+#[cfg(test)]
+pub(super) mod registry {
+    use super::{Mutex, PoisonError};
+
+    static LIVE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+    pub(super) struct Registration(&'static str);
+
+    impl Registration {
+        pub(super) fn new(name: &'static str) -> Self {
+            LIVE.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(name);
+            Self(name)
+        }
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+            let index = live.iter().position(|name| *name == self.0).unwrap();
+            live.swap_remove(index);
+        }
+    }
+
+    pub(in crate::daemon) fn names() -> Vec<&'static str> {
+        LIVE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
 /// Idle timeout default; override with `CHEVRON_DAEMON_IDLE_TIMEOUT_MS`.
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
 
@@ -314,7 +443,7 @@ pub fn serve() -> io::Result<()> {
     let retention = capture::RetentionPolicy::from_env();
     let _ = capture::prune_outputs(&outputs, SystemTime::now(), &retention);
 
-    spawn_watchdog(
+    let watchdog = spawn_watchdog(
         &hooks,
         state_tx.clone(),
         Arc::clone(&claim),
@@ -327,9 +456,11 @@ pub fn serve() -> io::Result<()> {
         .filter(|cwd| cwd.is_absolute())
     {
         let tx = state_tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("chevrond-initial-git".into())
-            .spawn(move || listener::warm_worktree(&cwd, &tx));
+        let _ = spawn_detached(
+            "chevrond-initial-git",
+            "one initial worktree lookup, with no receive loop",
+            move || listener::warm_worktree(&cwd, &tx),
+        );
     }
 
     listener::serve_loop(&unix_listener, &state_tx, &hooks);
@@ -341,7 +472,8 @@ pub fn serve() -> io::Result<()> {
     // The flock releases when the process exits.
     hooks.shutting_down.store(true, Ordering::SeqCst);
     hooks.intake.close();
-    let _ = state_tx.send(state::StateMsg::Shutdown);
+    // Spool ingestion can still need the actor to acknowledge a write.
+    drop(watchdog);
     let _ = state_join.join();
     claim.release();
     Ok(())
@@ -365,7 +497,7 @@ fn spawn_watchdog(
     claim: Arc<Claim>,
     outputs: PathBuf,
     retention: capture::RetentionPolicy,
-) -> io::Result<()> {
+) -> io::Result<Worker> {
     let timeout = idle_timeout();
     let tick = if timeout.is_zero() {
         Duration::from_mins(1)
@@ -377,13 +509,16 @@ fn spawn_watchdog(
     let relay_count = Arc::clone(&hooks.relay_count);
     let intake = Arc::clone(&hooks.intake);
     let started = hooks.started;
-    std::thread::Builder::new()
-        .name("chevrond-watchdog".into())
-        .spawn(move || {
+    let (stop, wake) = std::sync::mpsc::channel::<()>();
+    Worker::spawn(
+        "chevrond-watchdog",
+        move || drop(stop),
+        move || {
             let mut last_prune = Instant::now();
             loop {
-                std::thread::sleep(tick);
-                if shutting_down.load(Ordering::SeqCst) {
+                if wake.recv_timeout(tick) != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    || shutting_down.load(Ordering::SeqCst)
+                {
                     return;
                 }
                 if !claim.renew() {
@@ -406,8 +541,8 @@ fn spawn_watchdog(
                     return;
                 }
             }
-        })?;
-    Ok(())
+        },
+    )
 }
 
 /// Try to acquire an exclusive non-blocking flock on `path`. The file is

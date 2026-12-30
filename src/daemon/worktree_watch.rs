@@ -13,7 +13,10 @@ use super::state::{StateMsg, excludes_file, is_fs_change, worktree_watch_dirs_fo
 const MAX_LIVE_WORKTREES: usize = 8;
 const MAX_DIRS_PER_WORKTREE: usize = 128;
 
-pub(super) struct WorktreeWatches(Sender<Message>);
+pub(super) struct WorktreeWatches {
+    tx: Sender<Message>,
+    _worker: super::lifecycle::Worker,
+}
 
 enum Message {
     Add(u64, PathBuf),
@@ -40,9 +43,13 @@ impl WorktreeWatches {
     pub(super) fn spawn(state: Sender<StateMsg>) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
         let events = tx.clone();
-        std::thread::Builder::new()
-            .name("chevrond-worktree-watches".into())
-            .spawn(move || {
+        let stop = tx.clone();
+        let worker = super::lifecycle::Worker::spawn(
+            "chevrond-worktree-watches",
+            move || {
+                let _ = stop.send(Message::Stop);
+            },
+            move || {
                 let mut subscriptions = HashMap::new();
                 let mut pending = HashMap::new();
                 let mut worktrees = BTreeMap::<PathBuf, Worktree>::new();
@@ -86,12 +93,7 @@ impl WorktreeWatches {
                             let Some(root) = subscriptions.remove(&id) else {
                                 continue;
                             };
-                            if let Some(tree) = worktrees.get_mut(&root) {
-                                tree.subscribers -= 1;
-                                if tree.subscribers == 0 {
-                                    worktrees.remove(&root);
-                                }
-                            }
+                            detach(&mut worktrees, &root);
                         }
                         Message::Changed(root, generation, event) => {
                             if let Some(tree) = worktrees.get_mut(&root)
@@ -133,27 +135,34 @@ impl WorktreeWatches {
                         }
                     }
                 }
-            })
-            .ok()?;
-        Some(Self(tx))
+            },
+        )
+        .ok()?;
+        Some(Self {
+            tx,
+            _worker: worker,
+        })
     }
 
     pub(super) fn add(&self, id: u64, cwd: PathBuf) {
-        let _ = self.0.send(Message::Add(id, cwd));
+        let _ = self.tx.send(Message::Add(id, cwd));
     }
 
     pub(super) fn observe(&self, root: PathBuf, replan: bool) {
-        let _ = self.0.send(Message::Observe { root, replan });
+        let _ = self.tx.send(Message::Observe { root, replan });
     }
 
     pub(super) fn remove(&self, id: u64) {
-        let _ = self.0.send(Message::Remove(id));
+        let _ = self.tx.send(Message::Remove(id));
     }
 }
 
-impl Drop for WorktreeWatches {
-    fn drop(&mut self) {
-        let _ = self.0.send(Message::Stop);
+fn detach(worktrees: &mut BTreeMap<PathBuf, Worktree>, root: &Path) {
+    if let Some(tree) = worktrees.get_mut(root) {
+        tree.subscribers -= 1;
+        if tree.subscribers == 0 {
+            worktrees.remove(root);
+        }
     }
 }
 

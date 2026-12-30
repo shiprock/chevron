@@ -195,6 +195,30 @@ shutdown message crossing an actual socket replacement and a stale PID
 pointing to a live bystander. A daemon running an older build needs its
 original CLI or SIGTERM for the first upgrade.
 
+### Worker shutdown
+
+`WorkerShutdown.tla` checks ordinary daemon shutdown and an embedded
+restart. The daemon stops accepting connections, joins the watchdog while
+the actor can still acknowledge spool writes, then joins the actor and its
+worktree watcher. During a restart the fixture joins the actor first and
+keeps the old listener bound until its replacement is ready. A private
+pipe wakes the old listener even after the socket path changes.
+
+TLC checks that owned workers finish before the owner releases its
+resources and that shutdown eventually completes. A subscription relay
+needs its sender to close. The actor must be able to exit without waiting
+for the relay. A pending Git scan can finish independently. The model
+assumes fair scheduling and eventual completion of finite I/O and scans.
+Negative controls omit either wakeup, make the actor wait for the relay
+before dropping its sender, or release resources before joining.
+
+Kani checks the shared stop-and-join operation on both explicit join and
+drop. The isolated `embedded_daemon_releases_workers` test counts threads
+created through the daemon spawn helper and checks for subscriber EOF
+after socket removal. It excludes library-internal and unrelated process
+threads. `actor_shutdown_does_not_wait_for_a_pending_refresh` holds a
+refresh at completion while the actor joins.
+
 ## Command history
 
 `CommandHistory.tla` explores one command ID, duplicate starts, a current

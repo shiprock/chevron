@@ -105,6 +105,8 @@ jobs:
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness proto::v2::proofs
       - name: Verify Git cache admission, freshness, fallback, scan estimates and prompt wait budgets
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness state::proofs
+      - name: Prove worker shutdown ordering
+        run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness lifecycle::proofs
       - name: Verify spool capacity and reservation accounting
         run: cargo kani --lib --no-default-features --features daemon,vendored-libgit2 --harness spool::proofs
       - name: Verify capture size limits, truncation and retention

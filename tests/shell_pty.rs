@@ -3996,7 +3996,8 @@ struct LiveFixture {
     term: Term,
     home: std::path::PathBuf,
     state_tx: std::sync::mpsc::Sender<StateMsg>,
-    state_join: Option<std::thread::JoinHandle<()>>,
+    listener: lifecycle::Worker,
+    state_join: Option<lifecycle::Worker>,
     _daemon_lock: std::fs::File,
     // Owns the socket dir; declared last so it outlives `term` on drop.
     sockdir: tempfile::TempDir,
@@ -4027,7 +4028,7 @@ impl LiveFixture {
         // unlinks our socket and steals the reconnecting subscriber.
         let daemon_lock =
             lifecycle::try_lock_exclusive(&sockdir.path().join("chevrond.lock")).unwrap();
-        let (state_tx, state_join) = Self::start_daemon(sockdir.path(), real_watcher);
+        let (state_tx, state_join, listener) = Self::start_daemon(sockdir.path(), real_watcher);
 
         let home_slot = Arc::new(Mutex::new(std::path::PathBuf::new()));
         let socket_dir = sockdir.path().to_path_buf();
@@ -4069,6 +4070,7 @@ impl LiveFixture {
             term,
             home,
             state_tx,
+            listener,
             state_join: Some(state_join),
             _daemon_lock: daemon_lock,
             sockdir,
@@ -4130,12 +4132,14 @@ impl LiveFixture {
     /// fire its own `FsEvent`s off the `git checkout`s these tests do — which
     /// raced the assertions on fast Linux inotify (CI) while passing on
     /// slower/coalesced macOS `FSEvents` locally (chevron-ffu.6).
+    #[deny(clippy::disallowed_methods)]
     fn start_daemon(
         dir: &std::path::Path,
         real_watcher: bool,
     ) -> (
         std::sync::mpsc::Sender<StateMsg>,
-        std::thread::JoinHandle<()>,
+        lifecycle::Worker,
+        lifecycle::Worker,
     ) {
         // Bind before replacing the public path: concurrent status queries
         // must never see a missing socket and auto-spawn a competing daemon.
@@ -4149,12 +4153,9 @@ impl LiveFixture {
             env!("CARGO_BIN_EXE_chevron").into(),
         )
         .unwrap();
-        let serve_tx = state_tx.clone();
-        std::thread::spawn(move || {
-            listener::serve_loop(&listener_sock, &serve_tx, &listener::ServeHooks::detached());
-        });
+        let listener = listener::spawn_embedded(listener_sock, state_tx.clone()).unwrap();
         std::fs::rename(next_socket, dir.join("chevrond.sock")).unwrap();
-        (state_tx, join)
+        (state_tx, join, listener)
     }
 
     /// Restart the daemon on the same socket. Shutting the old state actor
@@ -4164,12 +4165,12 @@ impl LiveFixture {
     /// Join the old actor before opening its database again, then atomically
     /// replace the listener path. The old listener remains bound until the
     /// rename, so concurrent shell queries cannot auto-spawn a real daemon.
-    /// The old accept thread is reaped when the test process exits.
+    /// Replacing the guard then wakes and joins the old accept loop.
     fn restart_daemon(&mut self, while_offline: impl FnOnce(&std::path::Path)) {
-        self.state_tx.send(StateMsg::Shutdown).unwrap();
         self.state_join.take().unwrap().join().unwrap();
         while_offline(&self.home);
-        let (state_tx, join) = Self::start_daemon(self.sockdir.path(), false);
+        let (state_tx, join, listener) = Self::start_daemon(self.sockdir.path(), false);
+        self.listener = listener;
         self.state_tx = state_tx;
         self.state_join = Some(join);
     }
