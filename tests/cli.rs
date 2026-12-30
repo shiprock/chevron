@@ -45,6 +45,71 @@ fn init_repo(dir: &std::path::Path) {
 }
 
 #[test]
+fn probe_requires_launch_permission_and_reports_exec_errors() {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    // Model a one-shot launcher disappearing before it registers the PID.
+    // Pass the socket as fd 0 so the fixture needs no inheritable descriptors.
+    let dir = TempDir::new().unwrap();
+    for (authorize, program) in [(false, "/bin/sh"), (true, "./missing")] {
+        let (mut parent, peer) = UnixStream::pair().unwrap();
+        let mut child = cmd()
+            .current_dir(dir.path())
+            .args([
+                "--internal-probe-v1",
+                "0",
+                program,
+                "-c",
+                "echo ran > marker",
+            ])
+            .stdin(OwnedFd::from(peer))
+            .spawn()
+            .unwrap();
+        if authorize {
+            parent.write_all(&[1]).unwrap();
+            parent
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut errno = [0; 4];
+            parent.read_exact(&mut errno).unwrap();
+            assert_eq!(i32::from_ne_bytes(errno), libc::ENOENT);
+        }
+        drop(parent);
+        assert!(!child.wait().unwrap().success());
+        assert!(!dir.path().join("marker").exists());
+    }
+}
+
+#[test]
+fn custom_probe_runs_in_the_prompt_directory_after_registration() {
+    let dir = TempDir::new().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        r#"[segments]
+order = ["custom_command", "character"]
+[segment.custom_command]
+command = 'test -f config.toml && printf "ready %s" "$PROBE_ARG"'
+cache_secs = 0
+timeout_ms = 2000
+"#,
+    )
+    .unwrap();
+    cmd()
+        .args(["prompt", "20", "0", "0", "0"])
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("PWD", dir.path())
+        .env("CHEVRON_CONFIG", config)
+        .env("PROBE_ARG", "two words")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ready two words"));
+}
+
+#[test]
 fn config_and_kubeconfig_do_not_wait_for_pipe_writers() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();

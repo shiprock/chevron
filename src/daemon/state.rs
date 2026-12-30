@@ -1988,7 +1988,7 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
 pub fn spawn(ttl: Duration, db: Connection) -> std::io::Result<(Sender<StateMsg>, Worker)> {
     #[cfg(not(test))]
     {
-        spawn_with_scanner(ttl, db, true, git_scan::daemon_executable()?)
+        spawn_with_scanner(ttl, db, true, crate::process::helper_executable()?)
     }
     #[cfg(test)]
     {

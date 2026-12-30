@@ -577,10 +577,23 @@ Linked worktrees retain their shared root across eviction and redispatch.
 The live worktree watcher remains independently owned.
 
 On macOS, launch checks the remaining budget after acquiring the spawn
-lock. A probe shares the right to signal its live group with the waiting
-caller so a short-lived CLI can request termination before returning.
-Nonblocking reap and signaling use the same lock to prevent signaling a
-recycled PID. Only the worker owns the child and waits for exit.
+lock. For a finite probe the CLI starts a copy of Chevron as group leader.
+It waits on a private socket for the worker to register the group ID and
+authorize execution within the deadline. If the CLI exits during spawn,
+the socket closes and the requested program never starts. On authorization
+the helper replaces itself with the target in the same process. The socket
+closes on successful exec or reports the original error on failure.
+Embedded library callers cannot assume their executable supports this
+protocol. They launch directly and rely on the worker remaining alive
+to clean up a late spawn.
+
+Cancellation before registration is remembered. Once registered, the
+waiting caller can signal the group on timeout without waiting for reap.
+After draining the streams the worker observes exit with `waitid(WNOWAIT)`,
+signals any remaining group members, then reaps the leader and returns its
+original status. The caller and worker share a single right to signal the
+group, consumed under a mutex before reap can release the PID. Descendants
+that move to a different group or session escape this mechanism.
 
 These bounds apply to a running process. A hung system call can consume
 capacity indefinitely. Shutdown still joins owned daemon workers and

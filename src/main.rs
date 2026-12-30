@@ -9,6 +9,7 @@ use chevron::weather;
 use chevron::{color, configure, doctor, health, repo_status, segments, shell};
 
 fn main() {
+    chevron::init_probe_launcher();
     std::process::exit(dispatch());
 }
 

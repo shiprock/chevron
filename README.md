@@ -68,7 +68,10 @@ Commands run in the prompt's working directory. Cached output is scoped to the
 command, directory and configured lifetime. Overlapping commands can finish
 in either order. Only the latest reservation can update the cache.
 Use `cache_secs = 0` when changes in environment variables must be reflected
-immediately. The timeout includes output collection. Failed,
+immediately. The timeout includes launch and output collection. Chevron
+terminates any processes still in the command's process group after collecting
+its result, even if the command succeeded and redirected all output. A process
+that creates a separate group or session is outside this cleanup. Failed,
 timed-out, or oversized commands (more than 256 KiB of stdout) are omitted.
 Line breaks in segment text are displayed as `\n` or `\r` so they cannot split
 the prompt or its optional tmux title.

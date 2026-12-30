@@ -9,7 +9,6 @@ use std::io::{self, Read, Write};
 #[cfg(any(feature = "daemon", feature = "host"))]
 use std::os::fd::OwnedFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-#[cfg(feature = "daemon")]
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -227,14 +226,49 @@ impl Supervisor {
 
 // Share only the right to signal a live group. A one-shot CLI may exit as
 // soon as its ticket expires. Request the kill before returning in that case.
-// The mutex serializes signal delivery with nonblocking reap, never wait.
-type Group = Arc<Mutex<Option<libc::pid_t>>>;
+// Cancellation before registration must also stop a late launch.
+#[derive(Default)]
+enum GroupState {
+    #[default]
+    Starting,
+    Live(libc::pid_t),
+    Closed,
+}
+
+type Group = Arc<Mutex<GroupState>>;
 
 fn terminate(group: &Group) {
     let mut live = group.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(pid) = live.take() {
+    if let GroupState::Live(pid) = std::mem::replace(&mut *live, GroupState::Closed) {
         // SAFETY: the leader still reserves this group ID until try_wait.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+}
+
+// Observe without reaping. Even a successful leader may leave descendants
+// that redirected all their streams. Its zombie pins the group ID until
+// the worker or the timing-out caller has finished signaling the group.
+fn exited(child: &Child) -> io::Result<bool> {
+    // SAFETY: siginfo_t is plain C data. Initialize si_pid for WNOHANG.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: waitid writes to our initialized siginfo_t for this child.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if result == 0 {
+            // SAFETY: waitid reports child information or leaves si_pid zero.
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
@@ -262,9 +296,8 @@ impl ChildGuard {
         Self::start(command, None, None)
     }
 
-    /// Spawn `command` as the leader of a new process group. Unless the
-    /// child is reaped through the guard first, drop kills every process
-    /// still in the group, including descendants the child started.
+    /// Spawn `command` as the leader of a new process group. Both
+    /// normal exit and early drop kill any remaining group members.
     ///
     /// Not for a child that calls `setsid` itself: it would then already be
     /// in a process group, and `setsid` fails for a group leader.
@@ -281,16 +314,21 @@ impl ChildGuard {
         group: Option<Group>,
         deadline: Option<Deadline>,
     ) -> io::Result<Self> {
-        let child = launch(command, deadline)?;
-        if let Some(signal) = &group {
-            *signal.lock().unwrap_or_else(PoisonError::into_inner) =
-                libc::pid_t::try_from(child.id()).ok();
-        }
-        Ok(Self {
-            child,
+        let guard = Self {
+            child: launch(command, deadline)?,
             group,
             reaped: false,
-        })
+        };
+        if let Some(signal) = &guard.group {
+            let mut state = signal.lock().unwrap_or_else(PoisonError::into_inner);
+            let cancelled = matches!(*state, GroupState::Closed);
+            // A Unix child ID is a positive pid_t.
+            *state = GroupState::Live(guard.child.id().cast_signed());
+            if cancelled || deadline.is_some_and(|d| d.remaining().is_none()) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        Ok(guard)
     }
 
     /// Consume the command so parent copies of the slave close before
@@ -319,11 +357,7 @@ impl ChildGuard {
         mut command: Command,
         deadline: Deadline,
     ) -> io::Result<(Self, UnixStream)> {
-        let (parent, peer) = {
-            #[cfg(target_os = "macos")]
-            let _guard = spawn_lock();
-            UnixStream::pair()?
-        };
+        let (parent, peer) = socket_pair()?;
         command
             .stdin(OwnedFd::from(peer.try_clone()?))
             .stdout(OwnedFd::from(peer))
@@ -362,16 +396,23 @@ impl ChildGuard {
     ///
     /// Returns the error from [`Child::try_wait`].
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let mut live = self
-            .group
-            .as_ref()
-            .map(|group| group.lock().unwrap_or_else(PoisonError::into_inner));
-        let status = self.child.try_wait()?;
-        if status.is_some()
-            && let Some(pid) = live.as_mut()
+        if !self.reaped
+            && let Some(group) = &self.group
         {
-            **pid = None;
+            match exited(&self.child) {
+                Ok(false) => return Ok(None),
+                Ok(true) => terminate(group),
+                Err(error) => {
+                    if error.raw_os_error() == Some(libc::ECHILD) {
+                        // An external reaper has already released the PID.
+                        *group.lock().unwrap_or_else(PoisonError::into_inner) = GroupState::Closed;
+                        self.reaped = true;
+                    }
+                    return Err(error);
+                }
+            }
         }
+        let status = self.child.try_wait()?;
         self.reaped |= status.is_some();
         Ok(status)
     }
@@ -418,6 +459,113 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn helper_executable() -> io::Result<std::path::PathBuf> {
+    // On Linux, keep using the running image even after an upgrade
+    // replaces or removes the installed executable.
+    let proc_exe = std::path::Path::new("/proc/self/exe");
+    if cfg!(target_os = "linux") && proc_exe.exists() {
+        Ok(proc_exe.to_path_buf())
+    } else {
+        std::env::current_exe()
+    }
+}
+
+const PROBE: &str = "--internal-probe-v1";
+static CLI: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+// Only the actual CLI can exec itself. A library host may have an unrelated
+// command line. Parse before normal dispatch to preserve raw argv bytes.
+#[doc(hidden)]
+pub fn init_probe_launcher() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(PROBE)) {
+        let _ = CLI.set(());
+        return;
+    }
+    let Some(fd) = args
+        .next()
+        .and_then(|arg| arg.to_str()?.parse::<i32>().ok())
+    else {
+        std::process::exit(1);
+    };
+    let Some(program) = args.next() else {
+        std::process::exit(1);
+    };
+    // A CLI exiting during spawn closes the socket without authorizing exec.
+    let mut go = [0_u8];
+    // SAFETY: recv writes at most one byte into go and rejects invalid fds.
+    let received = unsafe { libc::recv(fd, go.as_mut_ptr().cast(), 1, 0) };
+    if received != 1 || go != [1] {
+        std::process::exit(1);
+    }
+    // SAFETY: mark the inherited socket close-on-exec again. Success
+    // delivers EOF to the worker. Failure returns the original errno.
+    let error = if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        io::Error::last_os_error()
+    } else {
+        Command::new(program).args(args).exec()
+    };
+    let bytes = error.raw_os_error().unwrap_or(libc::EIO).to_ne_bytes();
+    // SAFETY: bytes is valid for the duration of send.
+    unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) };
+    std::process::exit(1);
+}
+
+fn socket_pair() -> io::Result<(UnixStream, UnixStream)> {
+    #[cfg(target_os = "macos")]
+    let _guard = spawn_lock();
+    UnixStream::pair()
+}
+
+// Command::spawn can block until after exec. Start a copy of Chevron that
+// cannot exec the target until the worker has published the group's PID.
+fn prepare_probe(command: &mut Command) -> io::Result<Option<UnixStream>> {
+    if CLI.get().is_none() {
+        return Ok(None);
+    }
+    let (parent, peer) = socket_pair()?;
+    let mut helper = Command::new(helper_executable()?);
+    helper
+        .arg(PROBE)
+        .arg(peer.as_raw_fd().to_string())
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (name, value) in command.get_envs() {
+        if let Some(value) = value {
+            helper.env(name, value);
+        } else {
+            helper.env_remove(name);
+        }
+    }
+    if let Some(dir) = command.get_current_dir() {
+        helper.current_dir(dir);
+    }
+    // SAFETY: the closure owns peer through fork. Only fcntl runs in the
+    // child, so the socket remains private across concurrent launches.
+    unsafe {
+        helper.pre_exec(move || {
+            if libc::fcntl(peer.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    *command = helper;
+    Ok(Some(parent))
+}
+
+fn release_probe(mut socket: UnixStream, deadline: Deadline) -> io::Result<()> {
+    let left = deadline.remaining().ok_or(io::ErrorKind::TimedOut)?;
+    socket.set_read_timeout(Some(left))?;
+    socket.write_all(&[1])?;
+    let mut errno = [0; 4];
+    if socket.read(&mut errno[..1])? == 0 {
+        return Ok(());
+    }
+    socket.read_exact(&mut errno[1..])?;
+    Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)))
+}
+
 /// Direct argv execution for finite probes. Callers decide which statuses
 /// and output encodings are meaningful. Each stream has its own byte limit.
 pub(crate) fn output(
@@ -431,12 +579,13 @@ pub(crate) fn output(
     capture(command, timeout, limit)
 }
 
-fn capture(mut command: Command, timeout: Duration, limit: usize) -> io::Result<Output> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    run(command, timeout, limit, &[])
+fn capture(command: Command, timeout: Duration, limit: usize) -> io::Result<Output> {
+    run(command, timeout, limit, &[], |command| {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    })
 }
 
 /// Shell syntax is only for explicitly configured shell commands.
@@ -447,15 +596,17 @@ pub(crate) fn shell_output(
     max_bytes: usize,
 ) -> Option<String> {
     let mut shell = Command::new("sh");
-    shell
-        .args(["-c", command])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    shell.args(["-c", command]);
     if let Some(dir) = cwd {
         shell.current_dir(dir);
     }
-    let result = run(shell, timeout, max_bytes, &[]).ok()?;
+    let result = run(shell, timeout, max_bytes, &[], |command| {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+    })
+    .ok()?;
     if !result.status.success() {
         return None;
     }
@@ -465,16 +616,14 @@ pub(crate) fn shell_output(
 
 /// A renderer needs the real terminal as stdout for capability detection.
 #[cfg(feature = "banner")]
-pub(crate) fn render(
-    mut command: Command,
-    input: &[u8],
-    timeout: Duration,
-) -> io::Result<ExitStatus> {
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    run(command, timeout, 0, input).map(|result| result.status)
+pub(crate) fn render(command: Command, input: &[u8], timeout: Duration) -> io::Result<ExitStatus> {
+    run(command, timeout, 0, input, |command| {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    })
+    .map(|result| result.status)
 }
 
 // Take one chunk at a time so a continuously writable pipe cannot
@@ -506,14 +655,26 @@ fn retryable(e: &io::Error) -> bool {
     )
 }
 
-fn run(mut command: Command, timeout: Duration, limit: usize, input: &[u8]) -> io::Result<Output> {
+fn run(
+    mut command: Command,
+    timeout: Duration,
+    limit: usize,
+    input: &[u8],
+    configure: fn(&mut Command),
+) -> io::Result<Output> {
     static PROBES: Supervisor = Supervisor::new("chevron-probe", 16);
     let deadline = Deadline::after(timeout);
     let input = input.to_vec();
     let group = Group::default();
     let signal = Arc::clone(&group);
     let result = PROBES.run(deadline, move || {
+        let gate = prepare_probe(&mut command)?;
+        configure(&mut command);
         let guard = ChildGuard::spawn_group(&mut command, group, deadline)?;
+        drop(command);
+        if let Some(socket) = gate {
+            release_probe(socket, deadline)?;
+        }
         communicate(guard, deadline, limit, &input)
     });
     if result.is_err() {
@@ -737,6 +898,41 @@ mod tests {
         assert_eq!(result.status.code(), Some(8));
         assert_eq!(result.stdout.len(), 100_000);
         assert_eq!(result.stderr.len(), 100_000);
+    }
+
+    #[test]
+    fn cancellation_before_registration_reaps_a_late_launch() {
+        let group = Group::default();
+        terminate(&group);
+        let result = ChildGuard::spawn_group(
+            Command::new("sleep").arg("30"),
+            Arc::clone(&group),
+            Deadline::after(Duration::from_secs(5)),
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+        assert!(matches!(*group.lock().unwrap(), GroupState::Closed));
+    }
+
+    #[test]
+    fn probe_exit_cleans_redirected_descendants_and_preserves_status() {
+        for code in [0, 8] {
+            let script = format!("sleep 5 </dev/null >/dev/null 2>&1 & echo $!; exit {code}");
+            let result = output("sh", &["-c", &script], Duration::from_secs(10), 128).unwrap();
+            assert_eq!(result.status.code(), Some(code));
+            let pid = std::str::from_utf8(&result.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while exists(pid) {
+                assert!(
+                    Instant::now() < deadline,
+                    "descendant {pid} survived exit {code}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     #[test]

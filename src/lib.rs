@@ -41,6 +41,8 @@ pub mod legacy_cache;
 pub mod output;
 pub mod private_dir;
 pub(crate) mod process;
+#[doc(hidden)]
+pub use process::init_probe_launcher;
 #[cfg(any(feature = "daemon", feature = "host"))]
 pub mod pty;
 pub mod repo_status;

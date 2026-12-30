@@ -22,18 +22,6 @@ pub const COMMAND: &str = "--internal-git-scan-v1";
 pub(super) const SCAN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESULT_BYTES: usize = 64 * 1024;
 
-#[cfg(not(test))]
-pub(super) fn daemon_executable() -> io::Result<std::path::PathBuf> {
-    // On Linux, keep using this daemon's image even after an upgrade
-    // replaces or removes the installed executable.
-    let proc_exe = Path::new("/proc/self/exe");
-    if cfg!(target_os = "linux") && proc_exe.exists() {
-        Ok(proc_exe.to_path_buf())
-    } else {
-        std::env::current_exe()
-    }
-}
-
 // Only the real daemon can exec itself. Embedded actors may be hosted
 // by a test binary or another program with a different CLI.
 static EXECUTABLE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -41,7 +29,7 @@ const INSPECT: &str = "--inspect-v1";
 
 #[cfg(not(test))]
 pub(super) fn enable_helpers() -> io::Result<()> {
-    let _ = EXECUTABLE.set(daemon_executable()?);
+    let _ = EXECUTABLE.set(crate::process::helper_executable()?);
     Ok(())
 }
 
