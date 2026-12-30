@@ -2240,8 +2240,9 @@ fn scripted_foreground_prompt(
     serve: impl FnOnce(&mut std::io::BufReader<std::os::unix::net::UnixStream>) + Send + 'static,
 ) -> String {
     use std::io::{BufReader, ErrorKind};
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixListener;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let repo_dir = TempDir::new().unwrap();
     init_repo(repo_dir.path());
@@ -2263,22 +2264,38 @@ fn scripted_foreground_prompt(
     let server = std::thread::spawn(move || {
         use std::io::Write as _;
         let accept = || {
-            let mut conn = None;
-            wait_until("the foreground prompt to connect", 3, || {
+            // Both HELLOs share one client deadline. On loaded macOS runners
+            // two 20 ms polling sleeps can consume the entire 300 ms budget.
+            let mut probe = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let conn = loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let timeout = i32::try_from(remaining.as_millis()).unwrap();
+                assert!(timeout > 0, "timed out waiting for the foreground prompt");
+                // SAFETY: probe is one writable pollfd and listener keeps its fd open.
+                let ready = unsafe { libc::poll(&raw mut probe, 1, timeout) };
+                if ready < 0 {
+                    let err = std::io::Error::last_os_error();
+                    assert_eq!(err.kind(), ErrorKind::Interrupted, "poll failed: {err}");
+                    continue;
+                }
+                assert_ne!(ready, 0, "timed out waiting for the foreground prompt");
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        conn = Some(stream);
-                        true
+                    Ok((stream, _)) => break stream,
+                    Err(err)
+                        if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => false,
                     Err(err) => panic!("scripted daemon accept failed: {err}"),
                 }
-            });
+            };
             eprintln!(
                 "accepted after {:?} from launch, git_wait_ms={git_wait_ms}, timeout_ms={timeout_ms}",
                 start.elapsed()
             );
-            let conn = conn.unwrap();
             conn.set_nonblocking(false).unwrap();
             conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             conn
