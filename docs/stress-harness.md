@@ -178,10 +178,10 @@ developer pane B (optional):  stress.py watch  ->  read-only client of <root>/t
 
   A boot line records the pid, `$TMUX`, the resolved chevron path and the
   session id. The hooks print nothing to the terminal.
-- **Probe client.** About 25 lines over the Unix socket: `HELLO 1`, then
-  `PROMPT_STATUS <path>` or `VERSION`. The grammar and `key=value`
-  encoding are in `src/daemon/proto.rs:13-39` and `:69-87`, and in
-  `docs/protocol.md`.
+- **Probe client.** An independent client checks the `HELLO 2` response
+  before sending a [JSON Lines](protocol.md) `PROMPT` or `VERSION` request.
+  A temporary `unavailable` prompt reply counts as pending. The convergence
+  check still requires fresh counts within its deadline.
 - **Truth sources.** The journal says what the shells ran.
   `git --no-optional-locks status --porcelain=v2 --branch --no-renames --show-stash`
   says what the repos contain.
@@ -634,7 +634,7 @@ Five known traps:
 **The daemon stays live and is the right one.**
 
 - Invariant, checked once a second:
-  - a fresh connection gets `HELLO 1` within 5 s;
+  - a fresh connection completes the V2 greeting within 5 s;
   - `VERSION` reports the build id of the binary under test;
   - the pid file equals the harness's child, and the child is running.
 - The 5 s matches the daemon's own connection timeout

@@ -1,5 +1,5 @@
 -------------------------- MODULE DaemonOwnership --------------------------
-CONSTANTS Daemons, None, Serialized, SocketStop
+CONSTANTS Daemons, None, Serialized, SocketStop, PinRetry
 
 VARIABLES phase, guard, lock, socket, pidfile, lockRemoved, socketRemoved,
           lastUnlink, stopStage, target, connected, wrongStop
@@ -144,9 +144,23 @@ ProbeLock ==
     /\ UNCHANGED <<phase, guard, lock, socket, pidfile, lockRemoved, socketRemoved,
                    lastUnlink, target, connected, wrongStop>>
 
-DeliverStop ==
+\* Only a legacy version rejection permits a second connection. The
+\* original socket identity must still be current under the ownership lock.
+LegacyReconnect ==
+    /\ SocketStop
     /\ stopStage = "connected"
-    /\ phase[target] = "serving"
+    /\ guard = None
+    /\ socket # None
+    /\ phase[socket] = "serving"
+    /\ ~PinRetry \/ socket = target
+    /\ connected' = socket
+    /\ stopStage' = "legacy"
+    /\ UNCHANGED <<phase, guard, lock, socket, pidfile, lockRemoved, socketRemoved,
+                   lastUnlink, target, wrongStop>>
+
+DeliverStop ==
+    /\ stopStage \in {"connected", "legacy"}
+    /\ phase[IF SocketStop THEN connected ELSE target] = "serving"
     /\ stopStage' = "done"
     /\ wrongStop' = IF SocketStop THEN target # connected
                     ELSE lock \in Daemons \ {target}
@@ -157,7 +171,7 @@ Next ==
     \/ \E d \in Daemons :
           Acquire(d) \/ PublishSocket(d) \/ PublishPid(d) \/ CheckRenew(d) \/ Renew(d)
           \/ CheckRelease(d) \/ UnlinkSocket(d) \/ Exit(d) \/ Crash(d)
-    \/ RemoveLock \/ RemoveSocket \/ ConnectStop \/ ReadStopPid \/ ProbeLock \/ DeliverStop
+    \/ RemoveLock \/ RemoveSocket \/ ConnectStop \/ ReadStopPid \/ ProbeLock \/ LegacyReconnect \/ DeliverStop
 
 Spec == Init /\ [][Next]_vars
 

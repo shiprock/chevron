@@ -105,11 +105,12 @@ def wait_for_daemon(daemon, socket_path):
             client.settimeout(0.1)
             try:
                 client.connect(str(socket_path))
-                client.sendall(b"HELLO 1\n")
+                client.sendall(b"HELLO 2\n")
                 with client.makefile("rb") as response:
-                    if response.readline() == b"HELLO 1\n":
+                    hello = json.loads(response.readline(16384))
+                    if hello.get("op") == "HELLO" and hello.get("proto") == 2:
                         return
-            except OSError:
+            except (OSError, ValueError):
                 pass
         time.sleep(0.02)
     raise RuntimeError("Benchmark daemon did not become ready")

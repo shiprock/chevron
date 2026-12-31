@@ -4,7 +4,10 @@
 //! Foreground prompts can fall back to the local branch when the daemon
 //! cannot answer in time. Standalone status queries can compute inline.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::borrow::Borrow;
+#[cfg(test)]
+use std::io::BufRead;
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -147,10 +150,10 @@ pub fn try_query(cwd: &Path) -> Query {
     let Ok(conn) = connect() else {
         return Query::NoDaemon;
     };
-    query(&conn, cwd, query_timeout()).map_or(Query::Miss, Query::Status)
+    query(conn, cwd, query_timeout()).map_or(Query::Miss, Query::Status)
 }
 
-fn query(conn: &UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus> {
+fn query(conn: UnixStream, cwd: &Path, timeout: Duration) -> Option<RepoStatus> {
     let request = proto::Request::Status(cwd.to_path_buf());
     match request_response(conn, &request, timeout, None)? {
         proto::Response::Status(status) => status,
@@ -194,7 +197,7 @@ pub(super) fn prompt_status(
                 wait,
                 after_command,
             };
-            request_response(&conn, &request, timeout, deadline)
+            request_response(conn, &request, timeout, deadline)
         })
         .ok()
         .flatten();
@@ -246,15 +249,34 @@ fn command_end_us(value: &str) -> Option<u64> {
 }
 
 fn request_response(
-    conn: &UnixStream,
+    conn: UnixStream,
     request: &proto::Request,
     timeout: Duration,
     deadline: Option<Instant>,
 ) -> Option<proto::Response> {
+    transact(conn, request, timeout, deadline, connect)
+        .ok()
+        .map(|(reply, _)| reply)
+}
+
+pub(crate) struct LiveReader {
+    reader: BufReader<RequestSocket>,
+    legacy: bool,
+}
+
+// All daemon clients negotiate here. A reconnect is only allowed before
+// dispatch, on explicit rejection, and must preserve the caller's target.
+fn transact(
+    conn: UnixStream,
+    request: &proto::Request,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    reconnect: impl FnOnce() -> io::Result<UnixStream>,
+) -> io::Result<(proto::Response, LiveReader)> {
     use proto::v2::{self, Answer, Call};
     let deadline = deadline.or_else(|| Instant::now().checked_add(timeout));
     let mut reader = request_reader(conn, timeout, deadline);
-    let mut call = Call::from_request(request)?;
+    let mut call = Call::from_request(request).ok_or(io::ErrorKind::InvalidInput)?;
     if let Call::Prompt {
         after_cmd: true,
         end_us,
@@ -265,39 +287,66 @@ fn request_response(
             .ok()
             .and_then(|s| command_end_us(&s));
     }
-    let hello = exchange_frame(&mut reader, "HELLO 2", v2::LIMIT).ok()?;
+    let hello = exchange_frame(&mut reader, "HELLO 2", v2::LIMIT)?;
     if hello == "ERR unsupported%20version\n" {
-        // Only an explicit rejection before any application bytes allows a
-        // fresh v1 connection. V1 would lossy-convert a non-UTF-8 path.
-        match request {
-            proto::Request::Status(path) | proto::Request::PromptStatusWait { path, .. } => {
-                path.to_str()?;
-            }
-            proto::Request::CmdStart(e) => {
-                e.cwd.to_str()?;
-            }
-            _ => {}
+        if !legacy_paths_fit(request) {
+            return Err(io::ErrorKind::Unsupported.into());
         }
-        time_left(timeout, deadline)?;
-        return request_response_v1(&connect().ok()?, request, timeout, deadline);
+        time_left(timeout, deadline).ok_or(io::ErrorKind::TimedOut)?;
+        drop(reader);
+        let mut reader = handshake(reconnect()?, timeout, deadline)?;
+        let reply = request_response_v1(&mut reader, request)?;
+        return Ok((
+            reply,
+            LiveReader {
+                reader,
+                legacy: true,
+            },
+        ));
     }
-    let Answer::Hello(greeting) = Answer::parse(&hello)? else {
-        return None;
+    if hello.starts_with("HELLO ") {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let Some(Answer::Hello(greeting)) = Answer::parse(&hello) else {
+        return Err(io::ErrorKind::InvalidData.into());
     };
     if !greeting.supports(&call) {
-        return None;
+        return Err(io::ErrorKind::Unsupported.into());
     }
-    let line = exchange_frame(&mut reader, &v2::encode(&call)?, v2::LIMIT).ok()?;
-    Answer::parse(&line)?.response(&call)
+    let encoded = v2::encode(&call).ok_or(io::ErrorKind::InvalidInput)?;
+    let line = exchange_frame(&mut reader, &encoded, v2::LIMIT)?;
+    let reply = Answer::parse(&line)
+        .and_then(|a| a.response(&call))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok((
+        reply,
+        LiveReader {
+            reader,
+            legacy: false,
+        },
+    ))
+}
+
+// V1 converts paths to text. Never redirect a lookup or watch through a
+// lossy conversion when talking to a legacy daemon.
+fn legacy_paths_fit(request: &proto::Request) -> bool {
+    match request {
+        proto::Request::Status(path) | proto::Request::PromptStatusWait { path, .. } => {
+            path.to_str().is_some()
+        }
+        proto::Request::CmdStart(e) => e.cwd.to_str().is_some(),
+        proto::Request::Subscribe(spec) => [&spec.cwd, &spec.shell_cwd, &spec.watch_cwd]
+            .into_iter()
+            .flatten()
+            .all(|p| p.to_str().is_some()),
+        _ => true,
+    }
 }
 
 fn request_response_v1(
-    conn: &UnixStream,
+    reader: &mut BufReader<RequestSocket>,
     request: &proto::Request,
-    timeout: Duration,
-    deadline: Option<Instant>,
-) -> Option<proto::Response> {
-    let mut reader = handshake(conn, timeout, deadline)?;
+) -> io::Result<proto::Response> {
     // Use new wire opcodes so earlier daemons cannot acknowledge a history
     // event before commit. Spool files keep the original interoperable format.
     let mut encoded = proto::encode_request(request);
@@ -308,7 +357,7 @@ fn request_response_v1(
     } {
         encoded.insert_str(opcode.len(), "_DURABLE");
     }
-    let mut response = exchange(&mut reader, &encoded)?;
+    let mut response = exchange(reader, &encoded)?;
     let rejected = |response: &proto::Response| matches!(response, proto::Response::Err(reason) if reason == "malformed request");
     if let proto::Request::PromptStatusWait { path, .. } = request
         && rejected(&response)
@@ -316,7 +365,7 @@ fn request_response_v1(
         // Daemons before PROMPT_STATUS_WAIT accept PROMPT_STATUS on the
         // established connection, with their own wait.
         let legacy = proto::encode_request(&proto::Request::PromptStatus(path.clone()));
-        response = exchange(&mut reader, &legacy)?;
+        response = exchange(reader, &legacy)?;
     }
     if let proto::Request::PromptStatus(cwd) | proto::Request::PromptStatusWait { path: cwd, .. } =
         request
@@ -325,60 +374,78 @@ fn request_response_v1(
         // Older daemons accept STATUS on the established connection.
         // Keep the time already spent on startup and the first exchange.
         let legacy = proto::encode_request(&proto::Request::Status(cwd.clone()));
-        return match exchange(&mut reader, &legacy)? {
-            status @ proto::Response::Status(Some(_)) => Some(status),
-            _ => None,
+        return match exchange(reader, &legacy)? {
+            status @ proto::Response::Status(Some(_)) => Ok(status),
+            _ => Err(io::ErrorKind::InvalidData.into()),
         };
     }
-    Some(response)
+    Ok(response)
 }
 
 fn handshake(
-    conn: &UnixStream,
+    conn: UnixStream,
     timeout: Duration,
     deadline: Option<Instant>,
-) -> Option<BufReader<RequestSocket<'_>>> {
+) -> io::Result<BufReader<RequestSocket>> {
     let mut reader = request_reader(conn, timeout, deadline);
     let hello = proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION));
     match exchange(&mut reader, &hello)? {
         proto::Response::Hello(v) if v == proto::PROTO_VERSION => (),
-        _ => return None,
+        _ => return Err(io::ErrorKind::Unsupported.into()),
     }
-
-    Some(reader)
+    Ok(reader)
 }
 
-/// Preserve any events buffered alongside the ACK. Only the handshake
-/// has a deadline; the live stream can be idle between heartbeats.
+/// Preserve any events buffered alongside the registration reply. Only the
+/// handshake has a deadline. A live stream can idle between heartbeats.
 pub(crate) fn subscribe(
-    conn: &UnixStream,
+    conn: UnixStream,
     spec: proto::SubscribeSpec,
     timeout: Duration,
-) -> Option<impl BufRead + '_> {
-    let mut reader = handshake(conn, timeout, Some(Instant::now().checked_add(timeout)?))?;
-    let request = proto::encode_request(&proto::Request::Subscribe(spec));
-    if !matches!(exchange(&mut reader, &request)?, proto::Response::Ack) {
+) -> Option<LiveReader> {
+    let (proto::Response::Ack, mut live) = transact(
+        conn,
+        &proto::Request::Subscribe(spec),
+        timeout,
+        None,
+        connect,
+    )
+    .ok()?
+    else {
         return None;
+    };
+    live.reader.get_ref().conn.set_read_timeout(None).ok()?;
+    live.reader.get_mut().read_timeout = None;
+    Some(live)
+}
+
+impl LiveReader {
+    pub(crate) fn next_frame(&mut self, line: &mut String) -> Option<proto::Response> {
+        if self.legacy {
+            proto::read_frame(&mut self.reader, line, proto::RESPONSE_LIMIT).ok()?;
+            proto::decode_response(line).ok()
+        } else {
+            proto::read_frame(&mut self.reader, line, proto::v2::LIMIT).ok()?;
+            proto::v2::Notification::parse(line)
+        }
     }
-    conn.set_read_timeout(None).ok()?;
-    reader.get_mut().read_timeout = None;
-    Some(reader)
 }
 
-fn exchange(reader: &mut BufReader<RequestSocket<'_>>, request: &str) -> Option<proto::Response> {
-    proto::decode_response(&exchange_frame(reader, request, proto::RESPONSE_LIMIT).ok()?).ok()
+fn exchange(reader: &mut BufReader<RequestSocket>, request: &str) -> io::Result<proto::Response> {
+    proto::decode_response(&exchange_frame(reader, request, proto::RESPONSE_LIMIT)?)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-pub(crate) fn request_reader(
-    conn: &UnixStream,
+pub(super) fn request_reader<S: Borrow<UnixStream>>(
+    conn: S,
     timeout: Duration,
     deadline: Option<Instant>,
-) -> BufReader<RequestSocket<'_>> {
+) -> BufReader<RequestSocket<S>> {
     BufReader::new(RequestSocket::new(conn, timeout, deadline))
 }
 
-pub(crate) fn exchange_frame(
-    reader: &mut BufReader<RequestSocket<'_>>,
+fn exchange_frame(
+    reader: &mut BufReader<RequestSocket>,
     request: &str,
     limit: u64,
 ) -> io::Result<String> {
@@ -397,15 +464,15 @@ pub(crate) fn exchange_frame(
 
 /// Apply the remaining request deadline on each syscall. A socket timeout
 /// set once before `read_line` or `write_all` applies separately to every syscall.
-pub(crate) struct RequestSocket<'a> {
-    conn: &'a UnixStream,
+pub(super) struct RequestSocket<S = UnixStream> {
+    conn: S,
     deadline: Option<Instant>,
     read_timeout: Option<Duration>,
     write_timeout: Duration,
 }
 
-impl<'a> RequestSocket<'a> {
-    pub(super) fn new(conn: &'a UnixStream, timeout: Duration, deadline: Option<Instant>) -> Self {
+impl<S> RequestSocket<S> {
+    pub(super) fn new(conn: S, timeout: Duration, deadline: Option<Instant>) -> Self {
         Self {
             conn,
             deadline,
@@ -419,35 +486,59 @@ impl<'a> RequestSocket<'a> {
     }
 }
 
-impl Read for RequestSocket<'_> {
+impl<S: Borrow<UnixStream>> Read for RequestSocket<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if let Some(timeout) = self.read_timeout {
             let remaining = time_left(timeout, self.deadline).ok_or(io::ErrorKind::TimedOut)?;
-            super::bound_next_read(self.conn, remaining)?;
+            super::bound_next_read(self.conn.borrow(), remaining)?;
         }
-        self.conn.read(buf)
+        self.conn.borrow().read(buf)
     }
 }
 
-impl Write for RequestSocket<'_> {
+impl<S: Borrow<UnixStream>> Write for RequestSocket<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let remaining =
             time_left(self.write_timeout, self.deadline).ok_or(io::ErrorKind::TimedOut)?;
-        self.conn.set_write_timeout(Some(remaining))?;
-        self.conn.write(buf)
+        self.conn.borrow().set_write_timeout(Some(remaining))?;
+        self.conn.borrow().write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.conn.flush()
+        self.conn.borrow().flush()
     }
 }
 
-pub(super) fn request_shutdown(conn: &UnixStream, deadline: Instant) -> bool {
-    let timeout = Duration::from_secs(2);
+pub(super) fn request_shutdown(
+    conn: UnixStream,
+    deadline: Instant,
+    reconnect: impl FnOnce() -> io::Result<UnixStream>,
+) -> bool {
     matches!(
-        request_response_v1(conn, &proto::Request::Shutdown, timeout, Some(deadline)),
-        Some(proto::Response::Ack)
+        transact(
+            conn,
+            &proto::Request::Shutdown,
+            Duration::from_secs(2),
+            Some(deadline),
+            reconnect
+        ),
+        Ok((proto::Response::Ack, _))
     )
+}
+
+pub(crate) fn version_at(path: &Path, deadline: Instant) -> io::Result<proto::DaemonVersion> {
+    let conn = UnixStream::connect(path)?;
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    match transact(
+        conn,
+        &proto::Request::Version,
+        timeout,
+        Some(deadline),
+        || UnixStream::connect(path),
+    )? {
+        (proto::Response::Version(version), _) => Ok(version),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
 fn time_left(limit: Duration, deadline: Option<Instant>) -> Option<Duration> {
@@ -473,7 +564,7 @@ pub fn try_version() -> Option<proto::DaemonVersion> {
     let conn = connect().ok()?;
     let timeout = diagnostic_timeout();
     match request_response(
-        &conn,
+        conn,
         &proto::Request::Version,
         timeout,
         Some(Instant::now().checked_add(timeout)?),
@@ -579,7 +670,7 @@ pub(crate) fn try_publish_event_with_timeout(req: &proto::Request, timeout: Dura
         return false;
     };
     matches!(
-        request_response(&conn, req, timeout, None),
+        request_response(conn, req, timeout, None),
         Some(proto::Response::Ack)
     )
 }
@@ -701,14 +792,74 @@ mod tests {
 
     #[test]
     fn subscribe_preserves_first_buffered_event() {
+        use proto::v2::{self, Answer, Greeting, Reply};
         let (client, mut daemon) = UnixStream::pair().unwrap();
-        writeln!(daemon, "HELLO {}\nACK\nPING 123", proto::PROTO_VERSION).unwrap();
-        let mut reader = subscribe(&client, proto::SubscribeSpec::default(), TEST_TIMEOUT).unwrap();
+        for body in [Answer::Hello(Greeting::new(false)), Answer::Subscribed] {
+            writeln!(
+                daemon,
+                "{}",
+                v2::encode(&Reply {
+                    request_id: v2::new_id(),
+                    body
+                })
+                .unwrap()
+            )
+            .unwrap();
+        }
+        daemon
+            .write_all(b"{\"op\":\"PING\",\"timestamp_ms\":123}\n")
+            .unwrap();
+        let mut reader = subscribe(client, proto::SubscribeSpec::default(), TEST_TIMEOUT).unwrap();
         daemon.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut line = String::new();
-        proto::read_frame(&mut reader, &mut line, proto::RESPONSE_LIMIT).unwrap();
-        assert_eq!(line, "PING 123\n");
-        assert_eq!(client.read_timeout().unwrap(), None);
+        assert_eq!(
+            reader.next_frame(&mut String::new()),
+            Some(proto::Response::Ping(123))
+        );
+        assert_eq!(reader.reader.get_ref().conn.read_timeout().unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_subscription_reconnects_once_and_keeps_buffered_notifications() {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        let (fallback, mut older) = UnixStream::pair().unwrap();
+        daemon.write_all(b"ERR unsupported%20version\n").unwrap();
+        older.write_all(b"HELLO 1\nACK\nPING 123\n").unwrap();
+        let request = proto::Request::Subscribe(proto::SubscribeSpec::default());
+        let (reply, mut stream) =
+            transact(client, &request, TEST_TIMEOUT, None, || Ok(fallback)).unwrap();
+        assert_eq!(reply, proto::Response::Ack);
+        assert_eq!(
+            stream.next_frame(&mut String::new()),
+            Some(proto::Response::Ping(123))
+        );
+        drop(stream);
+        let mut frames = String::new();
+        daemon.read_to_string(&mut frames).unwrap();
+        assert_eq!(frames, "HELLO 2\n");
+        frames.clear();
+        older.read_to_string(&mut frames).unwrap();
+        assert_eq!(frames, "HELLO 1\nSUBSCRIBE\n");
+    }
+
+    #[test]
+    fn missing_capability_never_opens_a_legacy_connection() {
+        for request in [
+            proto::Request::Shutdown,
+            proto::Request::Subscribe(proto::SubscribeSpec::default()),
+        ] {
+            let (client, mut daemon) = UnixStream::pair().unwrap();
+            let hello = r#"{"op":"HELLO","request_id":"01HW4ZAA00000000000000TEST","instance":"d","proto":2,"binary":"test","schema":"2","build":"test","caps":[]}"#;
+            writeln!(daemon, "{hello}").unwrap();
+            assert!(
+                transact(client, &request, TEST_TIMEOUT, None, || panic!(
+                    "unexpected retry"
+                ))
+                .is_err()
+            );
+            let mut frames = String::new();
+            daemon.read_to_string(&mut frames).unwrap();
+            assert_eq!(frames, "HELLO 2\n");
+        }
     }
 
     /// After `SHUTDOWN` the daemon answers and closes at once. macOS
@@ -727,34 +878,13 @@ mod tests {
 
     /// Like [`try_version`] but with [`TEST_TIMEOUT`].
     fn try_version_patient() -> Option<proto::DaemonVersion> {
-        let conn = UnixStream::connect(paths::socket_path()).ok()?;
-        conn.set_read_timeout(Some(TEST_TIMEOUT)).ok()?;
-        conn.set_write_timeout(Some(TEST_TIMEOUT)).ok()?;
-        let mut reader = BufReader::new(&conn);
-        let mut line = String::new();
-        write_line(
-            &conn,
-            &proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION)),
-        )
-        .ok()?;
-        reader.read_line(&mut line).ok()?;
-        match proto::decode_response(&line).ok()? {
-            proto::Response::Hello(v) if v == proto::PROTO_VERSION => {}
-            _ => return None,
-        }
-        line.clear();
-        write_line(&conn, &proto::encode_request(&proto::Request::Version)).ok()?;
-        reader.read_line(&mut line).ok()?;
-        match proto::decode_response(&line).ok()? {
-            proto::Response::Version(v) => Some(v),
-            _ => None,
-        }
+        version_at(&paths::socket_path(), Instant::now() + TEST_TIMEOUT).ok()
     }
 
     /// Like [`try_query`] but with [`TEST_TIMEOUT`].
     fn try_query_patient(cwd: &Path) -> Option<RepoStatus> {
         let conn = UnixStream::connect(paths::socket_path()).ok()?;
-        query(&conn, cwd, TEST_TIMEOUT)
+        query(conn, cwd, TEST_TIMEOUT)
     }
 
     /// Like [`try_publish_event`] but with [`TEST_TIMEOUT`].
@@ -762,36 +892,10 @@ mod tests {
         let Ok(conn) = UnixStream::connect(paths::socket_path()) else {
             return false;
         };
-        if conn.set_read_timeout(Some(TEST_TIMEOUT)).is_err()
-            || conn.set_write_timeout(Some(TEST_TIMEOUT)).is_err()
-        {
-            return false;
-        }
-        let mut reader = BufReader::new(&conn);
-        let mut line = String::new();
-        if write_line(
-            &conn,
-            &proto::encode_request(&proto::Request::Hello(proto::PROTO_VERSION)),
+        matches!(
+            request_response(conn, req, TEST_TIMEOUT, None),
+            Some(proto::Response::Ack)
         )
-        .is_err()
-        {
-            return false;
-        }
-        if reader.read_line(&mut line).is_err() {
-            return false;
-        }
-        match proto::decode_response(&line) {
-            Ok(proto::Response::Hello(v)) if v == proto::PROTO_VERSION => {}
-            _ => return false,
-        }
-        line.clear();
-        if write_line(&conn, &proto::encode_request(req)).is_err() {
-            return false;
-        }
-        if reader.read_line(&mut line).is_err() {
-            return false;
-        }
-        matches!(proto::decode_response(&line), Ok(proto::Response::Ack))
     }
 
     struct TestDaemon {
@@ -840,12 +944,19 @@ mod tests {
         for _ in 0..4 {
             let daemon = spawn_daemon();
             let mut client = UnixStream::connect(paths::socket_path()).unwrap();
-            drop(subscribe(&client, proto::SubscribeSpec::default(), TEST_TIMEOUT).unwrap());
+            drop(
+                subscribe(
+                    client.try_clone().unwrap(),
+                    proto::SubscribeSpec::default(),
+                    TEST_TIMEOUT,
+                )
+                .unwrap(),
+            );
             client
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let mut idle = UnixStream::connect(paths::socket_path()).unwrap();
-            drop(handshake(&idle, TEST_TIMEOUT, None).unwrap());
+            drop(handshake(idle.try_clone().unwrap(), TEST_TIMEOUT, None).unwrap());
             idle.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let active = names();
             assert!(
@@ -918,7 +1029,7 @@ mod tests {
         let _daemon = spawn_daemon();
         let other = TempDir::new().unwrap();
         let conn = UnixStream::connect(paths::socket_path()).unwrap();
-        assert_eq!(query(&conn, other.path(), TEST_TIMEOUT), None);
+        assert_eq!(query(conn, other.path(), TEST_TIMEOUT), None);
         assert_ne!(try_query(other.path()), Query::NoDaemon);
         unsafe { std::env::remove_var("CHEVRON_SOCKET_DIR") };
     }
@@ -944,7 +1055,7 @@ mod tests {
         let v = try_version_patient().expect("expected a VERSION response");
         assert_eq!(v.binary, env!("CARGO_PKG_VERSION"));
         assert_eq!(v.build, env!("CHEVRON_BUILD_ID"));
-        assert_eq!(v.proto, proto::PROTO_VERSION);
+        assert_eq!(v.proto, proto::v2::VERSION);
         // Schema is a string; just assert it parses as a positive
         // integer rather than hardcoding "2" (which would have to
         // be updated on every schema bump).

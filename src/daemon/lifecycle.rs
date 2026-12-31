@@ -720,7 +720,20 @@ pub fn stop() -> i32 {
     drop(ownership);
 
     let deadline = Instant::now() + STOP_TIMEOUT;
-    if !client::request_shutdown(&conn, deadline) {
+    // A legacy daemon closes after rejecting HELLO 2. Never reconnect
+    // to a successor that took over the path during negotiation.
+    let reconnect = || {
+        let _ownership = try_lock_exclusive(&paths::ownership_lock_path())?;
+        if id.is_none() || file_id(&sock) != id {
+            return Err(io::Error::other("daemon socket replaced"));
+        }
+        let legacy = UnixStream::connect(&sock)?;
+        if file_id(&sock) != id {
+            return Err(io::Error::other("daemon socket replaced"));
+        }
+        Ok(legacy)
+    };
+    if !client::request_shutdown(conn, deadline, reconnect) {
         eprintln!("chevrond: shutdown request failed (the daemon may need an upgrade)");
         return 1;
     }

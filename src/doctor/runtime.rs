@@ -168,10 +168,9 @@ fn scope_check(scope: Option<&str>) -> Check {
 #[cfg(feature = "daemon")]
 mod probe {
     use crate::daemon::client;
-    use crate::daemon::proto::{self, DaemonVersion, Request, Response};
+    use crate::daemon::proto::DaemonVersion;
     use crate::process::{Deadline, Supervisor};
     use std::io::ErrorKind;
-    use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -205,32 +204,11 @@ mod probe {
     }
 
     fn exchange(path: &Path, deadline: Instant) -> Result<DaemonVersion, Failure> {
-        let conn = UnixStream::connect(path).map_err(|e| Failure::Io(e.kind()))?;
-        let mut reader = client::request_reader(
-            &conn,
-            deadline.saturating_duration_since(Instant::now()),
-            Some(deadline),
-        );
-        let mut request = |req| {
-            let text = client::exchange_frame(&mut reader, &proto::encode_request(&req), 4096)
-                .map_err(|e| match e.kind() {
-                    ErrorKind::InvalidData => Failure::InvalidReply,
-                    kind => Failure::Io(kind),
-                })?;
-            proto::decode_response(&text).map_err(|_| Failure::InvalidReply)
-        };
-        match request(Request::Hello(proto::PROTO_VERSION))? {
-            Response::Hello(v) if v == proto::PROTO_VERSION => {}
-            Response::Hello(_) => return Err(Failure::Protocol),
-            Response::Err(reason) if reason == proto::UNSUPPORTED_VERSION => {
-                return Err(Failure::Protocol);
-            }
-            _ => return Err(Failure::InvalidReply),
-        }
-        match request(Request::Version)? {
-            Response::Version(version) => Ok(version),
-            _ => Err(Failure::InvalidReply),
-        }
+        client::version_at(path, deadline).map_err(|e| match e.kind() {
+            ErrorKind::Unsupported => Failure::Protocol,
+            ErrorKind::InvalidData => Failure::InvalidReply,
+            kind => Failure::Io(kind),
+        })
     }
 }
 
@@ -280,7 +258,7 @@ fn daemon_check(path: &Path, expected: bool) -> Check {
                 version.schema,
                 elapsed.as_secs_f64() * 1000.0
             );
-            if version.proto != proto::PROTO_VERSION
+            if !matches!(version.proto, proto::PROTO_VERSION | proto::v2::VERSION)
                 || version.schema != state::CURRENT_SCHEMA_VERSION
             {
                 Check::critical("daemon_connection", "daemon connection", value, restart)
@@ -351,9 +329,7 @@ mod tests {
     use crate::health::Severity;
 
     #[cfg(feature = "daemon")]
-    fn peer(
-        replies: Vec<crate::daemon::proto::Response>,
-    ) -> (tempfile::TempDir, std::thread::JoinHandle<Vec<String>>) {
+    fn peer(replies: Vec<String>) -> (tempfile::TempDir, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Write};
         let tmp = tempfile::tempdir().unwrap();
         let listener =
@@ -369,7 +345,16 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 requests.push(line.trim().to_string());
-                writeln!(stream, "{}", crate::daemon::proto::encode_response(&reply)).unwrap();
+                writeln!(stream, "{reply}").unwrap();
+                if reply == "ERR unsupported%20version" && requests.len() == 1 {
+                    drop(reader);
+                    drop(stream);
+                    stream = listener.accept().unwrap().0;
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    reader = BufReader::new(stream.try_clone().unwrap());
+                }
             }
             requests
         });
@@ -380,7 +365,7 @@ mod tests {
     #[cfg(feature = "daemon")]
     fn daemon_probe_is_read_only_and_reports_version_drift() {
         use crate::daemon::{
-            proto::{DaemonVersion, PROTO_VERSION, Response},
+            proto::v2::{self, Answer, Greeting, Reply},
             state,
         };
         for (binary, schema, expected) in [
@@ -400,29 +385,33 @@ mod tests {
                 Severity::Critical,
             ),
         ] {
-            let (tmp, join) = peer(vec![
-                Response::Hello(PROTO_VERSION),
-                Response::Version(DaemonVersion {
-                    binary: binary.into(),
-                    proto: PROTO_VERSION,
-                    schema,
-                    build: env!("CHEVRON_BUILD_ID").into(),
-                }),
-            ]);
+            let mut version = Greeting::new(false);
+            version.version.binary = binary.into();
+            version.version.schema = schema;
+            let replies = [
+                Answer::Hello(Greeting::new(false)),
+                Answer::Version(version),
+            ]
+            .into_iter()
+            .map(|body| {
+                v2::encode(&Reply {
+                    request_id: v2::new_id(),
+                    body,
+                })
+                .unwrap()
+            })
+            .collect();
+            let (tmp, join) = peer(replies);
             let check = daemon_check(&tmp.path().join("daemon.sock"), true);
             assert_eq!(check.severity, expected, "{}", check.value);
             assert!(check.value.contains("ms"));
-            assert_eq!(
-                join.join().unwrap(),
-                vec![format!("HELLO {PROTO_VERSION}"), "VERSION".into()]
-            );
+            assert_eq!(join.join().unwrap(), ["HELLO 2", r#"{"op":"VERSION"}"#]);
         }
     }
 
     #[test]
     #[cfg(feature = "daemon")]
     fn daemon_probe_distinguishes_missing_stale_and_invalid_protocol() {
-        use crate::daemon::proto::{PROTO_VERSION, Response};
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("daemon.sock");
         assert_eq!(daemon_check(&path, false).severity, Severity::Info);
@@ -430,18 +419,21 @@ mod tests {
         assert!(!path.exists(), "doctor must not start or create a daemon");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(daemon_check(&path, true).value.contains("stale socket"));
-        let (tmp, join) = peer(vec![Response::Hello(PROTO_VERSION + 1)]);
+        let (tmp, join) = peer(vec!["HELLO 3".into()]);
         assert_eq!(
             daemon_check(&tmp.path().join("daemon.sock"), true).severity,
             Severity::Critical
         );
         join.join().unwrap();
-        let (tmp, join) = peer(vec![Response::Err("unsupported version".into())]);
+        let (tmp, join) = peer(vec![
+            "ERR unsupported%20version".into(),
+            "ERR unsupported%20version".into(),
+        ]);
         let check = daemon_check(&tmp.path().join("daemon.sock"), true);
         assert_eq!(check.severity, Severity::Critical, "{}", check.value);
         assert_eq!(check.value, "protocol mismatch");
-        join.join().unwrap();
-        let (tmp, join) = peer(vec![Response::Ack]);
+        assert_eq!(join.join().unwrap(), ["HELLO 2", "HELLO 1"]);
+        let (tmp, join) = peer(vec!["ACK".into()]);
         assert!(
             daemon_check(&tmp.path().join("daemon.sock"), true)
                 .value
@@ -494,7 +486,6 @@ mod tests {
     #[test]
     #[cfg(feature = "daemon")]
     fn stalled_probes_limit_connections_until_workers_exit() {
-        use crate::daemon::proto::{PROTO_VERSION, Response};
         use std::io::ErrorKind;
         use std::time::Duration;
 
@@ -526,7 +517,7 @@ mod tests {
             drop(peers);
         });
 
-        let (tmp, join) = peer(vec![Response::Hello(PROTO_VERSION + 1)]);
+        let (tmp, join) = peer(vec!["HELLO 3".into()]);
         let path = tmp.path().join("daemon.sock");
         loop {
             match probe::version(&path, Duration::from_secs(1)) {
@@ -535,7 +526,7 @@ mod tests {
                 result => panic!("unexpected probe result: {result:?}"),
             }
         }
-        assert_eq!(join.join().unwrap(), [format!("HELLO {PROTO_VERSION}")]);
+        assert_eq!(join.join().unwrap(), ["HELLO 2"]);
     }
 
     #[test]

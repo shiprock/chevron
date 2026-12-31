@@ -1,6 +1,7 @@
 # Configuration  Guard  Check type  Property
 DaemonOwnership Serialized INVARIANT ReleasePreservesSuccessor
 DaemonOwnership SocketStop INVARIANT StopTargetsIntendedDaemon
+DaemonOwnership PinRetry INVARIANT StopTargetsIntendedDaemon
 CommandHistory Durable INVARIANT AcknowledgedSurvives
 CommandHistory Durable INVARIANT UnlinkedSurvives
 HistoryPowerLoss SyncCommit INVARIANT PowerAckSurvives

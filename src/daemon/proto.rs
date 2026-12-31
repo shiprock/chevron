@@ -1,6 +1,6 @@
 //! Wire protocol for the chevrond daemon — line-oriented text over UDS.
 //!
-//! V2 control messages use JSON Lines. See the v2 module and docs/protocol.md.
+//! V2 control and subscription messages use JSON Lines. See the v2 module and docs/protocol.md.
 //!
 //! ## V1 grammar
 //!
@@ -134,7 +134,7 @@ pub(crate) fn read_frame(
 
 pub(crate) mod v2;
 
-/// Legacy version used by v1-only operations and the original codec.
+/// Legacy version used by the original codec and by older peers.
 pub const PROTO_VERSION: u32 = 1;
 
 /// HELLO rejection sent before any other request can be processed.
@@ -194,13 +194,28 @@ pub struct CmdEndEvent {
 /// to follow a repo with `cwd` the filter must be that canonical root
 /// (not a subdirectory inside it); `cmd` events carry the directory the
 /// command ran in. An event without a cwd never matches a filter.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct SubscribeSpec {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "v2::optional_path"
+    )]
     pub cwd: Option<PathBuf>,
     /// Physical shell cwd: accept events from this directory or its ancestors.
     /// Separate from exact `cwd` so older daemons ignore it and send all events.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "v2::optional_path"
+    )]
     pub shell_cwd: Option<PathBuf>,
     /// Directory to watch for an interactive shell, independently of event scope.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "v2::optional_path"
+    )]
     pub watch_cwd: Option<PathBuf>,
 }
 
@@ -209,10 +224,17 @@ pub struct SubscribeSpec {
 /// without bumping the protocol version. cwd is set for `git`
 /// events (the workdir whose state changed); id is set for `cmd`
 /// events (the ULID of the command that fired).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EventPayload {
+    #[serde(rename = "type")]
     pub topic: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "v2::optional_path"
+    )]
     pub cwd: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }
 

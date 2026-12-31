@@ -1,11 +1,12 @@
 # chevrond wire protocol
 
 **Implementation on master.** Chevron 0.11.0 speaks [V1](../src/daemon/proto.rs).
-The dual listener adds [V2 JSON Lines](../src/daemon/proto/v2.rs) for control
-requests. The CLI prefers V2 for Git, command history and daemon version.
-Subscriptions, doctor and the ownership-checked stop client still use V1.
-The [spool](../src/daemon/spool.rs) is unchanged. Proposed live updates,
-stronger freshness guarantees and probe caching remain under `beads_plx-rzh`.
+Current clients use [V2 JSON Lines](../src/daemon/proto/v2.rs) for all
+daemon requests and subscription traffic. The daemon still accepts V1
+clients. A current client retries V1 only after an explicit version
+rejection. The shell helper's stdout and [history spool](../src/daemon/spool.rs)
+retain their existing formats. Sequenced live updates, stronger freshness
+guarantees and probe caching remain proposals under `beads_plx-rzh`.
 
 ## Scope and rationale
 
@@ -116,7 +117,7 @@ directions alternate unless specified.
 
 ```text
 HELLO 2
-{"op":"HELLO","request_id":"01HW4ZAA000000000000000001","proto":2,"binary":"0.11.0","build":"example","schema":"2","instance":"01HW4ZAA000000000000000000","caps":["history","shutdown"]}
+{"op":"HELLO","request_id":"01HW4ZAA000000000000000001","proto":2,"binary":"0.11.0","build":"example","schema":"2","instance":"01HW4ZAA000000000000000000","caps":["history","subscribe","shutdown"]}
 ```
 
 The response above is illustrative. The daemon chooses exactly the requested
@@ -149,11 +150,11 @@ The listener retains the legacy rejection for unknown numeric versions.
 Only the exact rejection above permits a single V1 retry on a new socket.
 Timeout, EOF, a malformed greeting, peer mismatch or any application error
 ends the exchange. Both attempts share the original deadline. Never downgrade
-a non-UTF-8 Git path. Re-negotiate on every new connection.
+a non-UTF-8 path. A missing capability ends the operation without a retry. Re-negotiate on every new connection.
 
 In V2 send one request, read its reply, then reuse or close the stream.
 Abandoning a request closes the socket so a late reply cannot satisfy
-another request. Subscribers use a separate V1 connection.
+another request. A successful subscription turns its connection into a receive-only stream for the client.
 
 ## Transport and encoding
 
@@ -174,7 +175,7 @@ and every subsequent request is one UTF-8 JSON object followed by LF.
   i64 Unix milliseconds. Waits are u64 milliseconds. A command duration must
   also fit SQLite's signed integer. Command and session IDs match
   `[A-Za-z0-9_.-]{1,64}`.
-- Git paths are absolute Unix bytes without NUL. Use a JSON string for
+- Git and subscription paths are absolute Unix bytes without NUL. Use a JSON string for
   UTF-8. For other bytes use `{"pct":"/work/%FF"}`. In this tagged form
   emit `A-Z a-z 0-9 - . _ ~ / : @ + ,` literally and percent-encode every
   other byte. Accept either hex case. The ordinary string `"/work/%FF"`
@@ -186,8 +187,8 @@ and every subsequent request is one UTF-8 JSON object followed by LF.
   `too_large`. A response too large to encode is replaced before writing.
   Unexpected responses fail the operation.
 - The client recomputes its remaining budget on partial transfers. The
-  current server uses a five-second socket timeout per I/O operation.
-  Total server deadlines and connection quotas remain future work.
+  server admits at most 128 connections and bounds each request read and
+  reply write to five seconds. Idle subscriptions wait between frames.
 
 ### Service logs
 
@@ -283,10 +284,31 @@ never be inferred from a successful legacy `STATUS`.
 
 ## Subscriptions and lifecycle
 
+### Subscription streams
+
+The `subscribe` capability carries both Git and command events. A subscription
+can specify an exact `cwd` filter or a `shell_cwd` for events from that
+directory and its ancestors. Omit both for all events. The optional
+`watch_cwd` registers the shell directory independently of those filters.
+
+```text
+{"op":"SUBSCRIBE","shell_cwd":"/src/app/sub","watch_cwd":"/src/app/sub"}
+{"op":"SUBSCRIBED","request_id":"01HW4ZAA000000000000000004"}
+{"op":"EVENT","type":"git","cwd":"/src/app"}
+{"op":"PING","timestamp_ms":1760000000000}
+```
+
+Registration completes before the reply. The client retains any buffered
+frames that follow it. Unsolicited events and heartbeats carry no request
+ID. Command events can also carry the command `id`. The relay uses the same
+bounded mailbox and cancellation rules for both versions. The subscriber
+helper translates notifications to the existing shell-facing line format
+and negotiates again on reconnect.
+
 ### Proposed live Git updates
 
-The optional `live` capability serves the shell's Git view. Keep the v1
-general-purpose event stream for existing consumers. A v2 live subscription
+The optional `live` capability serves the shell's Git view. Keep the existing
+general-purpose subscription stream for other consumers. A v2 live subscription
 takes an absolute shell directory and a scope. `cwd` selects the containing
 worktree and registers interest even outside a repository so a later
 `git init` can be detected. `all` also receives changes from other watched
@@ -366,8 +388,10 @@ spool write is distinct from a daemon ACK.
 `VERSION` returns the greeting fields under the `VERSION` opcode.
 `QUIT` receives an ACK and closes. With `shutdown`, an explicit
 `SHUTDOWN` receives an ACK and requests shutdown. This confirms acceptance
-only. The CLI's stop path keeps its original connection to the verified
-owner and uses V1. Preserve [ownership checks](../src/daemon/lifecycle.rs)
+only. The CLI sends V2 shutdown on its original connection. After an
+explicit version rejection it may reconnect once under the ownership
+lock, checking that the socket identity still matches before and after
+connecting. A replacement aborts the stop. Preserve [ownership checks](../src/daemon/lifecycle.rs)
 through socket cleanup. No client may infer exit from a disconnect alone.
 
 A prompt, diagnostic, build mismatch or negotiation failure must never

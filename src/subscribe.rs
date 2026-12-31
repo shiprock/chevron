@@ -193,7 +193,7 @@ fn connect_and_relay(
     let Ok(conn) = crate::daemon::client::connect() else {
         return Outcome::ConnectFailed;
     };
-    let Some(mut reader) = crate::daemon::client::subscribe(&conn, spec, CONNECT_TIMEOUT) else {
+    let Some(mut reader) = crate::daemon::client::subscribe(conn, spec, CONNECT_TIMEOUT) else {
         return Outcome::ConnectFailed;
     };
     let mut line = String::new();
@@ -202,9 +202,9 @@ fn connect_and_relay(
         return Outcome::ShellGone;
     }
     loop {
-        if proto::read_frame(&mut reader, &mut line, proto::RESPONSE_LIMIT).is_err() {
+        let Some(resp) = reader.next_frame(&mut line) else {
             return Outcome::Disconnected;
-        }
+        };
         // A shell that died without closing us down (killed, crashed)
         // leaves a helper nothing ever writes to — and so one that
         // never met the failed write below: it sat on its relay for
@@ -213,18 +213,10 @@ fn connect_and_relay(
         if parent_id() != shell {
             return Outcome::ShellGone;
         }
-        let Ok(resp) = proto::decode_response(&line) else {
-            // Malformed line — log to stderr (visible only when the
-            // helper isn't backgrounded) and keep going. The protocol
-            // is forward-compatible, so this should be rare.
-            eprintln!("chevron subscribe: malformed line: {line:?}");
-            continue;
-        };
         if matches!(resp, proto::Response::Event(_))
             || (live_shell && matches!(resp, proto::Response::Ping(_)))
         {
-            // Re-emit the canonical encoded form (trims any leading
-            // whitespace / spurious CR that BufReader preserves).
+            // Keep the shell-facing line format independent of the socket codec.
             if writeln!(stdout, "{}", proto::encode_response(&resp)).is_err() {
                 // Shell's read end of our stdout closed — parent gone.
                 return Outcome::ShellGone;

@@ -142,9 +142,10 @@ and conditional execution cannot be verified statically.
 ### Daemon request logs
 
 `chevron daemon version` reports the CLI's preferred protocol and the version
-negotiated with the running daemon. Git queries, foreground prompts, version
-checks and command history prefer [V2 JSON Lines](docs/protocol.md).
-Older daemons still work. Live subscription streams keep using V1.
+negotiated with the running daemon. All daemon operations use
+[V2 JSON Lines](docs/protocol.md), including live subscriptions, doctor
+and shutdown. The CLI can reconnect using V1 when an older daemon explicitly
+rejects V2. Existing V1 clients can still use a current daemon.
 
 For opt-in diagnostics set `CHEVRON_LOG_DIR` **in the daemon environment**
 to an existing absolute directory you own with mode 0700. For example, on

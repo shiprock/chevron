@@ -94,7 +94,7 @@ class Interrupted(Exception):
     """A signal asked the driver to stop."""
 
 
-# Daemon wire protocol (src/daemon/proto.rs), spoken independently of
+# Daemon wire protocol (src/daemon/proto/v2.rs), spoken independently of
 # Chevron's own decoder so a wire-format regression cannot hide.
 
 _SAFE = frozenset(range(0x21, 0x7F)) - {0x25}
@@ -117,6 +117,17 @@ def pct_decode(text):
 
 
 def parse_reply(line):
+    if isinstance(line, dict):
+        # Normalize JSON counts for the same oracle used by the private
+        # scanner's text format and the synthetic checker fixtures.
+        kind = line["op"]
+        if kind == "ERR" and line.get("code") == "unavailable":
+            # Discovery missed the prompt budget. The convergence check
+            # still requires fresh counts within the original deadline.
+            return "PENDING", {}
+        if kind == "GIT":
+            kind = {"fresh": "OK", "recent": "RECENT", "branch": "BRANCH", "none": "NONE"}[line["state"]]
+        return kind, {k: str(v) for k, v in line.items()}
     kind, _, rest = line.partition(" ")
     fields = {}
     for token in rest.split():
@@ -125,17 +136,36 @@ def parse_reply(line):
     return kind, fields
 
 
-def daemon_call(sock_path, requests, timeout=5.0):
-    """Send requests after HELLO on a fresh connection; return the replies."""
+def daemon_call(sock_path, request, timeout=5.0):
+    """Require V2 on the private daemon started by this harness."""
+    def read_frame(stream):
+        line = stream.readline(16384)
+        if not line.endswith(b"\n"):
+            raise OSError("incomplete daemon frame")
+        try:
+            frame = json.loads(line)
+        except ValueError as err:
+            raise OSError("invalid daemon JSON") from err
+        if not isinstance(frame, dict) or not frame.get("request_id"):
+            raise OSError(f"invalid daemon reply {frame!r}")
+        return frame
+
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(timeout)
         conn.connect(str(sock_path))
-        conn.sendall("".join(f"{r}\n" for r in ["HELLO 1", *requests]).encode())
+        conn.sendall(b"HELLO 2\n")
         with conn.makefile("rb") as stream:
-            replies = [stream.readline().decode().rstrip("\n") for _ in range(len(requests) + 1)]
-    if replies[0] != "HELLO 1":
-        raise OSError(f"bad handshake {replies[0]!r}")
-    return replies[1:]
+            hello = read_frame(stream)
+            if hello.get("op") != "HELLO" or hello.get("proto") != 2:
+                raise OSError(f"bad handshake {hello!r}")
+            conn.sendall((json.dumps(request) + "\n").encode())
+            reply = read_frame(stream)
+            expected = "GIT" if request["op"] == "PROMPT" else "VERSION"
+            if expected == "GIT" and reply.get("op") == "ERR" and reply.get("code") == "unavailable":
+                return reply
+            if reply.get("op") != expected:
+                raise OSError(f"expected {expected}, got {reply!r}")
+            return reply
 
 
 def parse_porcelain(text):
@@ -169,7 +199,7 @@ def wait_for_daemon(daemon, sock):
         if daemon.poll() is not None:
             raise HarnessFault(f"daemon exited with {daemon.returncode} at startup")
         try:
-            return daemon_call(sock, ["VERSION"], timeout=0.5)[0]
+            return daemon_call(sock, {"op": "VERSION"}, timeout=0.5)
         except OSError:
             if time.monotonic() > deadline:
                 raise HarnessFault("daemon did not answer HELLO within 5 s") from None
@@ -997,7 +1027,7 @@ class Run:
 
     def prompt_status(self, path):
         try:
-            return daemon_call(self.sock, [f"PROMPT_STATUS {pct_encode(str(path))}"])[0]
+            return daemon_call(self.sock, {"op": "PROMPT", "path": str(path), "wait_ms": 100, "after_cmd": False})
         except OSError as err:
             raise Violation("daemon", f"no PROMPT_STATUS reply within 5 s ({err})") from None
 
@@ -1055,7 +1085,7 @@ class Run:
             raise Violation("daemon", f"the daemon {how}")
         start = time.monotonic()
         try:
-            reply = daemon_call(self.sock, ["VERSION"])[0]
+            reply = daemon_call(self.sock, {"op": "VERSION"})
         except OSError as err:
             raise Violation("daemon", f"no reply to HELLO and VERSION within 5 s ({err})") from None
         self.hello_ms.append((time.monotonic() - start) * 1000)
@@ -1659,14 +1689,13 @@ class GitTrial:
             raise HarnessFault(f"unknown operation {op}")
 
     def prompt(self, repo, wait, after):
-        request = f"PROMPT_STATUS_WAIT {pct_encode(str(repo))} wait_ms={wait} after_cmd={int(after)}"
-        return daemon_call(self.sock, [request])[0]
+        return daemon_call(self.sock, {"op": "PROMPT", "path": str(repo), "wait_ms": wait, "after_cmd": bool(after)})
 
     def fresh(self, repo):
         deadline = time.monotonic() + EVENTUAL
         while True:
             reply = self.prompt(repo, 1000, True)
-            if reply.partition(" ")[0] not in ("BRANCH", "PENDING") or time.monotonic() >= deadline:
+            if parse_reply(reply)[0] not in ("BRANCH", "PENDING") or time.monotonic() >= deadline:
                 return reply
             time.sleep(FAST_GAP)
 
@@ -1889,6 +1918,10 @@ class SelfTest(unittest.TestCase):
     def test_parse_reply(self):
         kind, f = parse_reply("OK repo_name=a%20b branch=r1-main staged=1 stashed=0")
         self.assertEqual((kind, f["repo_name"], f["staged"]), ("OK", "a b", "1"))
+        self.assertEqual(parse_reply({"op": "GIT", "state": "fresh", "staged": 2})[1]["staged"], "2")
+        self.assertEqual(parse_reply({"op": "GIT", "state": "branch"})[0], "BRANCH")
+        self.assertEqual(parse_reply({"op": "ERR", "code": "unavailable"}), ("PENDING", {}))
+        self.assertEqual(parse_reply({"op": "ERR", "code": "malformed"})[0], "ERR")
         self.assertEqual(parse_reply("PENDING"), ("PENDING", {}))
 
     def test_porcelain(self):

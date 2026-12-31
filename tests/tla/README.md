@@ -8,7 +8,9 @@ to, and the assumptions that bound the checks.
 
 [WireProtocol.tla](WireProtocol.tla) checks a single negotiation with a
 two-tick budget and up to two V2 exchanges. Only the exact version rejection
-permits a V1 reconnect. The second socket shares the deadline. Two V2 replies
+permits a V1 reconnect. A missing capability ends negotiation. A successful
+subscription ends control traffic on that stream. The second socket shares
+the deadline. Two V2 replies
 have distinct request IDs and the corresponding service records carry the
 same IDs. The five mutations in `counterexamples.txt` remove one guard each.
 
@@ -193,14 +195,14 @@ the daemon that accepted the connection, even if the path is rebound.
 | `Acquire`, `PublishSocket`, `PublishPid` | `serve` holds the state-directory lock while acquiring the runtime flock, replacing the previous socket path, and publishing the PID. |
 | `RemoveLock`, `RemoveSocket`, `CheckRenew`, `Renew` | Runtime cleanup can unlink either path. The watchdog checks socket identity and repairs the runtime files under the state-directory lock. |
 | `CheckRelease`, `UnlinkSocket`, `Exit` | `Claim::drop` keeps the startup guard if publishing the PID fails. On later failures and shutdown it reacquires the guard before checking socket identity and removing owned files. |
-| `ConnectStop`, `DeliverStop` | `stop` connects to the socket under the state-directory lock, releases the lock, and requests shutdown on that connection. |
+| `ConnectStop`, `LegacyReconnect`, `DeliverStop` | Stop uses the original connection. A V1 reconnect must find the same socket under the ownership lock. Disabling `PinRetry` allows a replacement daemon to receive shutdown. |
 
 The model assumes upgraded daemons use the same state directory and its
 lock file survives runtime cleanup. It abstracts syscall failures and PID
 or inode reuse. The [lifecycle integration tests](../cli.rs) exercise a
 shutdown message crossing an actual socket replacement and a stale PID
-pointing to a live bystander. A daemon running an older build needs its
-original CLI or SIGTERM for the first upgrade.
+pointing to a live bystander. They also replace the socket before a V1
+retry and check that the replacement sees no connection.
 
 ### Worker shutdown
 

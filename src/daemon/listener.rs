@@ -23,7 +23,7 @@ use super::client::RequestSocket;
 use super::git_scan::{self, Discovery};
 use crate::process::Deadline;
 
-use super::proto::{self, EventPayload, Request, Response};
+use super::proto::{self, EventPayload, Request, Response, v2::Notification};
 use super::state::{
     HistoryWrite, Intake, LifecycleEvent, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber,
 };
@@ -147,7 +147,15 @@ fn serve_connection(
             }
         }
         Ok(Request::Hello(proto::v2::VERSION)) => {
-            return serve_json(conn, reader, state_tx, intake, can_shutdown);
+            return serve_json(
+                conn,
+                reader,
+                state_tx,
+                intake,
+                can_shutdown,
+                relay_count,
+                cancel,
+            );
         }
         Ok(Request::Hello(_)) => {
             let _ = send_resp(conn, &Response::Err(proto::UNSUPPORTED_VERSION.into()));
@@ -238,51 +246,71 @@ fn serve_connection(
                 }
             }
             Request::Subscribe(spec) => {
-                // Synchronously register with the actor so we ACK only
-                // after subscription is durable — no events lost
-                // between ACK and registration.
-                let (event_tx, event_rx) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_CAP);
-                let (reply_tx, reply_rx) = mpsc::channel();
-                if state_tx
-                    .send(StateMsg::Subscribe {
-                        subscriber: Subscriber {
-                            sender: event_tx,
-                            cwd_filter: spec.cwd,
-                            shell_cwd: spec.shell_cwd,
-                        },
-                        watch_cwd: spec.watch_cwd,
-                        tx: state_tx.clone(),
-                        reply: reply_tx,
-                    })
-                    .is_err()
-                {
-                    let _ = send_resp(conn, &Response::Err("state thread gone".into()));
-                    return;
+                match Registered::open(state_tx, spec) {
+                    Ok(registered) => {
+                        if send_resp(conn, &Response::Ack).is_ok() {
+                            registered.relay(conn, relay_count, cancel, relay_loop);
+                        }
+                    }
+                    Err(reason) => {
+                        let _ = send_resp(conn, &Response::Err(reason.into()));
+                    }
                 }
-                let Ok(subscription) = reply_rx.recv_timeout(Duration::from_secs(1)) else {
-                    let _ = send_resp(conn, &Response::Err("subscribe timed out".into()));
-                    return;
-                };
-                if send_resp(conn, &Response::Ack).is_err() {
-                    return;
-                }
-                // Idle relays wait on the mailbox. Each outgoing frame
-                // still has a fresh write deadline.
-                let _ = conn.set_read_timeout(None);
-                let _relay = RelayGuard::new(Arc::clone(relay_count), cancel);
-                // A relay waits on its mailbox, so closing the socket alone
-                // would leave it asleep until the next peer check.
-                cancel.on_cancel(move || drop(subscription));
-                relay_loop(&event_rx, conn, HEARTBEAT_INTERVAL);
                 return;
             }
         }
     }
 }
 
+// Register before acknowledging, and own the mailbox until the reply is
+// delivered. A failed write drops the registration just like a disconnect.
+struct Registered {
+    events: Receiver<EventPayload>,
+    subscription: super::state::Subscription,
+}
+
+impl Registered {
+    fn open(tx: &Sender<StateMsg>, spec: proto::SubscribeSpec) -> Result<Self, &'static str> {
+        let (sender, events) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_CAP);
+        let (reply, registered) = mpsc::channel();
+        tx.send(StateMsg::Subscribe {
+            subscriber: Subscriber {
+                sender,
+                cwd_filter: spec.cwd,
+                shell_cwd: spec.shell_cwd,
+            },
+            watch_cwd: spec.watch_cwd,
+            tx: tx.clone(),
+            reply,
+        })
+        .map_err(|_| "state thread gone")?;
+        let subscription = registered
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|_| "subscribe timed out")?;
+        Ok(Self {
+            events,
+            subscription,
+        })
+    }
+
+    fn relay(
+        self,
+        conn: &UnixStream,
+        count: &Arc<AtomicUsize>,
+        cancel: &super::lifecycle::Cancellation,
+        run: fn(&Receiver<EventPayload>, &UnixStream, Duration),
+    ) {
+        let _ = conn.set_read_timeout(None);
+        let _relay = RelayGuard::new(Arc::clone(count), cancel);
+        // Closing the socket alone cannot wake a relay waiting on its mailbox.
+        cancel.on_cancel(move || drop(self.subscription));
+        run(&self.events, conn, HEARTBEAT_INTERVAL);
+    }
+}
+
 // Keep the same reader across frames, including a pipelined v2 upgrade.
 fn read_request(
-    reader: &mut BufReader<RequestSocket<'_>>,
+    reader: &mut BufReader<RequestSocket<&UnixStream>>,
     line: &mut String,
     limit: u64,
     timeout: Duration,
@@ -302,10 +330,12 @@ fn write_frame(conn: &UnixStream, bytes: &[u8]) -> std::io::Result<()> {
 
 fn serve_json(
     conn: &UnixStream,
-    mut reader: BufReader<RequestSocket<'_>>,
+    mut reader: BufReader<RequestSocket<&UnixStream>>,
     state_tx: &Sender<StateMsg>,
     intake: &Intake,
     can_shutdown: bool,
+    relay_count: &Arc<AtomicUsize>,
+    cancel: &super::lifecycle::Cancellation,
 ) {
     use proto::v2::{self, Answer, Call, Greeting, Reply};
     use std::os::unix::ffi::OsStrExt;
@@ -319,6 +349,7 @@ fn serve_json(
         let request_id = v2::new_id();
         let mut close = false;
         let mut shutdown = false;
+        let mut registered = None;
         let commit = |id: String, event| {
             if lifecycle_ack(state_tx, intake, event) == Response::Ack {
                 Answer::Ack { id: Some(id) }
@@ -359,6 +390,18 @@ fn serve_json(
                     ("CMD_START", commit(e.id.clone(), LifecycleEvent::Start(e)))
                 }
                 Some(Call::CmdEnd(e)) => ("CMD_END", commit(e.id.clone(), LifecycleEvent::End(e))),
+                Some(Call::Subscribe(spec)) => {
+                    registered = Registered::open(state_tx, spec).ok();
+                    close = true;
+                    (
+                        "SUBSCRIBE",
+                        if registered.is_some() {
+                            Answer::Subscribed
+                        } else {
+                            Answer::error("unavailable")
+                        },
+                    )
+                }
                 Some(Call::Quit) => {
                     close = true;
                     ("QUIT", Answer::Ack { id: None })
@@ -370,28 +413,41 @@ fn serve_json(
                 Some(Call::Shutdown) => ("SHUTDOWN", Answer::error("unsupported")),
             }
         };
-        let mut reply = Reply { request_id, body };
-        let Some(mut encoded) = v2::encode(&reply).or_else(|| {
-            reply.body = Answer::error("too_large");
-            v2::encode(&reply)
-        }) else {
-            return;
-        };
-        encoded.push('\n');
-        let sent = write_frame(conn, encoded.as_bytes()).is_ok();
-        let outcome = match &reply.body {
-            _ if !sent => "write_failed",
-            Answer::Err { code } => code,
-            _ => "ok",
-        };
-        super::service_log::record(reply.request_id, op, outcome, start.elapsed());
+        let sent = send_json_reply(conn, Reply { request_id, body }, op, start);
         if shutdown {
             super::lifecycle::request_shutdown();
+        }
+        if sent && let Some(registered) = registered {
+            registered.relay(conn, relay_count, cancel, relay_json);
         }
         if !sent || shutdown || close {
             return;
         }
     }
+}
+
+fn send_json_reply(
+    conn: &UnixStream,
+    mut reply: proto::v2::Reply,
+    op: &'static str,
+    start: Instant,
+) -> bool {
+    use proto::v2::{self, Answer};
+    let Some(mut encoded) = v2::encode(&reply).or_else(|| {
+        reply.body = Answer::error("too_large");
+        v2::encode(&reply)
+    }) else {
+        return false;
+    };
+    encoded.push('\n');
+    let sent = write_frame(conn, encoded.as_bytes()).is_ok();
+    let outcome = match &reply.body {
+        _ if !sent => "write_failed",
+        Answer::Err { code } => code,
+        _ => "ok",
+    };
+    super::service_log::record(reply.request_id, op, outcome, start.elapsed());
+    sent
 }
 
 /// Subscriber-relay loop. Owns the receiver end of a bounded mailbox
@@ -407,12 +463,33 @@ fn serve_json(
 /// not count a dead shell as an attached subscriber for the rest of a
 /// 60 s window.
 pub fn relay_loop(rx: &Receiver<EventPayload>, conn: &UnixStream, heartbeat: Duration) {
+    relay_frames(rx, conn, heartbeat, |frame| {
+        send_resp(conn, &frame.into_response()).is_ok()
+    });
+}
+
+fn relay_json(rx: &Receiver<EventPayload>, conn: &UnixStream, heartbeat: Duration) {
+    relay_frames(rx, conn, heartbeat, |frame| {
+        let Some(mut encoded) = proto::v2::encode(&frame) else {
+            return false;
+        };
+        encoded.push('\n');
+        write_frame(conn, encoded.as_bytes()).is_ok()
+    });
+}
+
+fn relay_frames(
+    rx: &Receiver<EventPayload>,
+    conn: &UnixStream,
+    heartbeat: Duration,
+    send: impl Fn(Notification) -> bool,
+) {
     let poll = heartbeat.min(Duration::from_secs(1));
     let mut last_ping = Instant::now();
     loop {
         match rx.recv_timeout(poll) {
             Ok(event) => {
-                if send_resp(conn, &Response::Event(event)).is_err() {
+                if !send(Notification::Event(event)) {
                     return;
                 }
                 last_ping = Instant::now();
@@ -425,7 +502,7 @@ pub fn relay_loop(rx: &Receiver<EventPayload>, conn: &UnixStream, heartbeat: Dur
                     let ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-                    if send_resp(conn, &Response::Ping(ts)).is_err() {
+                    if !send(Notification::Ping { timestamp_ms: ts }) {
                         return;
                     }
                     last_ping = Instant::now();

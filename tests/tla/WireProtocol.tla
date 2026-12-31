@@ -10,7 +10,7 @@ Init == /\ phase = "hello2" /\ clock = 0 /\ limit = 2
         /\ reason = "none" /\ stream = 1 /\ replies = <<>> /\ logs = <<>>
 
 Hello == /\ phase = "hello2" /\ clock < limit
-         /\ reason' \in {"accepted", "unsupported", "bad", "closed"}
+         /\ reason' \in {"accepted", "unsupported", "missingCapability", "bad", "closed"}
          /\ phase' = CASE reason' = "accepted" -> "json"
                         [] reason' = "unsupported" \/ ~ExplicitOnly -> "retry"
                         [] OTHER -> "done"
@@ -31,10 +31,11 @@ Call == /\ phase = "json" /\ clock < limit
         /\ LET id == IF FreshId THEN Len(replies) + 1 ELSE 1
            IN /\ replies' = Append(replies, id)
               /\ logs' = Append(logs, IF MatchLog THEN id ELSE stream)
-        /\ phase' \in {phase,"done"}
+        \* A subscription is terminal. Its unsolicited frames are not calls.
+        /\ phase' \in {phase,"relay","done"}
         /\ UNCHANGED <<clock,limit,reason,stream>>
 
-Tick == /\ phase # "done" /\ clock < limit
+Tick == /\ phase \notin {"done", "relay"} /\ clock < limit
         /\ clock' = clock + 1
         /\ UNCHANGED <<phase,limit,reason,stream,replies,logs>>
 
@@ -42,7 +43,11 @@ V1Call == /\ phase = "legacy" /\ clock < limit
           /\ phase' = "done"
           /\ UNCHANGED <<clock,limit,reason,stream,replies,logs>>
 
-Next == V1Call \/ Hello \/ Reconnect \/ Legacy \/ Call \/ Tick
+Disconnect == /\ phase = "relay"
+              /\ phase' = "done"
+              /\ UNCHANGED <<clock,limit,reason,stream,replies,logs>>
+
+Next == Disconnect \/ V1Call \/ Hello \/ Reconnect \/ Legacy \/ Call \/ Tick
 Spec == Init /\ [][Next]_vars
 ExplicitRejection == phase \in {"retry","hello1","legacy"} => reason = "unsupported"
 SeparateStreams == phase \in {"hello1","legacy"} => stream = 2

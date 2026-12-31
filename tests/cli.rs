@@ -2068,6 +2068,91 @@ fn displaced_daemon_exits_on_sigterm_and_spares_its_successor() {
     assert_serving(&daemon, &second);
 }
 
+#[cfg(feature = "daemon")]
+#[test]
+fn stop_negotiates_v2_and_never_retries_on_a_successor() {
+    use std::io::{BufReader, ErrorKind, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    for (legacy, replace) in [(false, false), (true, false), (true, true)] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("chevrond.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut child = KillOnDrop(
+            cmd()
+                .args(["daemon", "stop"])
+                .env("CHEVRON_SOCKET_DIR", dir.path())
+                .env_remove("CHEVRON_NO_DAEMON")
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let accept = || {
+            let mut client = None;
+            wait_until("stop connection", 3, || {
+                client = listener.accept().ok();
+                client.is_some()
+            });
+            let conn = client.unwrap().0;
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            BufReader::new(conn)
+        };
+        let mut client = accept();
+        assert_eq!(read_socket_line(&mut client), "HELLO 2\n");
+        if replace {
+            std::fs::rename(&path, dir.path().join("old.sock")).unwrap();
+            let successor = UnixListener::bind(&path).unwrap();
+            successor.set_nonblocking(true).unwrap();
+            client
+                .get_mut()
+                .write_all(b"ERR unsupported%20version\n")
+                .unwrap();
+            drop(client);
+            wait_until("stop to refuse replacement", 3, || {
+                assert_eq!(
+                    successor.accept().unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+                child.0.try_wait().unwrap().is_some()
+            });
+            assert!(!child.0.wait().unwrap().success());
+            assert_eq!(
+                successor.accept().unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            continue;
+        }
+        if legacy {
+            client
+                .get_mut()
+                .write_all(b"ERR unsupported%20version\n")
+                .unwrap();
+            drop(client);
+            client = accept();
+            assert_eq!(read_socket_line(&mut client), "HELLO 1\n");
+            client.get_mut().write_all(b"HELLO 1\n").unwrap();
+            assert_eq!(read_socket_line(&mut client), "SHUTDOWN\n");
+            client.get_mut().write_all(b"ACK\n").unwrap();
+        } else {
+            writeln!(client.get_mut(), r#"{{"op":"HELLO","request_id":"01HW4ZAA00000000000000TESA","instance":"d","proto":2,"binary":"test","schema":"2","build":"test","caps":["shutdown"]}}"#).unwrap();
+            assert_eq!(read_socket_line(&mut client), "{\"op\":\"SHUTDOWN\"}\n");
+            writeln!(
+                client.get_mut(),
+                r#"{{"op":"ACK","request_id":"01HW4ZAA00000000000000TEST"}}"#
+            )
+            .unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+        wait_until("stop to finish", 3, || {
+            child.0.try_wait().unwrap().is_some()
+        });
+        assert!(child.0.wait().unwrap().success());
+    }
+}
+
 /// A shutdown message on an existing connection targets the accepting daemon.
 #[test]
 fn shutdown_connection_stays_with_its_daemon_across_socket_replacement() {
@@ -2870,13 +2955,10 @@ fn history_and_spool_in_the_runtime_directory_move_to_the_state_directory() {
 #[cfg(all(feature = "daemon", any(target_os = "linux", target_os = "macos")))]
 mod daemon_resources {
     use super::{TempDir, init_repo, wait_until};
-    use chevron::daemon::{
-        listener,
-        proto::{self, Request, Response, SubscribeSpec},
-        state,
-    };
+    use chevron::daemon::{listener, state};
     use predicates::prelude::*;
-    use std::io::{BufRead, BufReader, Write};
+    use serde_json::{Value, json};
+    use std::io::{BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::time::{Duration, Instant};
 
@@ -2930,40 +3012,23 @@ mod daemon_resources {
         conn.get_ref()
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut ask = |request| {
-            writeln!(conn.get_mut(), "{}", proto::encode_request(&request)).unwrap();
-            let mut line = String::new();
-            conn.read_line(&mut line).unwrap();
-            proto::decode_response(&line).unwrap()
+        let mut ask = |request: &str| -> Value {
+            writeln!(conn.get_mut(), "{request}").unwrap();
+            serde_json::from_str(&super::read_socket_line(&mut conn)).unwrap()
         };
-        assert!(matches!(
-            ask(Request::Hello(proto::PROTO_VERSION)),
-            Response::Hello(_)
-        ));
+        assert_eq!(ask("HELLO 2")["proto"], 2);
         // Initial watch registration may revoke the first scan.
+        let prompt = json!({"op":"PROMPT","path":repo,"wait_ms":1000,"after_cmd":false});
         wait_until("scanner result", 5, || {
-            matches!(
-                ask(Request::PromptStatusWait {
-                    path: repo.to_path_buf(),
-                    wait: Duration::from_secs(1),
-                    after_command: false
-                }),
-                Response::Status(Some(_))
-            )
+            let reply = ask(&prompt.to_string());
+            reply["op"] == "GIT" && reply["state"] == "fresh"
         });
-        assert_eq!(
-            ask(Request::Subscribe(SubscribeSpec {
-                cwd: Some(repo.to_path_buf()),
-                watch_cwd: Some(repo.to_path_buf()),
-                ..Default::default()
-            })),
-            Response::Ack
-        );
-        let mut line = String::new();
-        conn.read_line(&mut line).unwrap();
-        assert!(
-            matches!(proto::decode_response(&line), Ok(Response::Event(event)) if event.topic == "git" && event.cwd.as_deref() == Some(repo))
-        );
+        let subscribe = json!({"op":"SUBSCRIBE","cwd":repo,"watch_cwd":repo});
+        assert_eq!(ask(&subscribe.to_string())["op"], "SUBSCRIBED");
+        let event: Value = serde_json::from_str(&super::read_socket_line(&mut conn)).unwrap();
+        assert_eq!(event["op"], "EVENT");
+        assert_eq!(event["type"], "git");
+        assert_eq!(event["cwd"], json!(repo));
         conn
     }
 
@@ -4902,6 +4967,50 @@ fn weather_never_caches_in_the_working_directory() {
             .success();
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
+}
+
+#[cfg(feature = "daemon")]
+#[test]
+fn current_doctor_and_subscriber_use_json_on_a_real_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+    let logs = TempDir::new().unwrap();
+    std::fs::set_permissions(logs.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let daemon = DaemonGuard::start_with_env(&[("CHEVRON_LOG_DIR", logs.path().to_str().unwrap())]);
+    let doctor = daemon
+        .cmd()
+        .args(["doctor", "--json"])
+        .env("HOME", logs.path())
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let check = report["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|section| section["checks"].as_array().unwrap())
+        .find(|check| check["name"] == "daemon_connection")
+        .unwrap();
+    assert!(
+        check["value"].as_str().unwrap().contains("protocol 2"),
+        "{check}"
+    );
+
+    let _sub = KillOnDrop(
+        daemon
+            .cmd()
+            .arg("subscribe")
+            .env_remove("CHEVRON_SUBSCRIBE_RECONNECT")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("V2 subscription registration", 5, || {
+        std::fs::read_to_string(logs.path().join("chevrond.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|line| line["op"] == "SUBSCRIBE" && line["outcome"] == "ok")
+    });
 }
 
 #[cfg(feature = "daemon")]

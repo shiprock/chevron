@@ -1,5 +1,8 @@
-//! JSON Lines control frames after the positional HELLO 2 greeting.
-use super::{CmdEndEvent, CmdStartEvent, DaemonVersion, Request, Response, hex_nibble};
+//! JSON Lines frames after the positional HELLO 2 greeting.
+use super::{
+    CmdEndEvent, CmdStartEvent, DaemonVersion, EventPayload, Request, Response, SubscribeSpec,
+    hex_nibble,
+};
 use crate::segments::git::RepoStatus;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, Error as _};
 use serde::{Deserialize, Serialize};
@@ -130,6 +133,7 @@ pub(crate) enum Call {
     },
     CmdStart(CmdStartEvent),
     CmdEnd(CmdEndEvent),
+    Subscribe(SubscribeSpec),
     Quit,
     Shutdown,
     #[serde(other)]
@@ -151,6 +155,10 @@ impl Call {
         let call = decode(frame)?;
         let valid = match &call {
             Self::Status { path } | Self::Prompt { path, .. } => valid_path(path),
+            Self::Subscribe(spec) => [&spec.cwd, &spec.shell_cwd, &spec.watch_cwd]
+                .into_iter()
+                .flatten()
+                .all(|p| valid_path(p.as_os_str().as_bytes())),
             Self::CmdStart(e) => {
                 valid_id(&e.id)
                     && valid_id(&e.session_id)
@@ -168,6 +176,8 @@ impl Call {
     pub(crate) fn from_request(r: &Request) -> Option<Self> {
         Some(match r {
             Request::Version => Self::Version,
+            Request::Shutdown => Self::Shutdown,
+            Request::Subscribe(spec) => Self::Subscribe(spec.clone()),
             Request::Status(p) => Self::Status {
                 path: p.as_os_str().as_bytes().to_vec(),
             },
@@ -205,7 +215,7 @@ pub(crate) struct Greeting {
 impl Greeting {
     pub(crate) fn new(can_shutdown: bool) -> Self {
         static INSTANCE: OnceLock<String> = OnceLock::new();
-        let mut caps = vec!["history".into()];
+        let mut caps = vec!["history".into(), "subscribe".into()];
         if can_shutdown {
             caps.push("shutdown".into());
         }
@@ -223,7 +233,12 @@ impl Greeting {
     pub(crate) fn supports(&self, call: &Call) -> bool {
         self.version.proto == VERSION
             && valid_id(&self.instance)
-            && (call.history_id().is_none() || self.caps.iter().any(|s| s == "history"))
+            && match call {
+                Call::Shutdown => self.caps.iter().any(|s| s == "shutdown"),
+                Call::Subscribe(_) => self.caps.iter().any(|s| s == "subscribe"),
+                Call::CmdStart(_) | Call::CmdEnd(_) => self.caps.iter().any(|s| s == "history"),
+                _ => true,
+            }
     }
 }
 pub(crate) fn new_id() -> String {
@@ -242,6 +257,7 @@ pub(crate) enum Answer {
     Hello(Greeting),
     Version(Greeting),
     Git(Git),
+    Subscribed,
     Ack {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -291,6 +307,9 @@ impl Answer {
             (Self::Version(v), Call::Version) if v.version.proto == VERSION => {
                 Response::Version(v.version)
             }
+            (Self::Ack { id: None }, Call::Shutdown) | (Self::Subscribed, Call::Subscribe(_)) => {
+                Response::Ack
+            }
             (Self::Ack { id: Some(id) }, _) if call.history_id() == Some(&id) => Response::Ack,
             (Self::Git(Git::None), Call::Prompt { .. } | Call::Status { .. }) => {
                 Response::Status(None)
@@ -321,6 +340,49 @@ impl Answer {
         })
     }
 }
+// Unsolicited frames follow SUBSCRIBED. They have no request ID.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum Notification {
+    Event(EventPayload),
+    Ping { timestamp_ms: i64 },
+}
+
+impl Notification {
+    pub(crate) fn parse(frame: &str) -> Option<Response> {
+        decode::<Self>(frame).map(Self::into_response)
+    }
+
+    pub(crate) fn into_response(self) -> Response {
+        match self {
+            Self::Event(event) => Response::Event(event),
+            Self::Ping { timestamp_ms } => Response::Ping(timestamp_ms),
+        }
+    }
+}
+
+pub(super) mod optional_path {
+    use serde::{Deserializer, Serializer};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::{ffi::OsString, path::PathBuf};
+
+    #[allow(clippy::ref_option)] // Serde passes the field by reference to serialize_with.
+    pub fn serialize<S: Serializer>(
+        value: &Option<PathBuf>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(p) => super::path::serialize(p.as_os_str().as_bytes(), serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<PathBuf>, D::Error> {
+        let bytes = super::path::deserialize(de)?;
+        Ok(Some(PathBuf::from(OsString::from_vec(bytes))))
+    }
+}
+
 // JSON strings stay readable. Only a non-UTF-8 path needs a tagged byte form.
 // A literal "%FF" in a normal string is never interpreted as an escape.
 pub(super) mod path {
@@ -440,6 +502,56 @@ mod tests {
                 assert_eq!(unescape(&encoded).as_deref(), Some(input));
             }
         }
+    }
+
+    #[test]
+    fn subscription_filters_and_events_preserve_raw_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/a\n%\xff".to_vec()));
+        let spec = SubscribeSpec {
+            shell_cwd: Some(path.clone()),
+            watch_cwd: Some(path.clone()),
+            cwd: None,
+        };
+        let encoded = encode(&Call::Subscribe(spec.clone())).unwrap();
+        assert!(
+            matches!(Call::parse(&format!("{encoded}\n")), Some(Call::Subscribe(decoded)) if decoded == spec)
+        );
+        for field in ["cwd", "shell_cwd", "watch_cwd"] {
+            for invalid in [r#""relative""#, r#""/bad\u0000""#, r#"{"pct":"/%GG"}"#] {
+                let frame = format!("{{\"op\":\"SUBSCRIBE\",\"{field}\":{invalid}}}\n");
+                assert!(Call::parse(&frame).is_none(), "{frame}");
+            }
+        }
+        let event = EventPayload {
+            topic: "git".into(),
+            cwd: Some(path),
+            id: None,
+        };
+        let encoded = encode(&Notification::Event(event.clone())).unwrap();
+        assert_eq!(
+            Notification::parse(&format!("{encoded}\n")),
+            Some(Response::Event(event))
+        );
+    }
+
+    #[test]
+    fn require_capabilities_and_operation_specific_acknowledgments() {
+        let mut greeting = Greeting::new(false);
+        let subscribe = Call::Subscribe(SubscribeSpec::default());
+        assert!(greeting.supports(&subscribe));
+        assert!(!greeting.supports(&Call::Shutdown));
+        greeting.caps.clear();
+        assert!(!greeting.supports(&subscribe));
+        assert!(Answer::Subscribed.response(&Call::Shutdown).is_none());
+        assert!(Answer::Ack { id: None }.response(&subscribe).is_none());
+        assert!(
+            Answer::Ack {
+                id: Some("id".into())
+            }
+            .response(&Call::Shutdown)
+            .is_none()
+        );
     }
 
     #[test]
