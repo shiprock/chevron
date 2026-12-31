@@ -3411,7 +3411,8 @@ mod tests {
     }
 
     fn check_in_place_ref_change(move_upstream: bool) {
-        use super::super::listener::{handle_prompt_status, handle_status};
+        use super::super::listener::handle_status;
+        use crate::process::Deadline;
         use crate::segments::testutil::{init_repo, one_ahead_of_upstream};
         let tmp = tempfile::TempDir::new().unwrap();
         let repo = init_repo(tmp.path());
@@ -3428,12 +3429,38 @@ mod tests {
         let status = handle_status(tmp.path(), &tx);
         assert!(matches!(status, Response::Status(Some(s)) if s.ahead == 1));
 
+        // Give discovery and the actor time to reply, but no time to wait
+        // for a scan. A listener timeout could mask a stale cache hit.
+        let prompt = || {
+            let found = git_scan::discover(tmp.path(), Deadline::after(git_scan::SCAN_TIMEOUT))
+                .unwrap()
+                .unwrap();
+            let (reply, response) = mpsc::channel();
+            tx.send(StateMsg::GetPromptStatus {
+                workdir: found.workdir,
+                git_dir: found.git_dir,
+                branch: found.branch.branch,
+                detached: found.branch.detached,
+                stamp: found.stamp,
+                command_end_us: None,
+                reply,
+                snapshot_ready: mpsc::channel().0,
+                deadline: Instant::now(),
+                tx: tx.clone(),
+            })
+            .unwrap();
+            let (status, wait) = response.recv_timeout(git_scan::SCAN_TIMEOUT).unwrap();
+            assert!(wait.is_none());
+            status
+        };
+        assert!(matches!(prompt(), Response::Status(Some(s)) if s.ahead == 1));
+
         // No rename or watcher event. Neither ref name changes.
         std::fs::write(repo.commondir().join(name), format!("{target}\n")).unwrap();
-        let first = handle_prompt_status(tmp.path(), &tx, Duration::ZERO, false);
+        let first = prompt();
         let full = handle_status(tmp.path(), &tx);
         actor.join().unwrap();
-        assert!(matches!(first, Response::Branch(_)), "{first:?}");
+        assert_eq!(first, Response::Refreshing(None));
         assert!(
             matches!(&full, Response::Status(Some(s)) if s.ahead == 0),
             "{full:?}"
