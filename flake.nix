@@ -129,7 +129,7 @@
                   --skip segments::custom_command::tests::run_simple_command
                   --skip segments::custom_command::tests::short_command_ttl_does_not_prune_a_live_long_entry
                   --skip segments::custom_command::tests::uncached_without_cache_dir
-                  --skip weather::location::tests::location_cmd_used_when_no_lat_lon
+                  --skip weather::location::tests::location_command_cannot_fall_through_to_the_network
                 )
               fi
               cargoWithProfile test --locked --lib -- "''${filters[@]}"

@@ -54,6 +54,10 @@ impl Workers {
     // These tests need a submitted request. Daemon startup's best-effort
     // warmup can exhaust the 10 ms discovery budget before sending one.
     fn warm(&self, workdir: &Path) {
+        self.zero_wait(workdir, false);
+    }
+
+    fn zero_wait(&self, workdir: &Path, after_command: bool) -> Response {
         let repo = git2::Repository::open(workdir).unwrap();
         let branch = RepoStatus::branch_only(&repo);
         let (reply, response) = mpsc::channel();
@@ -64,15 +68,16 @@ impl Workers {
                 branch: branch.branch,
                 detached: branch.detached,
                 stamp: MetadataStamp::of(&repo),
-                command_end_us: None,
+                command_end_us: after_command.then_some(0),
                 reply,
                 snapshot_ready: mpsc::channel().0,
                 deadline: Instant::now(),
                 tx: self.tx.clone(),
             })
             .unwrap();
-        let (_, wait) = response.recv_timeout(TEST_WAIT).unwrap();
+        let (status, wait) = response.recv_timeout(TEST_WAIT).unwrap();
         assert!(wait.is_none(), "unexpected scan waiter for {workdir:?}");
+        status
     }
 
     #[track_caller]
@@ -242,16 +247,11 @@ fn enter_cannot_revive_counts_while_the_command_scan_is_pending() {
         Response::Status(Some(_))
     ));
     std::fs::write(root.join("new"), "edit").unwrap();
-    let branch = Response::Branch(RepoStatus::branch_only(&repo));
-    assert_eq!(
-        handle_prompt_status(&root, &workers.tx, Duration::ZERO, true),
-        branch
-    );
+    // The listener renders Refreshing(None) as branch-only. Check
+    // the actor's actual answer to both requests, even on a busy host.
+    assert_eq!(workers.zero_wait(&root, true), Response::Refreshing(None));
     let scan = workers.next_paused();
-    assert_eq!(
-        handle_prompt_status(&root, &workers.tx, Duration::ZERO, false),
-        branch
-    );
+    assert_eq!(workers.zero_wait(&root, false), Response::Refreshing(None));
     assert_eq!(workers.cached(&root, repo.path()), None);
     scan.release.send(()).unwrap();
     assert_eq!(workers.wait_for_cache(&root, repo.path()).untracked, 1);
@@ -265,10 +265,7 @@ fn command_during_an_older_scan_still_warms_the_next_prompt() {
     workers.warm(&root);
     let old = workers.next_paused();
     std::fs::write(root.join("new"), "edit").unwrap();
-    assert!(matches!(
-        handle_prompt_status(&root, &workers.tx, Duration::ZERO, true),
-        Response::Branch(_)
-    ));
+    assert_eq!(workers.zero_wait(&root, true), Response::Refreshing(None));
     old.release.send(()).unwrap();
     // A zero-wait caller has no waiter to schedule a retry for it.
     let fresh = workers.next_paused();
