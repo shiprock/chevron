@@ -1583,28 +1583,21 @@ fn late_report_from_previous_command_preserves_scrollback() {
     }
 }
 
-#[test]
-fn cursor_reports_resume_after_the_late_reply_is_drained() {
-    if !zsh_available() {
-        return;
-    }
-    for missed in [1, 2] {
-        // A fixed delay from the query can expire before Zsh even starts
-        // its read. Hold the reply until the real read has timed out.
-        let t = Term::spawn_customized(
-            Dsr::HoldQuery(missed),
-            ROWS,
-            COLS,
-            Render::Sync,
-            |home, _| {
-                // Only widen the late-reply drain for the test driver. Leave
-                // the initial read and the duplicate-report drain untouched.
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(home.join(".zshrc"))
-                    .unwrap()
-                    .write_all(
-                        br#"
+fn hold_cursor_report(query: usize) -> Term {
+    Term::spawn_customized(
+        Dsr::HoldQuery(query),
+        ROWS,
+        COLS,
+        Render::Sync,
+        |home, _| {
+            // Only widen the late-reply drain for the test driver. Leave
+            // the initial read and the duplicate-report drain untouched.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(home.join(".zshrc"))
+                .unwrap()
+                .write_all(
+                    br#"
 functions -c _chevron_drain_reports _test_drain_reports
 _chevron_drain_reports() {
     if [[ "$2" == 30 ]]; then
@@ -1615,16 +1608,31 @@ _chevron_drain_reports() {
     fi
 }
 "#,
-                    )
-                    .unwrap();
-            },
-        );
+                )
+                .unwrap();
+        },
+    )
+}
+
+fn reply_during_drain(t: &Term, row: usize) {
+    t.wait_for_raw("late cursor report drain", |raw| {
+        find_subslice(raw, b"\x1b]9;chevron-test-drain\x07").is_some()
+    });
+    t.send(&format!("\x1b[{row};1R"));
+}
+
+#[test]
+fn cursor_reports_resume_after_the_late_reply_is_drained() {
+    if !zsh_available() {
+        return;
+    }
+    for missed in [1, 2] {
+        // A fixed delay from the query can expire before Zsh even starts
+        // its read. Hold the reply until the real read has timed out.
+        let t = hold_cursor_report(missed);
         t.send_line("echo first-output");
-        t.wait_for_raw("late cursor report drain", |raw| {
-            find_subslice(raw, b"\x1b]9;chevron-test-drain\x07").is_some()
-        });
         // Preexec sampled row 2, precmd sampled row 3 after the echo.
-        t.send(&format!("\x1b[{};1R", missed + 1));
+        reply_during_drain(&t, missed + 1);
         t.wait_for("prompt after the late report", |s| {
             chevron_rows(s).len() == 1 && prompt_ready(s)
         });
@@ -2718,6 +2726,26 @@ fn dsr_slower_than_read_budget_degrades_cleanly() {
     );
 }
 
+// Hold only the first preexec reply. Delaying every reply also risks
+// timing out the next command's unrelated color correction on a busy runner.
+fn type_during_preexec(text: &str) -> Term {
+    let t = hold_cursor_report(1);
+    t.send_line("true");
+    t.wait_for_raw("preexec DSR query", |raw| {
+        find_subslice(raw, DSR_QUERY).is_some()
+    });
+    // The cursor is below the single collapsed command row. A typed R ends
+    // the read early, so the reply must arrive in the sweep, after Zsh
+    // has collected any remaining keystrokes from the burst.
+    if text.contains('R') {
+        t.send(text);
+        reply_during_drain(&t, 2);
+    } else {
+        t.send(&format!("{text}\x1b[2;1R"));
+    }
+    t
+}
+
 /// Printable input typed DURING the preexec DSR exchange — after the
 /// pending-input probe passed, before the delayed response arrives.
 /// `read -d 'R'` consumes the keystrokes ahead of the response; the
@@ -2730,16 +2758,7 @@ fn typed_input_racing_slow_dsr_is_reinjected_not_eaten() {
     if !zsh_available() {
         return;
     }
-    let t = Term::spawn_zsh(Dsr::Delayed(Duration::from_millis(150)));
-    t.send_line("true");
-    // The query on the wire means the probe has already passed and
-    // `read -d 'R'` owns the tty; the response is 150 ms out. Type into
-    // that window. (No capital `R` in the text — the truncation path
-    // has its own test below.)
-    t.wait_for_raw("preexec DSR query", |raw| {
-        count_subslices(raw, DSR_QUERY) >= 1
-    });
-    t.send("echo rescued");
+    let t = type_during_preexec("echo rescued");
     // The keystrokes were consumed unechoed; their only legitimate way
     // back is the re-injection popping into the next edit buffer.
     t.wait_for("typed-ahead line re-injected into the edit buffer", |s| {
@@ -2749,11 +2768,7 @@ fn typed_input_racing_slow_dsr_is_reinjected_not_eaten() {
     t.wait_for("re-injected command to execute", |s| {
         lines(s).iter().any(|l| l == "rescued")
     });
-    // Same slow-runner hazard as the truncation test below: precmd's
-    // delayed exchange can outlast a quiet-window settle, so wait for the
-    // prompt before asserting on the recolored rows.
     t.wait_for("prompt after the re-injected command", prompt_ready);
-    t.wait_settled(Duration::from_millis(400));
 
     assert_eq!(
         t.with_screen(chevron_rows),
@@ -2779,14 +2794,7 @@ fn typed_r_truncating_the_exchange_reinjects_the_line_intact() {
     if !zsh_available() {
         return;
     }
-    let t = Term::spawn_zsh(Dsr::Delayed(Duration::from_millis(150)));
-    t.send_line("true");
-    t.wait_for_raw("preexec DSR query", |raw| {
-        count_subslices(raw, DSR_QUERY) >= 1
-    });
-    // Ends in the truncating `R` with nothing after it, so the tty
-    // queue holds only the late response for the sweep to absorb.
-    t.send("echo TAG_R");
+    let t = type_during_preexec("echo TAG_R");
     t.wait_for("truncated typeahead re-injected intact", |s| {
         last_nonempty(s).ends_with("echo TAG_R")
     });
@@ -2794,11 +2802,7 @@ fn typed_r_truncating_the_exchange_reinjects_the_line_intact() {
     t.wait_for("re-injected command to execute", |s| {
         lines(s).iter().any(|l| l == "TAG_R")
     });
-    // The second cycle's precmd runs a delayed DSR exchange and the
-    // straggler sweep before it paints; on a slow runner those pauses
-    // outlast a quiet-window settle, so wait for the prompt itself.
     t.wait_for("prompt after the re-injected command", prompt_ready);
-    t.wait_settled(Duration::from_millis(400));
 
     assert_eq!(
         t.with_screen(chevron_rows),
@@ -2832,12 +2836,7 @@ fn typed_burst_split_by_r_reinjects_in_order() {
     if !zsh_available() {
         return;
     }
-    let t = Term::spawn_zsh(Dsr::Delayed(Duration::from_millis(150)));
-    t.send_line("true");
-    t.wait_for_raw("preexec DSR query", |raw| {
-        count_subslices(raw, DSR_QUERY) >= 1
-    });
-    t.send("echo BRAVO");
+    let t = type_during_preexec("echo BRAVO");
     t.wait_for("whole burst re-injected in typing order", |s| {
         last_nonempty(s).ends_with("echo BRAVO")
     });
@@ -2845,10 +2844,7 @@ fn typed_burst_split_by_r_reinjects_in_order() {
     t.wait_for("re-injected command to execute", |s| {
         lines(s).iter().any(|l| l == "BRAVO")
     });
-    // Same slow-runner hazard as its two siblings above: wait for the
-    // prompt before asserting on the recolored rows.
     t.wait_for("prompt after the re-injected command", prompt_ready);
-    t.wait_settled(Duration::from_millis(400));
 
     assert_eq!(
         t.with_screen(chevron_rows),
