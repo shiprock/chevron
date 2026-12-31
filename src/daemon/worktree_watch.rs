@@ -1,21 +1,23 @@
-//! Bounded worktree watches for live shell subscriptions. Directory discovery
+//! Bounded worktree watches for cached repositories and live shells. Directory discovery
 //! and watch reconfiguration run outside the prompt cache actor.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use notify::event::Flag;
 use notify::{Event, EventKind, PathOp, RecommendedWatcher, Watcher};
 
-use super::state::{PendingPaths, StateMsg, excludes_file, worktree_watch_dirs_for_repo};
+use super::state::{
+    PendingPaths, StateMsg, excludes_file, has_tracked_descendant, worktree_watch_dirs_for_repo,
+};
 
-const MAX_LIVE_WORKTREES: usize = 8;
-const MAX_DIRS_PER_WORKTREE: usize = 128;
+use super::watch_limits::Limits;
 
 pub(super) struct WorktreeWatches {
+    desired: Arc<Mutex<Option<Vec<PathBuf>>>>,
     tx: Sender<Message>,
     _worker: super::lifecycle::Worker,
     pub(super) changes: Arc<PendingPaths>,
@@ -25,6 +27,7 @@ enum Message {
     Add(u64, PathBuf),
     Remove(u64),
     Observe { root: PathBuf, replan: bool },
+    Sync,
     Changed,
     Stop,
 }
@@ -84,7 +87,8 @@ struct ActiveWatch {
 
 struct Worktree {
     repo: git2::Repository,
-    subscribers: usize,
+    recursive: bool,
+    limit: usize,
     watch: Option<ActiveWatch>,
 }
 
@@ -99,6 +103,8 @@ impl WorktreeWatches {
                 let _ = state.send(StateMsg::WorktreesReady);
             }
         };
+        let desired = Arc::new(Mutex::new(None));
+        let pending = desired.clone();
         let stop = tx.clone();
         let worker = super::lifecycle::Worker::spawn(
             "chevrond-worktree-watches",
@@ -106,84 +112,79 @@ impl WorktreeWatches {
                 let _ = stop.send(Message::Stop);
             },
             move || {
-                let mut subscriptions = HashMap::new();
-                let mut pending = HashMap::new();
-                let mut worktrees = BTreeMap::<PathBuf, Worktree>::new();
-
+                let mut pool = Pool::new(Limits::current());
                 while let Ok(message) = rx.recv() {
                     match message {
                         Message::Add(id, cwd) => {
-                            if let Some((root, repo)) = discover(&cwd) {
-                                subscriptions.insert(id, root.clone());
-                                attach(&mut worktrees, root, repo);
+                            if let Some(root) = discover(&cwd) {
+                                pool.subscriptions.insert(id, root);
                             } else {
-                                pending.insert(id, cwd);
+                                pool.pending.insert(id, cwd);
                                 continue;
                             }
                         }
                         Message::Observe { root, replan } => {
-                            if replan
-                                && let Some(tree) = worktrees.get_mut(&root)
-                                && tree.watch.is_some()
-                            {
+                            if replan && let Some(tree) = pool.trees.get_mut(&root) {
                                 configure(&root, tree, &events);
                             }
-                            if pending.is_empty() {
+                            let promote = !pool.trees.contains_key(&root)
+                                && promote_cached(&mut pool.cached, &root);
+                            if !promote && pool.pending.is_empty() {
                                 continue;
                             }
-                            pending.retain(|&id, cwd| {
+                            pool.pending.retain(|&id, cwd| {
                                 if cwd.starts_with(&root)
-                                    && let Some((found, repo)) = discover(cwd)
+                                    && let Some(found) = discover(cwd)
                                 {
-                                    subscriptions.insert(id, found.clone());
-                                    attach(&mut worktrees, found, repo);
+                                    pool.subscriptions.insert(id, found);
                                     return false;
                                 }
                                 true
                             });
                         }
                         Message::Remove(id) => {
-                            pending.remove(&id);
-                            let Some(root) = subscriptions.remove(&id) else {
+                            pool.pending.remove(&id);
+                            if pool.subscriptions.remove(&id).is_none() {
                                 continue;
-                            };
-                            detach(&mut worktrees, &root);
+                            }
+                        }
+                        Message::Sync => {
+                            pool.cached = pending
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .take()
+                                .unwrap_or_default();
                         }
                         Message::Changed => {
-                            events.drain(&mut worktrees, &edited);
+                            events.drain(&mut pool.trees, &edited);
                             continue;
                         }
                         Message::Stop => break,
                     }
-
-                    let mut available = MAX_LIVE_WORKTREES
-                        - worktrees
-                            .values()
-                            .filter(|tree| tree.watch.is_some())
-                            .count();
-                    for (root, tree) in worktrees
-                        .iter_mut()
-                        .filter(|(_, tree)| tree.watch.is_none())
-                    {
-                        if available == 0 {
-                            break;
-                        }
-                        configure(root, tree, &events);
-                        if tree.watch.is_some() {
-                            available -= 1;
-                            // An edit may have landed before registration completed.
-                            edited(root);
-                        }
-                    }
+                    pool.reconcile(&events, &edited);
                 }
             },
         )
         .ok()?;
         Some(Self {
+            desired,
             tx,
             _worker: worker,
             changes,
         })
+    }
+
+    // A slow directory listing needs only the latest membership snapshot.
+    pub(super) fn sync(&self, roots: Vec<PathBuf>) {
+        if self
+            .desired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(roots)
+            .is_none()
+        {
+            let _ = self.tx.send(Message::Sync);
+        }
     }
 
     pub(super) fn add(&self, id: u64, cwd: PathBuf) {
@@ -199,30 +200,101 @@ impl WorktreeWatches {
     }
 }
 
-fn detach(worktrees: &mut BTreeMap<PathBuf, Worktree>, root: &Path) {
-    if let Some(tree) = worktrees.get_mut(root) {
-        tree.subscribers -= 1;
-        if tree.subscribers == 0 {
-            worktrees.remove(root);
+struct Pool {
+    limits: Limits,
+    subscriptions: BTreeMap<u64, PathBuf>,
+    pending: HashMap<u64, PathBuf>,
+    cached: Vec<PathBuf>,
+    trees: BTreeMap<PathBuf, Worktree>,
+}
+
+impl Pool {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            subscriptions: BTreeMap::new(),
+            pending: HashMap::new(),
+            cached: Vec::new(),
+            trees: BTreeMap::new(),
+        }
+    }
+
+    fn reconcile(&mut self, events: &Arc<WatchWake>, edited: impl Fn(&Path)) {
+        // Live shells have first claim, then cached roots in recency order.
+        let mut wanted = HashSet::new();
+        for root in self.subscriptions.values().chain(&self.cached) {
+            if wanted.len() >= self.limits.instances {
+                break;
+            }
+            wanted.insert(root.clone());
+        }
+        self.trees.retain(|root, _| wanted.contains(root));
+        if wanted.is_empty() {
+            return;
+        }
+        let recursive = cfg!(target_os = "macos");
+        let limit = if recursive {
+            2
+        } else {
+            self.limits.directories / wanted.len()
+        };
+        // Shrink old reservations before starting any replacement backend.
+        for (root, tree) in &mut self.trees {
+            let previous = std::mem::replace(&mut tree.limit, limit);
+            if limit != previous
+                && tree.watch.as_ref().is_none_or(|watch| {
+                    (limit > previous && watch.dirs.len() == 1)
+                        || (limit < previous && watch.dirs.len() + 1 > limit)
+                })
+            {
+                if limit == 1 || previous == 1 {
+                    // The same root-only plan may gain or lose its external parent.
+                    tree.watch = None;
+                }
+                configure(root, tree, events);
+                edited(root);
+            }
+        }
+        for root in wanted {
+            if self.trees.contains_key(&root) {
+                continue;
+            }
+            let Ok(repo) = git2::Repository::open(&root) else {
+                continue;
+            };
+            let mut tree = Worktree {
+                repo,
+                recursive,
+                limit,
+                watch: None,
+            };
+            configure(&root, &mut tree, events);
+            if tree.watch.is_some() {
+                // Cover edits between discovery and native registration.
+                edited(&root);
+                self.trees.insert(root, tree);
+            }
         }
     }
 }
 
-fn attach(worktrees: &mut BTreeMap<PathBuf, Worktree>, root: PathBuf, repo: git2::Repository) {
-    let tree = worktrees.entry(root).or_insert(Worktree {
-        repo,
-        subscribers: 0,
-        watch: None,
-    });
-    tree.subscribers += 1;
+fn promote_cached(cached: &mut [PathBuf], root: &Path) -> bool {
+    let Some(index) = cached.iter().position(|path| path == root) else {
+        return false;
+    };
+    cached[..=index].rotate_right(1);
+    true
 }
 
-fn discover(cwd: &Path) -> Option<(PathBuf, git2::Repository)> {
+fn discover(cwd: &Path) -> Option<PathBuf> {
     if !cwd.is_absolute() {
         return None;
     }
-    let repo = git2::Repository::discover(cwd).ok()?;
-    Some((repo.workdir()?.canonicalize().ok()?, repo))
+    git2::Repository::discover(cwd)
+        .ok()?
+        .workdir()?
+        .canonicalize()
+        .ok()
 }
 
 fn configure(root: &Path, tree: &mut Worktree, events: &Arc<WatchWake>) {
@@ -244,7 +316,10 @@ fn list_dirs(root: &Path, tree: &mut Worktree) -> HashSet<PathBuf> {
     if let Ok(repo) = git2::Repository::open(root) {
         tree.repo = repo;
     }
-    worktree_watch_dirs_for_repo(&tree.repo, root, MAX_DIRS_PER_WORKTREE)
+    if tree.recursive {
+        return HashSet::from([root.to_owned()]);
+    }
+    worktree_watch_dirs_for_repo(&tree.repo, root, tree.limit.saturating_sub(1).max(1))
         .unwrap_or_else(|| vec![root.to_path_buf()])
         .into_iter()
         .collect()
@@ -260,13 +335,21 @@ fn replace_watch(
     // Drop the previous set before starting another so reconfiguration
     // cannot temporarily exceed the directory budget.
     tree.watch = None;
-    tree.watch = open_watch(dirs.clone(), excludes.clone(), events)
-        .or_else(|| open_watch(HashSet::from([root.to_path_buf()]), excludes, events));
+    tree.watch = open_watch(root, tree, dirs.clone(), excludes.clone(), events).or_else(|| {
+        open_watch(
+            root,
+            tree,
+            HashSet::from([root.to_path_buf()]),
+            excludes,
+            events,
+        )
+    });
     // A directory created or removed between the listing and the start of the
     // watch raises no event, so compare again now that the watch is running.
     // Queue the repair instead of looping so that constant directory churn in
     // one worktree cannot hold up the others.
-    if list_dirs(root, tree) != *dirs
+    if !tree.recursive
+        && list_dirs(root, tree) != *dirs
         && let Some(watch) = &tree.watch
     {
         let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
@@ -275,6 +358,8 @@ fn replace_watch(
 }
 
 fn open_watch(
+    root: &Path,
+    tree: &Worktree,
     dirs: HashSet<PathBuf>,
     excludes: Option<PathBuf>,
     events: &Arc<WatchWake>,
@@ -282,19 +367,31 @@ fn open_watch(
     let pending = Arc::new(PendingPaths::default());
     let incoming = pending.clone();
     let events = events.clone();
+    let git = root.join(".git");
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        if let Ok(event) = event {
-            events.record(&incoming, event);
-        }
+        let mut event =
+            event.unwrap_or_else(|_| Event::new(EventKind::Other).set_flag(Flag::Rescan));
+        // Keep recursive metadata noise out of the bounded worktree batch.
+        event.paths.retain(|path| !path.starts_with(&git));
+        events.record(&incoming, event);
     })
     .ok()?;
-    let paths = dirs.iter().map(PathOp::watch_non_recursive).collect();
+    let paths = dirs
+        .iter()
+        .map(|dir| {
+            if tree.recursive {
+                PathOp::watch_recursive(dir)
+            } else {
+                PathOp::watch_non_recursive(dir)
+            }
+        })
+        .collect();
     watcher.update_paths(paths).ok()?;
     // Watch the parent so renaming a replacement into place keeps working.
     // Failure to watch external rules must not drop the worktree watches.
     if let Some(parent) = excludes.as_deref().and_then(Path::parent)
         && !dirs.contains(parent)
-        && dirs.len() < MAX_DIRS_PER_WORKTREE
+        && dirs.len() < tree.limit
     {
         let _ = watcher.watch(parent, notify::RecursiveMode::NonRecursive);
     }
@@ -309,6 +406,9 @@ fn open_watch(
 fn classify(root: &Path, tree: &Worktree, watch: &ActiveWatch, paths: &[PathBuf]) -> (bool, bool) {
     let mut changed = false;
     let mut topology = false;
+    // Many recursive events can belong to a single ignored build directory.
+    // Cache only for this batch so changed ignore rules cannot hide later edits.
+    let mut ignored = HashSet::new();
     for path in paths {
         if watch.excludes.as_ref() == Some(path) {
             return (true, true);
@@ -320,7 +420,8 @@ fn classify(root: &Path, tree: &Worktree, watch: &ActiveWatch, paths: &[PathBuf]
             continue;
         }
         let known_dir = watch.dirs.contains(path);
-        if !known_dir
+        if !tree.recursive
+            && !known_dir
             && !path
                 .parent()
                 .is_some_and(|parent| watch.dirs.contains(parent))
@@ -332,7 +433,25 @@ fn classify(root: &Path, tree: &Worktree, watch: &ActiveWatch, paths: &[PathBuf]
             topology = true;
             continue;
         }
-        let is_dir = path.is_dir();
+        if tree.recursive
+            && let Some(first) = relative.components().next()
+        {
+            let prefix = Path::new(first.as_os_str());
+            if ignored.contains(prefix) {
+                continue;
+            }
+            if relative != prefix
+                && tree.repo.is_path_ignored(prefix).unwrap_or(false)
+                && tree
+                    .repo
+                    .index()
+                    .is_ok_and(|index| !has_tracked_descendant(&index, prefix))
+            {
+                ignored.insert(prefix);
+                continue;
+            }
+        }
+        let is_dir = !tree.recursive && path.is_dir();
         if !known_dir && tree.repo.is_path_ignored(relative).unwrap_or(false) {
             let tracked = !is_dir
                 && tree
@@ -346,7 +465,7 @@ fn classify(root: &Path, tree: &Worktree, watch: &ActiveWatch, paths: &[PathBuf]
         changed = true;
         // Directory self notifications can repeat on some backends. Replan
         // only when a directory enters or leaves the known set.
-        topology |= is_dir != known_dir;
+        topology |= !tree.recursive && is_dir != known_dir;
     }
     (changed, topology)
 }
@@ -386,23 +505,78 @@ mod tests {
     }
 
     #[test]
-    fn large_live_worktree_falls_back_to_its_root_watch() {
+    fn a_live_shell_preempts_an_idle_watch_and_releases_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = ["idle", "live"].map(|name| tmp.path().canonicalize().unwrap().join(name));
+        for root in &roots {
+            git2::Repository::init(root).unwrap();
+        }
+        let mut pool = Pool::new(Limits {
+            instances: 1,
+            directories: 2,
+            metadata: 1,
+            repositories: 2,
+        });
+        let events = WatchWake::new(mpsc::channel().0);
+        pool.cached = roots.to_vec();
+        for expected in [0, 1, 0] {
+            pool.reconcile(&events, |_| {});
+            assert_eq!(pool.trees.len(), 1);
+            assert!(pool.trees.contains_key(&roots[expected]));
+            if expected == 0 {
+                pool.subscriptions.insert(1, roots[1].clone());
+            } else {
+                pool.subscriptions.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn large_tree_gets_nested_coverage_when_capacity_permits() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let repo = git2::Repository::init(&root).unwrap();
-        for i in 0..MAX_DIRS_PER_WORKTREE {
+        for i in 0..130 {
             std::fs::create_dir(root.join(format!("dir-{i}"))).unwrap();
         }
         let (events, _rx) = mpsc::channel();
         let events = WatchWake::new(events);
         let mut tree = Worktree {
             repo,
-            subscribers: 1,
+            recursive: false,
+            limit: 16,
             watch: None,
         };
         configure(&root, &mut tree, &events);
         let watch = tree.watch.as_ref().unwrap();
         assert_eq!(watch.dirs, HashSet::from([root.clone()]));
+        tree.limit = 150;
+        assert_eq!(list_dirs(&root, &mut tree).len(), 131);
+        std::fs::write(root.join(".gitignore"), "dir-0/\ndir-1/\n").unwrap();
+        std::fs::write(root.join("dir-1/keep"), "tracked").unwrap();
+        let mut index = tree.repo.index().unwrap();
+        index.add_path(Path::new("dir-1/keep")).unwrap();
+        index.write().unwrap();
+        tree.recursive = true;
+        tree.limit = 2;
+        let watch = tree.watch.as_ref().unwrap();
+        assert_eq!(
+            classify(&root, &tree, watch, &[root.join("dir-129/edit")]),
+            (true, false)
+        );
+        assert_eq!(
+            classify(
+                &root,
+                &tree,
+                watch,
+                &[root.join("dir-0/edit"), root.join("dir-0/build")]
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            classify(&root, &tree, watch, &[root.join("dir-1/keep")]),
+            (true, false)
+        );
     }
 
     /// Start a watch from a listing that `change` has made stale, then do what
@@ -412,7 +586,8 @@ mod tests {
         let events = WatchWake::new(events);
         let mut tree = Worktree {
             repo: git2::Repository::init(root).unwrap(),
-            subscribers: 1,
+            recursive: false,
+            limit: 16,
             watch: None,
         };
         let listed = list_dirs(root, &mut tree);

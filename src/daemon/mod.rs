@@ -45,6 +45,8 @@ pub mod spool;
 #[cfg(feature = "daemon")]
 pub mod state;
 #[cfg(feature = "daemon")]
+mod watch_limits;
+#[cfg(feature = "daemon")]
 mod worktree_watch;
 
 use std::path::Path;

@@ -4850,6 +4850,10 @@ fn live_prompt_redraws_new_nested_worktree_edits() {
     let fx = LiveFixture::spawn_mode("export CHEVRON_HISTORY=0\n", true);
     let mut repo = git2::Repository::open(&fx.home).unwrap();
     let previous = chevron::segments::git::RepoStatus::compute(&mut repo).untracked;
+    // Exceed the old fixed limit before the nested watch is established.
+    for i in 0..130 {
+        std::fs::create_dir(fx.home.join(format!("empty-{i}"))).unwrap();
+    }
     let dir = fx.home.join("new-source/nested");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("first"), "first").unwrap();

@@ -74,6 +74,14 @@ GrowOverBudget(w) ==
     /\ listed' = listed \ {w}
     /\ UNCHANGED <<owners, physical, active, child, scope, sent, starting, notices>>
 
+\* A worktree can fit again as other roots leave the pool. Its root
+\* watch must replan even if no new directory event arrives.
+RegainCapacity(w) ==
+    /\ w \in oversized \ starting
+    /\ oversized' = oversized \ {w}
+    /\ notices' = IF w \in active THEN notices \cup {w} ELSE notices
+    /\ UNCHANGED <<owners, physical, active, child, planned, scope, sent, starting, listed>>
+
 Plan(w) ==
     /\ Replan
     /\ w \in (notices \intersect active) \ starting
@@ -119,7 +127,7 @@ Normal ==
     \/ \E defaultPath \in BOOLEAN : ExcludesEdit(defaultPath)
     \/ \E w \in Trees :
         Attach(w) \/ Detach(w) \/ Enroll(w) \/ StartWatch(w) \/ CreateDir(w)
-        \/ GrowOverBudget(w) \/ Plan(w) \/ PrivateEdit(w)
+        \/ GrowOverBudget(w) \/ RegainCapacity(w) \/ Plan(w) \/ PrivateEdit(w)
 
 Next == SubscribeOutside \/ PromptAfterInit \/ (Normal /\ UNCHANGED discovery)
 

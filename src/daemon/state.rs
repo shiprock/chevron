@@ -1,5 +1,5 @@
-//! State actor — owns the per-workdir `RepoStatus` cache plus an
-//! filesystem watchers for Git metadata and live worktrees.
+//! State actor — owns the per-workdir `RepoStatus` cache and
+//! filesystem watchers for Git metadata and cached worktrees.
 //!
 //! Single thread, message-driven via `std::sync::mpsc`. The state thread
 //! never scans Git. Synchronous status handlers fill their own cache misses.
@@ -11,13 +11,8 @@
 //!
 //! Git directory watches route private metadata to one worktree and shared
 //! refs to every cached linked worktree. A separate thread manages bounded,
-//! non-recursive watches for live worktree edits.
-//!
-//! ## Bounded watch set
-//!
-//! Inotify watches are a finite kernel resource (8192 per user by
-//! default). To stay well under any limit, [`MAX_WATCHES`] caps the
-//! watched set; LRU eviction reclaims slots when a new repo wants in.
+//! worktree watches. Native path and instance limits determine the cache
+//! capacity. LRU eviction reclaims slots for new repositories.
 
 use crate::process::{Deadline, Supervisor};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
@@ -32,6 +27,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::lifecycle::{Cancellation, Jobs, Worker};
 use super::proto::{CmdEndEvent, CmdStartEvent, EventPayload, Response};
+use super::watch_limits::{Limits, metadata_plan};
 use super::worktree_watch::WorktreeWatches;
 use super::{git_scan, paths};
 use crate::segments::git::RepoStatus;
@@ -49,12 +45,8 @@ const PROMPT_WAIT_FLOOR: Duration = Duration::from_millis(100);
 /// Scans remembered per worktree to estimate the next one.
 const SCAN_HISTORY_LEN: usize = 8;
 
-/// Soft cap on simultaneously-watched repos. Linux default
-/// `fs.inotify.max_user_watches` is 8192 system-wide; a recursive watch
-/// on `.git/` consumes one descriptor per subdirectory inside it (~5–20
-/// per repo). 64 watched repos × 20 descriptors = 1280, safely under
-/// the limit and well over the realistic number of repos any human
-/// works on simultaneously.
+/// Bound pending foreground requests independently of kernel capacity.
+/// Also used for the logical cache when native watches are disabled.
 pub const MAX_WATCHES: usize = 64;
 
 /// Minimum interval between `git` broadcasts for the same workdir.
@@ -657,6 +649,7 @@ struct State {
     #[cfg(test)]
     after_scan: Option<AfterScan>,
     /// Git metadata watch registration, keyed by worktree.
+    watch_limit: usize,
     watches: HashMap<PathBuf, GitWatch>,
     worktree_watches: Option<WorktreeWatches>,
     /// `workdir → last query time`. Drives LRU eviction.
@@ -726,6 +719,9 @@ impl State {
             scan,
             #[cfg(test)]
             after_scan: None,
+            watch_limit: watcher
+                .as_ref()
+                .map_or(MAX_WATCHES, |w| w.limits.repositories),
             watches: HashMap::new(),
             worktree_watches: None,
             last_query: HashMap::new(),
@@ -988,6 +984,7 @@ impl State {
     fn observe_stamp(&mut self, workdir: &Path, stamp: &MetadataStamp, now: Instant) {
         if let Some(watch) = self.watches.get_mut(workdir) {
             watch.unvisited = false;
+            self.last_query.insert(workdir.to_owned(), now);
         }
         if let Some(entry) = self.cache.get(workdir)
             && entry.stamp != *stamp
@@ -1036,16 +1033,57 @@ impl State {
         self.start_refreshes();
     }
 
-    /// Admit a single speculative scan only when the foreground queue
-    /// and pool are empty. Never displace a watch to do startup work.
+    // Coalesce bursts without letting continuous edits postpone a scan forever.
+    fn schedule_edit(&mut self, root: &Path, now: Instant) {
+        if (self.watcher.is_some() || self.worktree_watches.is_some())
+            && (self.cache.contains_key(root) || self.refreshing.contains(root))
+            && let Some(watch) = self.watches.get_mut(root)
+        {
+            watch.due.get_or_insert(now + BROADCAST_MIN_INTERVAL);
+        }
+    }
+
+    fn next_background(&self) -> Option<(&PathBuf, Instant)> {
+        if self.events.is_none()
+            || !self.refresh_queue.is_empty()
+            || self.refreshing.len() >= MAX_REFRESHES - 1
+        {
+            return None;
+        }
+        self.watches
+            .iter()
+            .filter_map(|(root, watch)| {
+                let due = watch.due?;
+                (!self.refresh_waiters.contains_key(root))
+                    .then_some((root, due.max(watch.cooldown.unwrap_or(due))))
+            })
+            .min_by_key(|(_, due)| *due)
+    }
+
+    /// Foreground FIFO first, edits with a reserved prompt slot next,
+    /// then one startup scan only in an otherwise idle pool.
     fn next_refresh(&mut self) -> Option<GitRefresh> {
         if let Some(prompt) = self.refresh_queue.pop_front() {
             return Some(prompt);
         }
+        if let Some((root, due)) = self.next_background()
+            && due <= Instant::now()
+        {
+            let root = root.clone();
+            let watch = self.watches.get_mut(&root)?;
+            watch.due = None;
+            self.refresh_waiters.insert(root.clone(), Vec::new());
+            return Some(GitRefresh {
+                workdir: root,
+                git_dir: watch.git_dir.clone(),
+                common_dir: watch.common_dir.clone(),
+                tx: self.events.clone()?,
+            });
+        }
         if !self.refreshing.is_empty() {
             return None;
         }
-        if self.watches.len() >= MAX_WATCHES / 2 {
+        if self.watches.len() >= self.watch_limit / 2 {
             self.startup.clear();
             return None;
         }
@@ -1170,13 +1208,17 @@ impl State {
                     .and_modify(|at| *at = (*at).max(cutoff));
             }
         }
+        let finished = Instant::now();
+        let elapsed = finished.saturating_duration_since(computed_at);
         self.scan_history
             .entry(workdir.clone())
             .or_default()
-            .record(
-                git_dir,
-                Instant::now().saturating_duration_since(computed_at),
-            );
+            .record(git_dir, elapsed);
+        if let Some(watch) = self.watches.get_mut(&workdir) {
+            // A slow repository under continuous churn sleeps for at least
+            // ten scan durations between background attempts.
+            watch.cooldown = Some(finished + BROADCAST_MIN_INTERVAL.max(elapsed * 10));
+        }
         let waiters = self.refresh_waiters.remove(&workdir).unwrap_or_default();
         // A failed scan has nothing to offer; its callers fall back.
         let Some(status) = status else {
@@ -1310,7 +1352,6 @@ impl State {
         stamp: MetadataStamp,
         now: Instant,
     ) -> bool {
-        self.last_query.insert(workdir.to_path_buf(), now);
         let accepted = can_install_scan(
             computed_at,
             self.last_invalidated.get(workdir).copied(),
@@ -1321,6 +1362,17 @@ impl State {
         );
         if accepted {
             self.ensure_watch(git_dir, workdir, now, stamp.common_dir(git_dir));
+            if let Some(watch) = self.watches.get_mut(workdir) {
+                watch.due = None;
+            }
+            if let Some(watches) = &self.worktree_watches
+                && self
+                    .cache
+                    .get(workdir)
+                    .is_some_and(|old| old.stamp != stamp)
+            {
+                watches.observe(workdir.to_owned(), true);
+            }
             self.cache.insert(
                 workdir.to_path_buf(),
                 CacheEntry {
@@ -1343,7 +1395,7 @@ impl State {
             return;
         }
         self.last_query.insert(workdir.to_path_buf(), now);
-        if !self.watches.contains_key(workdir) && self.watches.len() >= MAX_WATCHES {
+        if !self.watches.contains_key(workdir) && self.watches.len() >= self.watch_limit {
             self.evict_lru();
         }
         self.register_watch(git_dir, workdir, now, common_dir);
@@ -1423,6 +1475,7 @@ impl State {
             watch.last_event = Some(now);
             self.last_metadata_change.insert(workdir.clone(), cutoff);
             self.last_invalidated.insert(workdir.clone(), cutoff);
+            self.schedule_edit(&workdir, now);
             self.broadcast_git_paced(workdir, now);
         }
     }
@@ -1432,6 +1485,7 @@ impl State {
     fn worktree_edited(&mut self, workdir: PathBuf, now: Instant) {
         if self.watches.contains_key(&workdir) {
             self.last_invalidated.insert(workdir.clone(), now);
+            self.schedule_edit(&workdir, now);
             self.broadcast_git_paced(workdir, now);
         }
     }
@@ -1495,6 +1549,11 @@ impl State {
     }
 
     fn sync_watches(&self) {
+        if let Some(watches) = &self.worktree_watches {
+            let mut roots: Vec<_> = self.watches.keys().cloned().collect();
+            roots.sort_by_key(|root| std::cmp::Reverse(self.last_query.get(root).copied()));
+            watches.sync(roots);
+        }
         if let Some(watcher) = &self.watcher {
             let roots = self
                 .watches
@@ -1774,6 +1833,8 @@ fn subscriber_matches(sub: &Subscriber, payload: &EventPayload) -> bool {
 struct GitWatch {
     /// Speculative entries leave before any worktree a shell requested.
     unvisited: bool,
+    due: Option<Instant>,
+    cooldown: Option<Instant>,
     last_event: Option<Instant>,
     git_dir: PathBuf,
     common_dir: PathBuf,
@@ -1785,6 +1846,8 @@ impl GitWatch {
     fn new(git_dir: &Path, common_dir: &Path) -> Self {
         Self {
             unvisited: false,
+            due: None,
+            cooldown: None,
             git_dir: git_dir.to_owned(),
             common_dir: common_dir.to_owned(),
             last_event: None,
@@ -1794,8 +1857,11 @@ impl GitWatch {
     }
 
     fn roots(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(self.common_dir.as_path())
-            .chain((!self.git_dir.starts_with(&self.common_dir)).then_some(self.git_dir.as_path()))
+        std::iter::once(self.common_dir.as_path()).chain(
+            (self.git_dir != self.common_dir
+                && (!cfg!(target_os = "macos") || !self.git_dir.starts_with(&self.common_dir)))
+            .then_some(self.git_dir.as_path()),
+        )
     }
 
     // Limit rechecks to files represented in MetadataStamp. Branch
@@ -1874,18 +1940,12 @@ pub(super) fn worktree_watch_dirs_for_repo(
             let Ok(rel) = path.strip_prefix(workdir) else {
                 continue;
             };
-            if repo.is_path_ignored(rel).unwrap_or(false) {
-                // A force-added file still needs its ancestors watched.
-                // Search the sorted index instead of walking ignored output.
-                use std::os::unix::ffi::OsStrExt;
-                let mut prefix = rel.as_os_str().as_bytes().to_vec();
-                prefix.push(b'/');
-                if index
+            if repo.is_path_ignored(rel).unwrap_or(false)
+                && index
                     .as_ref()
-                    .is_none_or(|idx| idx.find_prefix(prefix).is_err())
-                {
-                    continue;
-                }
+                    .is_none_or(|idx| !has_tracked_descendant(idx, rel))
+            {
+                continue;
             }
             dirs.push(path.clone());
             stack.push(path);
@@ -1897,30 +1957,46 @@ pub(super) fn worktree_watch_dirs_for_repo(
     Some(dirs)
 }
 
-#[allow(clippy::needless_pass_by_value)]
-fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
+// A force-added file still needs its ignored ancestors watched.
+pub(super) fn has_tracked_descendant(index: &git2::Index, relative: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut prefix = relative.as_os_str().as_bytes().to_vec();
+    prefix.push(b'/');
+    index.find_prefix(prefix).is_ok()
+}
+
+fn next_message(state: &mut State, rx: &Receiver<StateMsg>) -> Option<StateMsg> {
     loop {
-        // Check deadlines even under continuous traffic: waiting for an idle
-        // timeout alone can starve the final notification indefinitely.
+        // Check both deadlines even under continuous traffic, and stay
+        // asleep indefinitely when no broadcast or edit is pending.
         state.flush_pending_broadcasts();
-        // Block indefinitely when idle; only wait on a timer while the
-        // rate limiter owes someone a broadcast, so a quiet daemon stays
-        // genuinely asleep.
-        let msg = if state.has_pending_broadcasts() {
-            match rx.recv_timeout(BROADCAST_MIN_INTERVAL) {
-                Ok(msg) => msg,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    state.flush_pending_broadcasts();
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match rx.recv() {
-                Ok(msg) => msg,
-                Err(_) => break,
-            }
+        let background = state
+            .next_background()
+            .map(|(_, due)| due.saturating_duration_since(Instant::now()));
+        if background == Some(Duration::ZERO) {
+            state.start_refreshes();
+            continue;
+        }
+        let broadcast = state
+            .has_pending_broadcasts()
+            .then_some(BROADCAST_MIN_INTERVAL);
+        let Some(delay) = background.into_iter().chain(broadcast).min() else {
+            return rx.recv().ok();
         };
+        match rx.recv_timeout(delay) {
+            Ok(msg) => return Some(msg),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the actor owns and closes the receiver on shutdown"
+)]
+fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
+    while let Some(msg) = next_message(&mut state, &rx) {
         match msg {
             StateMsg::Get {
                 workdir,
@@ -2078,6 +2154,7 @@ fn forward_fs_event(tx: &Sender<StateMsg>, changes: &PendingPaths, event: notify
 // The worker reconciles the latest desired set. No filesystem call
 // runs with the shared lock held, and at most one wakeup can be pending.
 struct MetadataWatches {
+    limits: Limits,
     changes: Arc<PendingPaths>,
     desired: Arc<RwLock<HashSet<PathBuf>>>,
     wake: SyncSender<()>,
@@ -2087,6 +2164,7 @@ struct MetadataWatches {
 }
 
 fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
+    let limits = Limits::current();
     let desired = Arc::new(RwLock::new(HashSet::<PathBuf>::new()));
     let pending = Arc::clone(&desired);
     let (wake, rx) = mpsc::sync_channel(1);
@@ -2095,6 +2173,8 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
     let registered = changes.clone();
     let incoming = changes.clone();
     let events = tx.clone();
+    let replan = wake.clone();
+    let verify = wake.clone();
     #[cfg(test)]
     let installed = Arc::new(RwLock::new(HashSet::new()));
     #[cfg(test)]
@@ -2112,6 +2192,21 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
             let Ok(mut watcher) =
                 notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                     if let Ok(event) = res {
+                        if !cfg!(target_os = "macos")
+                            && (event.need_rescan()
+                                || matches!(
+                                    event.kind,
+                                    notify::EventKind::Create(notify::event::CreateKind::Folder)
+                                        | notify::EventKind::Remove(
+                                            notify::event::RemoveKind::Folder
+                                        )
+                                        | notify::EventKind::Modify(
+                                            notify::event::ModifyKind::Name(_)
+                                        )
+                                ))
+                        {
+                            let _ = replan.try_send(());
+                        }
                         forward_fs_event(&events, &incoming, event);
                     }
                 })
@@ -2124,33 +2219,45 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
+                let recursive = cfg!(target_os = "macos");
+                let plan = metadata_plan(&roots, limits.metadata, recursive);
+                let mode = if recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
                 active.retain(|root| {
-                    if roots.contains(root) {
+                    if plan.contains(root) {
                         return true;
                     }
                     let _ = watcher.unwatch(root);
                     false
                 });
-                for path in roots {
-                    if !active.contains(&path)
-                        && watcher.watch(&path, RecursiveMode::Recursive).is_ok()
-                    {
+                let mut added = false;
+                for path in plan {
+                    if !active.contains(&path) && watcher.watch(&path, mode).is_ok() {
                         // Cover the interval between logical and native registration.
                         if registered.record([path.clone()]) {
                             let _ = state.send(StateMsg::MetadataReady);
                         }
                         active.insert(path);
+                        added = true;
                     }
+                }
+                if !recursive && added {
+                    // Directories may have appeared before registration.
+                    let _ = verify.try_send(());
                 }
                 #[cfg(test)]
                 {
-                    applied.write().unwrap().clone_from(&active);
+                    *applied.write().unwrap() = active.intersection(&roots).cloned().collect();
                 }
             }
         },
     )
     .ok()?;
     Some(MetadataWatches {
+        limits,
         changes,
         desired,
         wake,
@@ -3974,6 +4081,128 @@ mod tests {
     }
 
     #[test]
+    fn inactive_repositories_refresh_nested_edits_without_subscribers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = ["one", "two"].map(|name| tmp.path().canonicalize().unwrap().join(name));
+        for root in &roots {
+            crate::segments::testutil::init_repo(root);
+            for i in 0..130 {
+                std::fs::create_dir(root.join(format!("src-{i}"))).unwrap();
+            }
+        }
+        let (scans, results) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let mut state = State::new(None, open_memory_db().unwrap());
+        state.events = Some(tx.clone());
+        // Isolate worktree events. No metadata watcher, subscription,
+        // heartbeat, Get, or foreground refresh can cause these scans.
+        state.worktree_watches = WorktreeWatches::spawn(tx.clone());
+        state.scan = Arc::new(move |root, git_dir, _, _| {
+            let status = git_scan::compute(root, git_dir)?;
+            let _ = scans.send((root.to_owned(), status.untracked));
+            Some(status)
+        });
+        let actor = spawn_actor(tx.clone(), move || run_inner(rx, test_ttl(), state)).unwrap();
+        for root in &roots {
+            insert(&tx, root, &root.join(".git"), "main");
+        }
+        let wait = |count| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut pending = HashSet::from(roots.clone());
+            while !pending.is_empty() {
+                let (root, observed) = results
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|_| {
+                        panic!("missing scan with {count} untracked for {pending:?}")
+                    });
+                if observed == count {
+                    pending.remove(&root);
+                }
+            }
+        };
+        wait(0);
+        for root in &roots {
+            std::fs::write(root.join("src-129/new"), "edit").unwrap();
+        }
+        wait(1);
+        actor.join().unwrap();
+    }
+
+    #[test]
+    fn background_reserves_a_worker_and_yields_to_the_foreground_fifo() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let (tx, _rx) = mpsc::channel();
+        state.events = Some(tx.clone());
+        let now = Instant::now();
+        for i in 0..MAX_REFRESHES {
+            let root = PathBuf::from(format!("repo-{i}"));
+            state.ensure_watch(&root.join(".git"), &root, now, &root.join(".git"));
+            state.watches.get_mut(&root).unwrap().due = Some(now);
+        }
+        let foreground = PathBuf::from("foreground");
+        state.refresh_queue.push_back(GitRefresh {
+            workdir: foreground.clone(),
+            common_dir: foreground.join(".git"),
+            git_dir: foreground.join(".git"),
+            tx,
+        });
+        assert!(state.next_background().is_none());
+        assert_eq!(state.next_refresh().unwrap().workdir, foreground);
+        for _ in 1..MAX_REFRESHES {
+            let job = state.next_refresh().unwrap();
+            assert!(state.refreshing.insert(job.workdir));
+        }
+        assert!(state.next_background().is_none());
+        assert!(state.next_refresh().is_none());
+        state.refreshing.clear();
+        assert!(state.next_refresh().is_some());
+    }
+
+    #[test]
+    fn edits_during_refresh_are_paced_without_promoting_the_cache_entry() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(make_watcher(&tx), open_memory_db().unwrap());
+        state.events = Some(tx);
+        let root = PathBuf::from("idle");
+        let git = root.join(".git");
+        let start = make_past(Duration::from_millis(250));
+        state.ensure_watch(&git, &root, start, &git);
+        state.refreshing.insert(root.clone());
+        let edit = Instant::now();
+        state.worktree_edited(root.clone(), edit);
+        state.worktree_edited(root.clone(), edit + Duration::from_millis(1));
+        assert_eq!(
+            state.watches[&root].due,
+            Some(edit + BROADCAST_MIN_INTERVAL)
+        );
+        state.finish_refresh(
+            root.clone(),
+            &git,
+            start,
+            MetadataStamp::default(),
+            Some(fixture("old")),
+        );
+        assert!(state.cache.is_empty());
+        let (_, due) = state.next_background().unwrap();
+        assert!(due >= edit + Duration::from_millis(2500));
+        let later = due + Duration::from_millis(1);
+        assert!(state.install_at(
+            &root,
+            &git,
+            fixture("new"),
+            later,
+            MetadataStamp::default(),
+            later
+        ));
+        assert_eq!(state.last_query[&root], start);
+        assert!(state.next_background().is_none());
+        state.invalidate_worktree(root.clone(), later);
+        assert!(state.next_background().is_some());
+        state.evict_lru();
+        assert!(state.next_background().is_none());
+    }
+
+    #[test]
     fn get_miss_returns_none() {
         let (tx, handle) = spawn(test_ttl(), open_memory_db().unwrap()).unwrap();
         assert!(query(&tx, PathBuf::from("/nonexistent")).is_none());
@@ -4161,7 +4390,11 @@ mod tests {
         assert!(state.get(&linked, &linked_git, test_ttl()).is_none());
         assert_eq!(
             state.watches[&linked].roots().collect::<Vec<_>>(),
-            vec![git_dir.as_path()]
+            if cfg!(target_os = "macos") {
+                vec![git_dir.as_path()]
+            } else {
+                vec![git_dir.as_path(), linked_git.as_path()]
+            }
         );
         // Evict the main worktree while the linked worktree still uses
         // the same native recursive watch.
@@ -4172,7 +4405,10 @@ mod tests {
         assert!(!state.watches.contains_key(&main));
         let installed = &state.watcher.as_ref().unwrap().installed;
         let until = Instant::now() + Duration::from_secs(5);
-        let expected = HashSet::from([git_dir]);
+        let expected = state.watches[&linked]
+            .roots()
+            .map(Path::to_owned)
+            .collect::<HashSet<_>>();
         while *installed.read().unwrap() != expected {
             assert!(Instant::now() < until, "shared watch never installed");
             std::thread::yield_now();

@@ -180,13 +180,10 @@ changes — a background `git fetch` lands, a build finishes in another pane,
 a teammate's push arrives — without you pressing Enter. A background
 `chevron subscribe` helper streams events from chevrond over its socket and
 redraws the prompt in place; it reconnects on its own if the daemon
-restarts. Live subscriptions watch working-tree edits as well as Git
-metadata. The daemon watches up to eight live worktrees, with at most 128
-directories each. The plan includes ancestors of tracked files even in
-ignored directories. Git's global ignore file uses an additional directory
-slot when its parent exists outside the plan and a slot is free.
-Larger worktrees get a root-only worktree watch. The
-one-minute idle heartbeat resamples edits that fall outside these watches.
+restarts. Live shells get first choice of filesystem watches. The daemon
+also watches cached worktrees after you leave them, including repositories
+prepared at startup. The one-minute idle heartbeat resamples live prompts
+when an edit falls outside watch coverage.
 
 Live refresh is opt-in and needs the `daemon` feature, which ships in the
 default build. Set `[shell] live = true` in your Chevron config or export
@@ -264,6 +261,25 @@ The daemon starts one startup scan at a time, only when no foreground
 scans are queued or running. It stops when half the Git metadata watch
 slots are occupied. Unvisited entries are evicted first. These snapshots
 follow the same freshness and fallback rules as other scans.
+
+When a watch reports a change, the daemon invalidates the entry immediately.
+It groups edits for 100 ms and refreshes in the background, even when no
+shell has the repository open. Queued prompts go first. Background scans can
+use up to three of the four refresh workers. After a scan, another background
+attempt in that worktree waits at least 100 ms or ten times the scan duration,
+whichever is longer. These scans do not count as visits for cache eviction.
+
+Watch capacity depends on the machine. On macOS the standalone daemon tries
+to raise its own soft open-file limit to 8,192, within its hard limit. It
+budgets one FSEvents path per 24 available file descriptors. A single
+recursive path covers a worktree regardless of directory count. On Linux,
+the daemon budgets an eighth of the per-user inotify watch limit (up to
+32,768 directories) and a quarter of the instance limit. Git metadata gets
+a separate share. Worktrees divide the remaining directory budget, skipping
+ignored directories unless they contain tracked files. A tree that exceeds
+its share falls back to its root. An external Git ignore file can use an
+extra watch on its parent. Missing watches leave the usual prompt freshness
+and fallback deadlines in force.
 
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,

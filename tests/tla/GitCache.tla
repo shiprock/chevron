@@ -97,6 +97,16 @@ Prewarm(w) ==
     /\ lastReplies' = {}
     /\ UNCHANGED <<now, head, epoch, cache, newest, queue, standalone, waiting, open>>
 
+\* An idle edit can start a scan without a prompt. Abstract away the
+\* debounce and cooldown to allow all possible early dispatches.
+Background(w) ==
+    /\ open /\ queue = <<>> /\ w \notin Running
+    /\ Cardinality(Running) + 1 < workerLimit
+    /\ cache[w] # NoValue /\ cache[w].epoch # epoch[w]
+    /\ workers' = [workers EXCEPT ![w] = Snapshot(w, NoValue)]
+    /\ lastReplies' = {}
+    /\ UNCHANGED <<now, head, epoch, cache, newest, queue, standalone, waiting, open>>
+
 StartStandalone(w) ==
     /\ open /\ standalone = NoValue
     /\ standalone' = Snapshot(w, eviction)
@@ -188,6 +198,7 @@ Action ==
     \/ FinishStandalone
     \/ \E w \in Worktrees:
            \/ Prewarm(w)
+           \/ Background(w)
            \/ StartStandalone(w)
            \/ \E succeeded \in BOOLEAN: Finish(w, succeeded)
            \/ \E branch \in Heads: Invalidate(w, branch)

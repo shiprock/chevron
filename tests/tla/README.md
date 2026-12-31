@@ -39,7 +39,11 @@ configuration in `GitCache.cfg`.
 The `Prewarm` action starts a speculative scan only when the foreground
 queue and worker pool are empty. It permits any uncached worktree, including
 repeat attempts after a failure. The implementation uses a bounded startup
-list. The same install and invalidation rules apply to both kinds of scan.
+list. The `Background` action admits a refresh after an invalidation only
+with an empty prompt queue and a spare worker after dispatch. It abstracts
+away pacing, allowing an immediate start. All scans use the same install
+and invalidation rules. Rust tests check the cooldown, eviction order, and
+refresh after edits to two inactive worktrees without a subscriber.
 
 The normal model covers two worktrees, two shells, pools of one and two
 background workers, one queued refresh per worktree, and one competing standalone scan.
@@ -659,13 +663,14 @@ A linked-worktree regression also changes `info/exclude` with the watcher
 disabled to check the metadata stamp, then injects a watcher event with
 an unchanged stamp to check routing separately.
 
-In Rust, the cache actor owns recursive Git metadata watches and keeps a
-shared root until its last worktree is evicted. The live subscription's
-physical cwd enrolls a worktree independently of the event-scope filter.
-A separate thread enumerates and installs non-recursive watches, updating
-the directory set when a watched path gains or loses a subdirectory. The
-eight-worktree and 128-directory limits apply to live watches. An oversized
-worktree uses a root-only watch and the idle heartbeat covers deeper edits.
+In Rust the cache actor retains shared Git metadata roots until the last
+owner is evicted. Live subscriptions take priority over cached worktrees
+for native watches. macOS uses recursive FSEvents roots. Linux enumerates
+directories under a shared inotify budget and replans when a watched path
+gains or loses a subdirectory. `Cap` abstracts the available instances.
+`GrowOverBudget` and `RegainCapacity` model a worktree losing and regaining
+directory coverage as its share changes. A root-only watch relies on the
+idle heartbeat for deeper edits in live shells.
 The model assumes a running watch reports new directories and that a watch
 can be installed. The PTY regression creates a nested directory and verifies
 redraw after another write inside it. Rust also checks a directory created

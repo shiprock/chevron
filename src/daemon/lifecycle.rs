@@ -448,6 +448,8 @@ pub fn serve() -> io::Result<()> {
     private_dir(&state_dir)?;
 
     let ownership = lock_ownership()?;
+    #[cfg(target_os = "macos")]
+    super::watch_limits::raise_daemon_limit();
 
     // Exclusive lock. Held for the daemon's lifetime (released when the
     // process exits). Another concurrent daemon attempt would see

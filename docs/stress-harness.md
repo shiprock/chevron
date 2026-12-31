@@ -511,7 +511,7 @@ Chevron report the stored form.
 
 | Workload | Targets | Phase |
 |---|---|---|
-| Live shells (`CHEVRON_LIVE=1`) with external mutation by the driver | The subscriber helper per shell (`src/shell.rs:837-860`); 100 ms broadcast pacing (`src/daemon/state.rs:63`, `:604-620`); live worktree watches, at most 8 worktrees of 128 directories (`src/daemon/worktree_watch.rs:12-13`) | 2 |
+| Live shells (`CHEVRON_LIVE=1`) with external mutation by the driver | The subscriber helper per shell (`src/shell.rs:837-860`); 100 ms broadcast pacing (`src/daemon/state.rs:63`, `:604-620`); worktree watches shared by live shells and idle cached repositories within kernel budgets (`src/daemon/watch_limits.rs`) | 2 |
 | Transient gitdir churn: create and delete files under `.git/fsmonitor--daemon/` and `.git/*.lock` at a high rate | The filter added by 9eee3c9 and dfb12e9 (`src/daemon/state.rs:80-88`) | 2 |
 | Mutation bursts during continuous queries | The flush-before-receive fix of d12039b and 5e43b68 (`src/daemon/state.rs:1013-1015`) | 2 |
 | Resize storms | Geometry guards (`src/shell.rs:383-385`, `:469`); the class of open issue chevron-4cf | 3 |
