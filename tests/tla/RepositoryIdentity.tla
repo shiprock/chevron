@@ -1,7 +1,7 @@
 ---- MODULE RepositoryIdentity ----
 EXTENDS Integers
 CONSTANTS ValidateScan, RejectUnreadable, MatchLookup, LastIdentity,
-          CountStructural, CountIntent, CheckDriver, CheckWorktree, CheckMode
+          CountStructural, CountIntent, CheckDriver, CheckWorktree, CheckMode, CheckBytes
 VARIABLES identity, started, cached, mixed, wrongReply, falseClean
 vars == <<identity, started, cached, mixed, wrongReply, falseClean>>
 
@@ -24,18 +24,19 @@ Start ==
 \* but cannot explain a missing file or a change in its type.
 Cases == {"unreadable", "clean", "modified", "filteredDelete", "filteredType",
           "emptyIntent", "modifiedIntent", "noDriver",
-          "filteredEdit", "filteredMode", "smudgedCheckout"}
+          "filteredEdit", "filteredTouch", "coldEdit", "filteredMode", "smudgedCheckout"}
 \* Raw bytes alone cannot distinguish an unchanged smudged checkout
 \* from an edit. The former still matches the index stat information.
-Filtered(kind) == kind \in {"filteredEdit", "filteredMode", "smudgedCheckout"}
+Filtered(kind) == kind \in {"filteredEdit", "filteredTouch", "coldEdit", "filteredMode", "smudgedCheckout"}
 IndexStatMatches(kind) == kind \in {"smudgedCheckout", "filteredMode"}
+Verified(kind) == kind = "filteredTouch" \/ (~CheckBytes /\ kind = "filteredEdit")
 ModeMatches(kind) == kind # "filteredMode"
 
 Modified(kind) ==
     IF kind \in {"emptyIntent", "modifiedIntent"}
     THEN CountIntent \/ kind = "modifiedIntent"
     ELSE \/ kind = "modified"
-         \/ (Filtered(kind) /\ ((CheckWorktree /\ ~IndexStatMatches(kind))
+         \/ (Filtered(kind) /\ ((CheckWorktree /\ ~IndexStatMatches(kind) /\ ~Verified(kind))
                                  \/ (CheckMode /\ ~ModeMatches(kind))))
          \/ (CheckDriver /\ kind = "noDriver")
          \/ (CountStructural /\ kind \in {"filteredDelete", "filteredType"})
@@ -45,7 +46,7 @@ Finish(kind) ==
     /\ started' = -1
     /\ IF (started = identity \/ ~ValidateScan) /\ (kind # "unreadable" \/ ~RejectUnreadable)
           THEN /\ cached' = started
-               /\ falseClean' = (kind \notin {"clean", "smudgedCheckout"} /\ ~Modified(kind))
+               /\ falseClean' = (kind \notin {"clean", "smudgedCheckout", "filteredTouch"} /\ ~Modified(kind))
                /\ mixed' = (started # identity)
           ELSE UNCHANGED <<cached, mixed, falseClean>>
     /\ UNCHANGED <<identity, wrongReply>>
@@ -57,7 +58,7 @@ Lookup ==
 
 Next == Change \/ Start \/ Lookup \/ \E kind \in Cases : Finish(kind)
 Spec == Init /\ [][Next]_vars
-SmudgedCheckoutClean == ~Modified("smudgedCheckout")
+SmudgedCheckoutClean == ~Modified("smudgedCheckout") /\ ~Modified("filteredTouch")
 NoFalseClean == ~falseClean
 NoMixedScan == ~mixed
 NoWrongLookup == ~wrongReply

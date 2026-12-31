@@ -33,7 +33,10 @@ fn cmd() -> Command {
 
 /// Init a bare-minimum git repo with one empty commit so git operations work.
 fn init_repo(dir: &std::path::Path) {
-    let repo = Repository::init(dir).unwrap();
+    commit_empty(&Repository::init(dir).unwrap());
+}
+
+fn commit_empty(repo: &Repository) {
     let mut config = repo.config().unwrap();
     config.set_str("user.name", "Test").unwrap();
     config.set_str("user.email", "test@test.com").unwrap();
@@ -466,6 +469,29 @@ fn regression_empty_enter_observes_external_git_settings() {
 }
 
 #[test]
+fn reftable_reports_branch_and_changes_inline_and_through_daemon() {
+    let tmp = TempDir::new().unwrap();
+    let mut options = git2::RepositoryInitOptions::new();
+    options
+        .ref_format(git2::RefFormat::Reftable)
+        .initial_head("example")
+        .unwrap();
+    commit_empty(&Repository::init_opts(tmp.path(), &options).unwrap());
+    std::fs::write(tmp.path().join("sample"), "untracked").unwrap();
+    let daemon = DaemonGuard::start();
+    for mut command in [cmd(), daemon.cmd()] {
+        command
+            .current_dir(tmp.path())
+            .arg("git")
+            .env("CHEVRON_GIT_WAIT_MS", "1000")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("example"))
+            .stdout(predicate::str::contains("1+"));
+    }
+}
+
+#[test]
 fn regression_git_porcelain_matches_inline_and_daemon_counts() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -488,7 +514,10 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
     std::fs::write(&sample, "original").unwrap();
     git(&["add", "."]);
     git(&["commit", "-qm", "base"]);
-    let daemon = DaemonGuard::start();
+    let cache = TempDir::new().unwrap();
+    let daemon_cache = TempDir::new().unwrap();
+    let daemon =
+        DaemonGuard::start_with_env(&[("XDG_CACHE_HOME", daemon_cache.path().to_str().unwrap())]);
     let check = |expected: &str| {
         assert_eq!(
             git(&["--no-optional-locks", "status", "--porcelain"]),
@@ -500,6 +529,7 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
             let result = command
                 .current_dir(root)
                 .env("CHEVRON_CONFIG", root.join("absent.toml"))
+                .env("XDG_CACHE_HOME", cache.path())
                 .env("CHEVRON_CMD_RAN", "1")
                 .env("CHEVRON_GIT_WAIT_MS", "1000")
                 .arg("prompt")
@@ -552,12 +582,48 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
         .set_modified(sample.metadata().unwrap().modified().unwrap())
         .unwrap();
     check("");
+    // Keep the bytes intact but invalidate Git's stat shortcut.
+    let earlier =
+        sample.metadata().unwrap().modified().unwrap() - std::time::Duration::from_secs(3);
+    std::fs::File::open(&sample)
+        .unwrap()
+        .set_modified(earlier)
+        .unwrap();
+    check("");
+    check_unverified_checkout(root, cache.path(), git);
     std::fs::write(&sample, "visible:two\n").unwrap();
     check(" M sample\n");
     git(&["restore", "sample"]);
     std::fs::write(root.join("empty"), "").unwrap();
     git(&["add", "-N", "empty"]);
     check(" A empty\n");
+}
+
+fn check_unverified_checkout(
+    root: &std::path::Path,
+    cache: &std::path::Path,
+    git: impl Fn(&[&str]) -> String,
+) {
+    // Without a verified checkout, or with a different filter, a scan
+    // must stay conservative. Neither path may launch a filter itself.
+    let cold = TempDir::new().unwrap();
+    cmd()
+        .current_dir(root)
+        .env("XDG_CACHE_HOME", cold.path())
+        .arg("git")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1✎"));
+    git(&["config", "filter.demo.clean", "touch filter-ran"]);
+    cmd()
+        .current_dir(root)
+        .env("XDG_CACHE_HOME", cache)
+        .arg("git")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1✎"));
+    assert!(!root.join("filter-ran").exists());
+    git(&["config", "filter.demo.clean", "sed s/^visible:/stored:/"]);
 }
 
 #[test]
@@ -1153,41 +1219,56 @@ fn weather_help_lists_all_flags() {
 
 #[cfg(feature = "weather")]
 #[test]
-fn weather_bad_flag_is_error_silent() {
-    // Any parse error MUST NOT crash. We still exit 0 and print nothing
-    // harmful to stdout.
+fn weather_parse_errors_are_silent() {
     let tmp = TempDir::new().unwrap();
-    cmd()
-        .args(["weather", "--bogus-flag"])
-        .env("XDG_CACHE_HOME", tmp.path())
-        .env("CHEVRON_WEATHER_LOCATION_CMD", "false") // avoid IP geolocation
-        .assert()
-        .success();
+    // The parser falls back to defaults. Supply an offline configuration
+    // so even a parse error cannot contact either location or weather APIs.
+    let config = tmp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[weather]\nlat = 1.0\nlon = 2.0\nprovider = 'unused'\n",
+    )
+    .unwrap();
+    for args in [&["--bogus-flag"][..], &["--lat", "not-a-number"]] {
+        cmd()
+            .arg("weather")
+            .args(args)
+            .env("XDG_CACHE_HOME", tmp.path())
+            .env("CHEVRON_CONFIG", &config)
+            .assert()
+            .success()
+            .stdout("");
+    }
 }
 
 #[cfg(feature = "weather")]
 #[test]
-fn weather_bad_lat_is_error_silent() {
+fn weather_location_cmd_failure_uses_cached_ip_without_poisoning_command() {
     let tmp = TempDir::new().unwrap();
-    cmd()
-        .args(["weather", "--lat", "not-a-number"])
-        .env("XDG_CACHE_HOME", tmp.path())
-        .env("CHEVRON_WEATHER_LOCATION_CMD", "false") // avoid IP geolocation
-        .assert()
-        .success();
-}
-
-#[cfg(feature = "weather")]
-#[test]
-fn weather_location_cmd_failure_is_error_silent() {
-    // location cmd fails, IP geolocation would be next but we can't rely
-    // on network in CI. The binary must still exit 0 regardless.
-    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("chevron");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("weather.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cache = serde_json::json!({
+        "locations": {"ip":{"resolved_at":now, "lat":1.0, "lon":2.0}},
+        "hits":{"openmeteo:1.00:2.00:metric:city=true,icon=true,nerd=false:labels=[null,null]":
+                {"fetched_at":now, "rendered":"IP forecast"}}
+    });
+    std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
     cmd()
         .args(["weather", "--location-cmd", "false"])
+        .env_clear()
         .env("XDG_CACHE_HOME", tmp.path())
+        .env("HOME", tmp.path())
         .assert()
-        .success();
+        .success()
+        .stdout("IP forecast");
+    let cache: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(cache["locations"].as_object().unwrap().len(), 1);
+    assert_eq!(cache["retries"].as_object().unwrap().len(), 1);
 }
 
 /// A fresh cache answers without re-resolving the location: the status
@@ -2949,6 +3030,11 @@ mod daemon_resources {
         // Count only our own resources, with no concurrent test or helper process.
         const CHILD: &str = "CHEVRON_TEST_RESTARTS";
         if std::env::var_os(CHILD).is_none() {
+            // This child starts 13 embedded daemons and their scanners.
+            // Serialize with the other fixtures before starting its clock.
+            let _serial = super::DAEMON_SERIAL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dir = TempDir::new().unwrap();
             assert_cmd::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -5019,6 +5105,10 @@ fn ambiguous_greeting_or_rejection_after_dispatch_never_reconnects() {
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
 
+    // Keep this fake daemon out of the real daemon fixtures' startup storm.
+    let _serial = DAEMON_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = TempDir::new().unwrap();
     std::fs::set_permissions(
         dir.path(),
@@ -5035,17 +5125,31 @@ fn ambiguous_greeting_or_rejection_after_dispatch_never_reconnects() {
         "{}\n",
         "{\"op\":\"HELLO\",\"request_id\":\"01HW4ZAA00000000000000TEST\",\"instance\":\"d\",\"proto\":2,\"binary\":\"test\",\"schema\":\"2\",\"build\":\"test\",\"caps\":[]}\n",
     ] {
-        let child = cmd()
-            .args(["daemon", "version"])
-            .env("CHEVRON_SOCKET_DIR", dir.path())
-            .env("CHEVRON_DAEMON_TIMEOUT_MS", "1000")
-            .stderr(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = KillOnDrop(
+            cmd()
+                .args(["daemon", "version"])
+                .env("CHEVRON_SOCKET_DIR", dir.path())
+                .env("CHEVRON_DAEMON_TIMEOUT_MS", "1000")
+                .stderr(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
         let mut conn = None;
-        wait_until("negotiation", 3, || {
-            conn = listener.accept().ok();
+        // Allow for cold startup without relaxing the client's 1 s
+        // negotiation deadline or the 2 s socket read deadline.
+        wait_until("daemon version client to connect", 15, || {
+            match listener.accept() {
+                Ok(pair) => conn = Some(pair),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(status) = child.0.try_wait().unwrap() {
+                        let message =
+                            std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
+                        panic!("client exited before connecting ({status}): {message}");
+                    }
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
             conn.is_some()
         });
         let mut sock = BufReader::new(conn.unwrap().0);
@@ -5062,10 +5166,11 @@ fn ambiguous_greeting_or_rejection_after_dispatch_never_reconnects() {
                 .unwrap();
         }
         drop(sock);
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "{reply:?}");
-        assert!(!String::from_utf8_lossy(&out.stdout).contains("not running"));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("negotiation failed"));
+        let stdout = std::io::read_to_string(child.0.stdout.take().unwrap()).unwrap();
+        let stderr = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
+        assert_eq!(child.0.wait().unwrap().code(), Some(1), "{reply:?}");
+        assert!(!stdout.contains("not running"));
+        assert!(stderr.contains("negotiation failed"), "{stderr}");
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,

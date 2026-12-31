@@ -96,17 +96,31 @@ _chevron_preexec() {
     # timestamp first, symmetrically).
     _chevron_cmd_start=$EPOCHREALTIME
 }
+# With VMIN=VTIME=0 a read between fragments can return zero bytes.
+# Zsh 5.9.3 treats that as EOF even with read -d -t. Wait for each
+# byte under one deadline. Append to the caller's buffer so a drain
+# can resume a partial report. Only success consumes an R.
+_chevron_read_report() {
+    setopt localoptions nomultibyte
+    local fd=$1 byte
+    local -F deadline=$(( EPOCHREALTIME + $2 ))
+    local -i remaining=$(( $2 * 100 ))
+    while (( remaining > 0 )) && zselect -t $remaining -r $fd 2>/dev/null; do
+        IFS= read -r -u $fd -k 1 -s -t 0 byte 2>/dev/null || return 1
+        [[ "$byte" == R ]] && return 0
+        _chevron_bytes+="$byte"
+        remaining=$(( (deadline - EPOCHREALTIME) * 100 + 0.99 ))
+    done
+    return 1
+}
 # Query the current cursor row via DSR (\e[6n). Stores the row in REPLY
-# (empty on failure or skip). One `read -d 'R'` call instead of a
-# per-byte loop — fewer dispatch overheads, and the 300 ms timeout
-# covers tmux/SSH round-trip latency that a tight 50 ms-per-byte budget
-# can't. An optional argument gives a linger window (zselect
+# (empty on failure or skip). An optional argument gives a linger window (zselect
 # hundredths): on timeout or truncation the helper then drains the
 # straggling response INSIDE its own raw window instead of flagging it
 # for a later sweep — for callers with no sweep point behind them
 # (precmd's rewrite query; the next stop is ZLE).
 #
-# Typeahead safety: `read -d 'R'` consumes every queued byte ahead of
+# Typeahead safety: the reader consumes every queued byte ahead of
 # the response. If the user has already typed the next command, the
 # read would swallow it — the line never executes and reappears parked
 # in the next edit buffer — and a typed literal `R` truncates the
@@ -115,14 +129,13 @@ _chevron_preexec() {
 # line: duplicated chevrons). So probe for pending input first and skip
 # the query entirely when anything is waiting: an honest neutral
 # chevron beats racing the user's keystrokes. zselect ships with zsh;
-# if the module is somehow absent the probe fails closed into the old
-# always-query behaviour.
+# skip the query if the timing or selection module is unavailable.
 #
 # The probe must run with the tty already RAW: select on a canonical
 # tty reports readability only at line boundaries, so a partial line —
 # paste leftovers past the newline an interactive `read -rs` consumed,
 # half a typed command — is invisible to a cooked-mode probe. The query
-# then races input the probe swore wasn't there: `read -d 'R'`
+# then races input the probe swore wasn't there: the reader
 # truncates at the first typed `R` (pasted API keys are full of them)
 # and the real response is left stranded to kernel-echo as literal
 # `^[[68;1R` once echo returns. Raw first makes partials visible.
@@ -155,7 +168,8 @@ _chevron_query_row() {
     # Cursor reports carry no request ID. Once a drain expires without
     # the outstanding reply, later responses cannot identify a new query.
     [[ -z "$_chevron_dsr_inflight" && -z "$_chevron_dsr_untrusted" ]] || return 0
-    local fd
+    [[ -n "$EPOCHREALTIME" ]] && (( $+builtins[zselect] )) || return 0
+    local fd _chevron_bytes="" _chevron_delimiter=""
     local _chevron_trunc_tail=""
     # The braces are load-bearing: a bare `exec` makes EVERY redirection
     # on it permanent, so a trailing 2>/dev/null — meant only to silence
@@ -183,8 +197,9 @@ _chevron_query_row() {
         fi
         _chevron_dsr_inflight=1
         printf '\e[6n' > /dev/tty 2>/dev/null
-        if IFS= read -u $fd -d 'R' -s -t 0.3 resp 2>/dev/null \
-            && _chevron_is_cursor_report "$resp"; then
+        _chevron_read_report $fd 0.3 && _chevron_delimiter=R
+        resp="$_chevron_bytes"
+        if [[ -n "$_chevron_delimiter" ]] && _chevron_is_cursor_report "$resp"; then
             got_report=1
             _chevron_dsr_inflight=""
             # Double-reporting emulator stacks answer twice; absorb the
@@ -197,25 +212,28 @@ _chevron_query_row() {
             # lets its tail self-insert into the command line as literal
             # text (`1R`). Leave the flag set so precmd can sweep before
             # the editor runs.
-            # Truncation specifically (non-empty, ESC-free buffer = pure
-            # typeahead): the REST of the user's burst is still queued
+            # After a typed R the rest of the burst is still queued
             # behind the delimiter-eaten `R`. Left there it pops out of
             # order — the head lands on the buffer stack while the tail
             # feeds ZLE a prompt EARLIER, so a typed `echo BRAVO` came
             # back as `AVO` (which executed as its own command) plus a
             # parked `echo BR`. Absorb the plain tail now, while the tty
             # is still raw, so the whole burst re-injects as one ordered
-            # line below. Stop at any ESC: a complete response absorbed
-            # here is drained (and unflagged); a partial one, or a key
-            # sequence, stays flagged for the sweep.
-            if [[ -n "$resp" && "$resp" != *$'\e'* ]]; then
+            # line below. Drain an ESC-led reply or save its prefix.
+            if [[ -z "$_chevron_delimiter" && "$resp" == *$'\e'* ]]; then
+                # The next byte can be a digit belonging to the report.
+                _chevron_dsr_inflight=$'\e'"${resp##*$'\e'}"
+            elif [[ -n "$_chevron_delimiter" && "$resp" != *$'\e'* ]]; then
                 local _chevron_tail_b
                 while zselect -t 2 -r $fd 2>/dev/null; do
                     IFS= read -u $fd -k 1 -s -t 0 _chevron_tail_b 2>/dev/null || break
                     if [[ "$_chevron_tail_b" == $'\e' ]]; then
-                        IFS= read -u $fd -d 'R' -s -t 0.1 _chevron_tail_b 2>/dev/null \
-                            && _chevron_is_cursor_report $'\e'"$_chevron_tail_b" \
-                            && _chevron_dsr_inflight=""
+                        _chevron_bytes=$'\e'
+                        if _chevron_read_report $fd 0.1; then
+                            _chevron_is_cursor_report "$_chevron_bytes" && _chevron_dsr_inflight=""
+                        else
+                            _chevron_dsr_inflight="$_chevron_bytes"
+                        fi
                         break
                     fi
                     _chevron_trunc_tail+="$_chevron_tail_b"
@@ -225,24 +243,26 @@ _chevron_query_row() {
         # Linger mode: this caller has no sweep point behind it, so absorb
         # the straggler now, while -echo still holds. Restoring echo first
         # would let the response kernel-echo at the cursor as `^[[68;1R`.
-        if [[ -n "$1" && -n "$_chevron_dsr_inflight" ]]; then
+        # Even preexec must finish a partial report before restoring echo.
+        # Otherwise a printable fragment can appear in command output.
+        if [[ "$_chevron_dsr_inflight" == $'\e'* ]]; then
+            _chevron_finish_dsr_drain $fd 30
+        elif [[ -n "$1" && -n "$_chevron_dsr_inflight" ]]; then
             _chevron_finish_dsr_drain $fd "$1"
         fi
     } always {
         [[ -n "$_chevron_stty" ]] && stty "$_chevron_stty" 2>/dev/null
         exec {fd}<&-
     }
-    if [[ "$resp" == *$'\e['* ]]; then
-        local pre_esc="${resp%$'\e['*}"
+    if [[ "$resp" == *$'\e['* || "$resp" == *$'\e' ]]; then
+        local pre_esc="${resp%$'\e'*}"
         local payload="${resp##*$'\e['}"
         [[ -n "$got_report" ]] && REPLY="${payload%%;*}"
         [[ -n "$pre_esc" && "$pre_esc" != *[^[:print:]$'\t\r\n']* ]] && print -z -- "$pre_esc" 2>/dev/null
-    elif [[ -n "$resp" && "$resp$_chevron_trunc_tail" != *[^[:print:]$'\t\r\n']* ]]; then
-        # CSI-less buffer: pure typeahead, truncated at a typed `R`. The
-        # absorbed tail rides along so the burst stays in typing order; a
-        # control byte in either part drops the whole buffer instead of
-        # pushing garbage.
-        print -z -- "${resp}R${_chevron_trunc_tail}" 2>/dev/null
+    elif [[ -n "$resp$_chevron_delimiter" && "$resp$_chevron_trunc_tail" != *[^[:print:]$'\t\r\n']* ]]; then
+        # Restore a typed R only if it actually ended the read. A timeout
+        # can also return printable typeahead without a delimiter.
+        print -z -- "$resp$_chevron_delimiter$_chevron_trunc_tail" 2>/dev/null
     fi
 }
 _chevron_is_cursor_report() {
@@ -257,13 +277,19 @@ _chevron_is_cursor_report() {
 # pops into the next edit buffer BEFORE queued input is read, so typing
 # order is preserved — and draining stops there.
 _chevron_drain_reports() {
-    local fd=$1 _chevron_wait=${2:-2} _chevron_first _chevron_junk
+    local fd=$1 _chevron_wait=${2:-2} _chevron_first _chevron_bytes
+    if [[ "$_chevron_dsr_inflight" == $'\e'* ]]; then
+        _chevron_bytes="$_chevron_dsr_inflight"
+        _chevron_read_report $fd $(( _chevron_wait / 100.0 )) || return 0
+        _chevron_is_cursor_report "$_chevron_bytes" && _chevron_dsr_inflight=""
+        _chevron_wait=2
+    fi
     while zselect -t $_chevron_wait -r $fd 2>/dev/null; do
         _chevron_wait=2
         IFS= read -u $fd -k 1 -s -t 0 _chevron_first 2>/dev/null || break
         if [[ "$_chevron_first" == $'\e' ]]; then
-            if IFS= read -u $fd -d 'R' -s -t 0.1 _chevron_junk 2>/dev/null \
-                && _chevron_is_cursor_report "$_chevron_first$_chevron_junk"; then
+            _chevron_bytes="$_chevron_first"
+            if _chevron_read_report $fd 0.3 && _chevron_is_cursor_report "$_chevron_bytes"; then
                 _chevron_dsr_inflight=""
             fi
         else
@@ -1809,13 +1835,12 @@ mod tests {
         let raw = body.find("stty -echo -icanon").expect("raw flip");
         let probe = body.find("zselect -t 0 -r").expect("probe");
         assert!(raw < probe, "raw mode must precede the probe");
-        // A CSI-less read buffer is typeahead truncated at a typed `R`;
-        // it must be re-injected (with the eaten delimiter restored),
+        // Truncated typeahead needs its consumed delimiter restored,
         // never silently dropped — and the plain tail absorbed behind
         // the `R` must ride along so the burst keeps its typing order
         // (a split re-inject once EXECUTED the tail as its own command).
         assert!(
-            body.contains(r#"print -z -- "${resp}R${_chevron_trunc_tail}""#),
+            body.contains(r#"print -z -- "$resp$_chevron_delimiter$_chevron_trunc_tail""#),
             "truncated typeahead must be re-injected whole, in order"
         );
         // precmd's rewrite query must linger on timeout: no sweep runs

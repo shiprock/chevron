@@ -1484,8 +1484,8 @@ fn resize_during_precmd_cursor_query_skips_rewrite() {
                     .unwrap()
                     .write_all(
                         br#"
-[[ "$functions[_chevron_query_row]" == *'-t 0.3 '* ]] || return
-functions[_chevron_query_row]="${functions[_chevron_query_row]/-t 0.3 /-t \$_chevron_test_budget }"
+[[ "$functions[_chevron_query_row]" == *'_chevron_read_report $fd 0.3 '* ]] || return
+functions[_chevron_query_row]="${functions[_chevron_query_row]/ 0.3 / \$_chevron_test_budget }"
 functions -c _chevron_query_row _chevron_test_query_row
 typeset -gi _chevron_test_precmds=0
 _chevron_query_row() {
@@ -2867,6 +2867,42 @@ fn typed_burst_split_by_r_reinjects_in_order() {
         t.dump()
     );
     assert_eq!(t.chevron_color_on_nth(1), GREEN, "{}", t.dump());
+}
+
+/// Hold the rest of the report until the initial timeout. The first
+/// byte in the drain belongs to the report, even though it is printable.
+#[test]
+fn split_cursor_report_keeps_typeahead_and_resumes_before_echo() {
+    if !zsh_available() {
+        return;
+    }
+    for (start, end) in [("\x1b", "[2;1R"), ("\x1b[2;", "1R")] {
+        let t = hold_cursor_report(1);
+        t.send_line("true");
+        t.wait_for_raw("preexec DSR query", |raw| {
+            find_subslice(raw, DSR_QUERY).is_some()
+        });
+        t.send(&format!("echo kept{start}"));
+        t.wait_for_raw("late cursor report drain", |raw| {
+            find_subslice(raw, b"\x1b]9;chevron-test-drain\x07").is_some()
+        });
+        t.send(end);
+        t.wait_for("preserved typeahead", |s| {
+            last_nonempty(s).ends_with("echo kept")
+        });
+        t.send("\r");
+        t.wait_for("command executed without report bytes", |s| {
+            lines(s).iter().any(|l| l == "kept")
+        });
+        t.wait_for("prompt after typed command", prompt_ready);
+        assert_eq!(
+            t.chevron_color_on_nth(0),
+            vt100::Color::Default,
+            "{}",
+            t.dump()
+        );
+        assert_eq!(t.chevron_color_on_nth(1), GREEN, "{}", t.dump());
+    }
 }
 
 /// A response fragmented so slowly it cannot complete inside the 300 ms

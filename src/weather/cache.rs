@@ -102,6 +102,14 @@ pub struct Entry {
     pub hits: HashMap<String, Hit>,
     #[serde(default)]
     pub locations: HashMap<String, CachedLocation>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    retries: HashMap<String, Retry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Retry {
+    failed_at: u64,
+    delay: u64,
 }
 
 pub fn location_key(command: Option<&str>) -> String {
@@ -112,16 +120,49 @@ pub fn location_key(command: Option<&str>) -> String {
     // standard library's hash algorithm only causes a cache miss.
     let mut hash = DefaultHasher::new();
     command.hash(&mut hash);
-    format!("command:{:016x}", hash.finish())
+    // Old command entries may contain an IP fallback.
+    format!("command-v2:{:016x}", hash.finish())
 }
 
 impl Entry {
+    pub fn backing_off(&self, key: &str, now: u64, ttl: u64) -> bool {
+        ttl != 0
+            && self
+                .retries
+                .get(key)
+                .is_some_and(|r| fresh(r.failed_at, now, r.delay.min(60)))
+    }
+
+    pub fn failed(&mut self, key: &str, now: u64, ttl: u64) {
+        if ttl == 0 {
+            self.retries.remove(key);
+            return;
+        }
+        let delay = self
+            .retries
+            .get(key)
+            .map_or(5, |r| r.delay.saturating_mul(2).min(60));
+        self.retries.insert(
+            key.to_owned(),
+            Retry {
+                failed_at: now,
+                delay,
+            },
+        );
+    }
+
+    pub fn resolved(&mut self, source: String, location: CachedLocation) {
+        self.retries.remove(&source);
+        self.locations.insert(source, location);
+    }
+
     #[must_use]
     pub fn lookup(&self, key: &Key) -> Option<&Hit> {
         self.hits.get(key.as_str())
     }
 
     pub fn insert(&mut self, key: Key, hit: Hit) {
+        self.retries.remove(key.as_str());
         self.hits.insert(key.0, hit);
     }
 }
@@ -132,6 +173,16 @@ pub fn default_path() -> Option<PathBuf> {
 
 pub fn read(path: &Path) -> Option<Entry> {
     serde_json::from_str(&CACHE.read(path, None)?).ok()
+}
+
+/// Reload after a potentially slow lookup so unrelated entries published
+/// during the command or request are preserved.
+pub fn update(path: Option<&Path>, change: impl FnOnce(&mut Entry)) {
+    if let Some(path) = path {
+        let mut entry = read(path).unwrap_or_default();
+        change(&mut entry);
+        let _ = write(path, &entry);
+    }
 }
 
 pub fn write(path: &Path, entry: &Entry) -> std::io::Result<()> {
@@ -220,6 +271,24 @@ mod tests {
         ] {
             assert_ne!(a, Key::new("openmeteo", &location(1.0, 2.0), &other));
         }
+    }
+
+    #[test]
+    fn retry_caps_resets_and_rejects_future_timestamps() {
+        let mut entry = Entry::default();
+        let key = key("test", 1.0, 2.0, "metric");
+        let k = key.as_str();
+        for (now, delay) in [(0, 5), (5, 10), (15, 20), (35, 40), (75, 60), (135, 60)] {
+            entry.failed(k, now, 900);
+            assert!(entry.backing_off(k, now + delay - 1, 900));
+            assert!(!entry.backing_off(k, now + delay, 900));
+            assert!(!entry.backing_off(k, now, 0));
+        }
+        assert!(!entry.backing_off(k, 134, 900));
+        entry.insert(key.clone(), Hit::new(195, "ok".into()));
+        assert!(!entry.backing_off(k, 195, 900));
+        entry.failed(k, 196, 900);
+        assert!(!entry.backing_off(k, 201, 900));
     }
 
     #[test]

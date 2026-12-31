@@ -22,10 +22,9 @@ shell presentation outside this change. Cache cleanup must never touch them.
 | [Weather](../src/weather/cache.rs) | Rendered lines keyed by provider, rounded coordinates, units, display flags and visible fallback labels. | Change the icon and city settings on a warm hit. The output should change without fetching again. |
 | [macOS health](../src/health/macos.rs) | Fixed labels for disk health (one hour) and software updates (24 hours). | Reassign `disk0` to a different device within the hour. The previous drive's status must disappear. |
 
-## First change to ship
+## Location fallback in 0.12.1
 
-Fix location fallback in `beads_plx-svd` without changing the daemon, shell
-scripts or packaging. Keep the existing 15-minute default weather TTL.
+The file backend implements `beads_plx-svd` with the existing 15-minute default TTL.
 Record the source that actually answered. Version the command-location key
 so old IP results saved under command keys cannot hide a recovery.
 

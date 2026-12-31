@@ -267,7 +267,7 @@ PROVIDER:
 
 FORMAT:
         --units UNITS          metric (default) or imperial
-        --cache-ttl MIN        Cache TTL in minutes (default 15)
+        --cache-ttl MIN        Cache TTL in minutes (default 15, 0 refreshes every time)
         --no-show-city         Hide \"City, CC\" prefix (default: show)
         --no-show-icon         Hide weather icon (default: show)
         --use-nerd-font        Use Nerd Font glyphs for icons

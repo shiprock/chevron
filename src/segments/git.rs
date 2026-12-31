@@ -215,6 +215,8 @@ fn status_counts(repo: &Repository) -> Option<(u32, u32, u32, u32)> {
     // For example, libgit2 cannot read Git's split index.
     let statuses = repo.statuses(Some(&mut opts)).ok()?;
 
+    // Bound extra work for filtered checkouts across the entire scan.
+    let mut evidence_budget = 1024 * 1024;
     for entry in statuses.iter() {
         let s = entry.status();
         if s.is_conflicted() {
@@ -235,7 +237,8 @@ fn status_counts(repo: &Repository) -> Option<(u32, u32, u32, u32)> {
         if intent
             || s.is_wt_deleted()
             || s.is_wt_typechange()
-            || (s.is_wt_modified() && !unchanged_filtered_checkout(repo, &entry))
+            || (s.is_wt_modified()
+                && !unchanged_filtered_checkout(repo, &entry, &mut evidence_budget))
         {
             modified += 1;
         }
@@ -309,7 +312,11 @@ fn stash_count(repo: &mut Repository) -> u32 {
 /// libgit2 can compare raw bytes again when the file and index timestamps
 /// coincide. Ignore that difference only for an unchanged checkout.
 /// Never run a configured filter from the prompt.
-fn unchanged_filtered_checkout(repo: &Repository, entry: &git2::StatusEntry<'_>) -> bool {
+fn unchanged_filtered_checkout(
+    repo: &Repository,
+    entry: &git2::StatusEntry<'_>,
+    budget: &mut u64,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     let Some(delta) = entry.index_to_workdir() else {
@@ -331,22 +338,104 @@ fn unchanged_filtered_checkout(repo: &Repository, entry: &git2::StatusEntry<'_>)
     let Some(indexed) = repo.index().ok().and_then(|index| index.get_path(path, 0)) else {
         return false;
     };
-    let Ok(meta) = std::fs::symlink_metadata(root.join(path)) else {
+    let path = root.join(path);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return false;
     };
-    meta.is_file()
-        && meta.len() == u64::from(indexed.file_size)
-        && meta.mtime() == i64::from(indexed.mtime.seconds())
+    if !meta.is_file() || meta.len() != u64::from(indexed.file_size) {
+        return false;
+    }
+    let Ok(config) = repo.config() else {
+        return false;
+    };
+    let setting = |name| {
+        config
+            .get_string(&format!("filter.{driver}.{name}"))
+            .unwrap_or_default()
+    };
+    let clean = setting("clean");
+    let process = setting("process");
+    if clean.is_empty() && process.is_empty() {
+        return false;
+    }
+    let recorded = meta.mtime() == i64::from(indexed.mtime.seconds())
         && meta.mtime_nsec() == i64::from(indexed.mtime.nanoseconds())
         && meta.ctime() == i64::from(indexed.ctime.seconds())
-        && meta.ctime_nsec() == i64::from(indexed.ctime.nanoseconds())
-        && repo.config().is_ok_and(|config| {
-            ["clean", "process"].iter().any(|command| {
-                config
-                    .get_string(&format!("filter.{driver}.{command}"))
-                    .is_ok_and(|v| !v.is_empty())
-            })
-        })
+        && meta.ctime_nsec() == i64::from(indexed.ctime.nanoseconds());
+
+    // At most 16 files and 1 MiB per scan. A cold or over-budget
+    // comparison can rely only on Git's recorded stat data.
+    let Some(left) = budget.checked_sub(meta.len().max(64 * 1024)) else {
+        return recorded;
+    };
+    *budget = left;
+    let Some(cache) = crate::cache::root() else {
+        return recorded;
+    };
+    let context = format!(
+        "{} {:?} {:?} {} {} {} {driver:?} {clean:?} {process:?} {:?}",
+        indexed.id,
+        indexed.mtime,
+        indexed.ctime,
+        indexed.mode,
+        meta.dev(),
+        meta.ino(),
+        setting("smudge")
+    );
+    matches_checkout(&path, &meta, &cache, context.into_bytes(), recorded).unwrap_or(false)
+}
+
+/// Store just a digest in one of 256 slots. A collision evicts evidence,
+/// never grants a hit. Bind the bytes to this checkout, index entry and
+/// driver so a same-length edit or a changed filter cannot reuse a match.
+fn matches_checkout(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+    cache: &std::path::Path,
+    mut context: Vec<u8>,
+    recorded: bool,
+) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    const STORE: crate::cache::TextCache = crate::cache::TextCache { limit: 64 };
+    let hash = |bytes: &[u8]| {
+        git2::Oid::hash_object_ext(git2::ObjectType::Blob, bytes, git2::ObjectFormat::Sha256).ok()
+    };
+    context.push(0);
+    context.extend_from_slice(path.as_os_str().as_encoded_bytes());
+    let id = hash(&context)?;
+    let slot = cache
+        .join("filtered-v1")
+        .join(format!("{:02x}", id.as_bytes()[0]));
+    let saved = STORE.read(&slot, None);
+    if !recorded && saved.is_none() {
+        return Some(false);
+    }
+    let same = |m: &std::fs::Metadata| {
+        m.dev() == meta.dev()
+            && m.ino() == meta.ino()
+            && m.len() == meta.len()
+            && m.mtime() == meta.mtime()
+            && m.mtime_nsec() == meta.mtime_nsec()
+            && m.ctime() == meta.ctime()
+            && m.ctime_nsec() == meta.ctime_nsec()
+    };
+    let file = crate::file_io::open_owned(path).ok()?;
+    if !same(&file.metadata().ok()?) {
+        return None;
+    }
+    let mut bytes = crate::file_io::bytes(file, meta.len()).ok()?;
+    if bytes.len() as u64 != meta.len() || !same(&std::fs::symlink_metadata(path).ok()?) {
+        return None;
+    }
+    bytes.extend_from_slice(id.as_bytes());
+    let digest = hash(&bytes)?.to_string();
+    if saved.as_ref() == Some(&digest) {
+        return Some(true);
+    }
+    if recorded {
+        let _ = STORE.write(&slot, &digest);
+    }
+    Some(recorded)
 }
 
 /// Pure renderer over a pre-computed `RepoStatus`. No I/O. `None` produces

@@ -696,11 +696,9 @@ fn bash_records_lines_that_run_no_command_in_the_shell_itself() {
             assert!((1200..3000).contains(&slow), "{bash}: {ends:?}");
             let fast: u64 = ends[2][1].parse().unwrap();
             assert!(fast < 1000, "{bash}: {ends:?}");
-            assert_eq!(
-                stdout.matches("\x1b[2m 1.").count(),
-                1,
-                "{bash}: {stdout:?}"
-            );
+            let label = format!("\x1b[2m {}.{}s\x1b[0m", slow / 1000, slow % 1000 / 100);
+            assert!(stdout.contains(&label), "{bash}: {stdout:?}");
+            assert_eq!(stdout.matches("\x1b[2m ").count(), 1, "{bash}: {stdout:?}");
         }
     }
 }

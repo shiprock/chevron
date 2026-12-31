@@ -2,12 +2,13 @@
 EXTENDS Sequences
 
 CONSTANTS RestoreOnInterrupt, PreserveTruncatedInput, SweepLate, LingerLate,
-          RecheckGeometry
+          RecheckGeometry, ResumeFragment
 
 Probes == {"saveProbe", "rewriteProbe"}
 Reads == {"saveRead", "rewriteRead"}
-Drains == {"sweep", "linger"}
-RawPhases == Probes \cup Reads \cup Drains
+Partial == {"savePartial", "rewritePartial"}
+Drains == {"sweep", "linger", "saveDrain"}
+RawPhases == Probes \cup Reads \cup Partial \cup Drains
 TruncatedBurst == <<"a", "R", "b">>
 Bursts == {<<"a">>, TruncatedBurst}
 
@@ -23,7 +24,7 @@ Init ==
     /\ geometry = "original" /\ savedGeometry = "none" /\ wrongRewrite = FALSE
 
 PendingInput == typed # <<>> /\ delivered = <<>>
-Saving == phase \in {"saveProbe", "saveRead"}
+Saving == phase \in {"saveProbe", "saveRead", "savePartial"}
 
 \* One burst may already be queued at the probe or arrive during the read.
 Type ==
@@ -40,8 +41,16 @@ Probe ==
             /\ UNCHANGED <<raw, delivered>>
     /\ UNCHANGED <<typed, late, leaked, geometry, savedGeometry, wrongRewrite>>
 
-ReceiveReport ==
+\* The reply prefix arrived, but its terminator has not. Plain typeahead
+\* before the prefix still belongs to the next edit buffer.
+Fragment ==
     /\ phase \in Reads
+    /\ ~PendingInput \/ typed # TruncatedBurst
+    /\ phase' = IF Saving THEN "savePartial" ELSE "rewritePartial"
+    /\ UNCHANGED <<raw, typed, delivered, late, leaked, geometry, savedGeometry, wrongRewrite>>
+
+ReceiveReport ==
+    /\ phase \in Reads \cup Partial
     /\ ~PendingInput \/ typed # TruncatedBurst
     /\ phase' = IF Saving THEN "command" ELSE "rewriteReady"
     /\ raw' = FALSE
@@ -50,15 +59,16 @@ ReceiveReport ==
     /\ UNCHANGED <<typed, late, leaked, geometry, wrongRewrite>>
 
 MissedReport ==
-    /\ phase \in Reads
-    /\ ~PendingInput \/ typed = TruncatedBurst
-    \* A timeout with no typeahead, or a typed R that ends the read early.
+    /\ phase \in Reads \cup Partial
     /\ delivered' = IF ~PendingInput THEN delivered
-                    ELSE IF PreserveTruncatedInput THEN typed ELSE <<"b", "a">>
-    /\ phase' = IF Saving THEN "command" ELSE IF LingerLate THEN "linger" ELSE "done"
-    /\ raw' = (phase' = "linger")
+                    ELSE IF typed # TruncatedBurst \/ PreserveTruncatedInput THEN typed ELSE <<"b", "a">>
+    \* Without the prefix a printable tail enters the edit buffer.
+    /\ leaked' = (phase \in Partial /\ ~ResumeFragment)
+    /\ phase' = IF phase = "savePartial" /\ ResumeFragment THEN "saveDrain"
+                ELSE IF Saving THEN "command" ELSE IF LingerLate THEN "linger" ELSE "done"
+    /\ raw' = (phase' \in Drains)
     /\ late' = TRUE
-    /\ UNCHANGED <<typed, leaked, geometry, savedGeometry, wrongRewrite>>
+    /\ UNCHANGED <<typed, geometry, savedGeometry, wrongRewrite>>
 
 FinishCommand ==
     /\ phase = "command"
@@ -70,7 +80,8 @@ FinishCommand ==
 \* The report arrives in the bounded drain window, or the terminal stays silent.
 FinishDrain ==
     /\ phase \in Drains
-    /\ phase' = "done" /\ raw' = FALSE /\ late' = FALSE
+    /\ phase' = IF phase = "saveDrain" THEN "command" ELSE "done"
+    /\ raw' = FALSE /\ late' = FALSE
     /\ UNCHANGED <<typed, delivered, leaked, geometry, savedGeometry, wrongRewrite>>
 
 DeliverLate ==
@@ -96,7 +107,7 @@ FinishRewrite ==
     /\ UNCHANGED <<raw, typed, delivered, late, leaked, geometry, savedGeometry>>
 
 Next ==
-    \/ Type \/ Probe \/ ReceiveReport \/ MissedReport \/ FinishCommand
+    \/ Type \/ Probe \/ Fragment \/ ReceiveReport \/ MissedReport \/ FinishCommand
     \/ FinishDrain \/ DeliverLate \/ Interrupt \/ Resize \/ FinishRewrite
 
 Spec == Init /\ [][Next]_vars

@@ -16,8 +16,6 @@
 
 use std::time::Duration;
 
-use super::Options;
-
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_LOCATION_BYTES: usize = 4096;
 #[cfg(not(test))]
@@ -40,28 +38,25 @@ pub struct Location {
     pub country: Option<String>,
 }
 
-pub fn resolve(opts: &Options) -> Result<Location, String> {
-    if let (Some(lat), Some(lon)) = (opts.lat, opts.lon) {
-        return Ok(Location {
+impl Location {
+    pub fn coordinates(lat: f64, lon: f64) -> Self {
+        Self {
             lat,
             lon,
             city: None,
             country: None,
-        });
+        }
     }
+}
 
-    if let Some(cmd) = opts.location_cmd.as_deref()
-        && let Some((lat, lon)) = run_location_cmd(cmd, LOCATION_CMD_TIMEOUT)
-    {
-        return Ok(Location {
-            lat,
-            lon,
-            city: None,
-            country: None,
-        });
+/// Try just one source. The caller owns fallback order and cache identity.
+pub fn resolve(command: Option<&str>) -> Result<Location, String> {
+    match command {
+        None => ip_geolocate(),
+        Some(cmd) => run_location_cmd(cmd, LOCATION_CMD_TIMEOUT)
+            .map(|(lat, lon)| Location::coordinates(lat, lon))
+            .ok_or_else(|| "location command failed or produced invalid coordinates".to_owned()),
     }
-
-    ip_geolocate()
 }
 
 /// Parse `"lat|lon"` (the contract for `--location-cmd` stdout).
@@ -200,19 +195,6 @@ fn parse_reverse(body: &serde_json::Value) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
-
-    fn clear_env() {
-        for k in [
-            "CHEVRON_WEATHER_LAT",
-            "CHEVRON_WEATHER_LON",
-            "CHEVRON_WEATHER_LOCATION_CMD",
-        ] {
-            // SAFETY: test-only
-            unsafe { std::env::remove_var(k) };
-        }
-    }
-
     #[test]
     fn parses_lat_pipe_lon() {
         assert_eq!(parse_lat_lon("47.13|-122.16"), Some((47.13, -122.16)));
@@ -277,43 +259,10 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn lat_lon_flags_take_priority() {
-        clear_env();
-        let opts = Options {
-            lat: Some(1.0),
-            lon: Some(2.0),
-            location_cmd: Some("echo 99|99".into()),
-            ..Options::default()
-        };
-        let loc = resolve(&opts).unwrap();
-        assert!((loc.lat - 1.0).abs() < 1e-9);
-        assert!((loc.lon - 2.0).abs() < 1e-9);
-    }
-
-    #[test]
-    #[serial]
-    fn location_cmd_used_when_no_lat_lon() {
-        clear_env();
-        let opts = Options {
-            location_cmd: Some("printf '47.5|-122.5'".into()),
-            ..Options::default()
-        };
-        let loc = resolve(&opts).unwrap();
+    fn location_command_cannot_fall_through_to_the_network() {
+        let loc = resolve(Some("printf '47.5|-122.5'")).unwrap();
         assert!((loc.lat - 47.5).abs() < 1e-9);
-        assert!((loc.lon - -122.5).abs() < 1e-9);
-    }
-
-    #[test]
-    #[serial]
-    fn location_cmd_bad_output_falls_back_to_ip_or_err() {
-        clear_env();
-        let opts = Options {
-            location_cmd: Some("echo not-lat-lon".into()),
-            ..Options::default()
-        };
-        // Expected behavior: cmd fails to parse, falls through to ip_geolocate.
-        // We can't reliably assert on network here; just require no panic.
-        let _ = resolve(&opts);
+        assert!((loc.lon + 122.5).abs() < 1e-9);
+        assert!(resolve(Some("echo not-lat-lon")).is_err());
     }
 }

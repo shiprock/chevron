@@ -8,7 +8,7 @@ Fast, powerline-styled terminal segments written in Rust (formerly published as 
 before replacing the binary. They cover stopping the old daemon, migrating
 history and removing the retired Zsh instant-prompt block.
 
-**Upgrading to 0.12?** [Restart the daemon and open new shells](docs/releases/v0.12.0.md#upgrading-from-011).
+**Upgrading to 0.12.1?** [Restart the daemon and open new shells](docs/releases/v0.12.1.md).
 Git requests, history events and live subscriptions require a matching CLI
 and daemon release.
 
@@ -237,8 +237,12 @@ with Git's split index. A failed scan never marks the worktree clean.
 
 Chevron does not execute Git filter commands. A smudged file can differ
 from its stored blob and still count as clean when its mode and metadata
-match Git's index. After a metadata-only change, Chevron may conservatively
-report a modification until Git refreshes the index.
+match Git's index. When libgit2 flags such a file, Chevron can remember
+a digest of the verified checkout. After a timestamp change, matching bytes,
+index entry and filter settings let it keep showing the file as clean.
+Scans check at most 16 files and 1 MiB of extra content. The cache holds
+up to 256 digests. Without a match, a metadata-only change can still appear
+as a modification until Git refreshes the index.
 
 ```toml
 [segment.git]
@@ -382,7 +386,20 @@ Precedence: **CLI flag > `CHEVRON_WEATHER_*` env > `[weather]` TOML > built-in d
 
 ### Caching
 
-Rendered output is cached at `$XDG_CACHE_HOME/chevron/weather.json` (falling back to `~/.cache/chevron/weather.json`). A cache hit is a single file read and print — typically single-digit milliseconds, safe for `status-interval 1`. Entries are keyed on `(provider, lat rounded to 2 decimal places, lon rounded to 2 decimal places, units)` so switching units or providers does not thrash the cache.
+Chevron stores rendered lines in `$XDG_CACHE_HOME/chevron/weather.json`
+or `~/.cache/chevron/weather.json`. Entries distinguish the provider,
+coordinates rounded to two decimal places, units, display options and
+visible location labels.
+
+The location command and IP lookup have separate caches. If the command
+fails, Chevron can use IP until the next command attempt. Each failed
+command, IP lookup or forecast request retries independently after 5, 10,
+20, 40 and then 60 seconds. Success resets that delay. Using an offline
+fallback keeps its original timestamp.
+
+`--cache-ttl 0` forces a refresh on every invocation and still permits
+offline fallback. With a one-second status interval this can run a command
+and contact the network every second.
 
 ### Robustness contract
 

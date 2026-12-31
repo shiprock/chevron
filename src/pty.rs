@@ -533,9 +533,11 @@ mod tests {
         extern "C" fn host_handler(_: libc::c_int) {
             HOST.fetch_add(1, Ordering::SeqCst);
         }
+        // This bounds the whole subprocess. A cold macOS launch alone
+        // took 3.7 s under load. Delivery below is still synchronous.
         if crate::process::run_isolated_test(
             "pty::tests::winch_registration_disarms_the_handler_on_drop",
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(15),
         ) {
             return;
         }

@@ -74,115 +74,70 @@ pub fn run(argv: &[String]) {
 }
 
 fn run_inner(opts: &Options) -> Result<(), String> {
-    let cache_path = cache::default_path();
-    let load = || {
-        cache_path
-            .as_deref()
-            .and_then(cache::read)
-            .unwrap_or_default()
-    };
-    let now = now_secs();
+    let line = forecast(
+        opts,
+        cache::default_path().as_deref(),
+        now_secs,
+        location::resolve,
+        |loc| {
+            providers::resolve(&opts.provider, opts.api_key.as_deref())?.fetch(
+                loc.lat,
+                loc.lon,
+                &opts.units,
+            )
+        },
+    )?;
+    let _ = crate::output::write(format_args!("{line}"));
+    Ok(())
+}
+
+fn forecast(
+    opts: &Options,
+    path: Option<&std::path::Path>,
+    now: impl Fn() -> u64,
+    locate: impl FnMut(Option<&str>) -> Result<location::Location, String>,
+    fetch: impl FnOnce(&location::Location) -> Result<providers::WeatherData, String>,
+) -> Result<String, String> {
+    let cached = path.and_then(cache::read).unwrap_or_default();
     let ttl = opts.cache_ttl_secs();
-    let cached = load();
-
-    // 1. Resolve location. Explicit coordinates are free; anything else
-    //    may run a command or hit the network (IP geolocation), so the
-    //    remembered location answers while it is fresh.
-    let loc = if opts.lat.is_some() && opts.lon.is_some() {
-        location::resolve(opts)?
+    let loc = if let (Some(lat), Some(lon)) = (opts.lat, opts.lon) {
+        location::Location::coordinates(lat, lon)
     } else {
-        let source = cache::location_key(opts.location_cmd.as_deref());
-        let remembered = cached.locations.get(&source);
-        let (mut loc, resolved) = auto_location(remembered, now, ttl, || location::resolve(opts))?;
-
-        // A city costs a request to a third party, so it is looked up only
-        // when asked for and shown: with each new location, and after a
-        // failed lookup again from the remembered one, no sooner than
-        // CITY_RETRY_SECS so a failing service is not asked every second.
-        let mut city_failed_at = if resolved {
-            None
-        } else {
-            remembered.and_then(|c| c.city_failed_at)
-        };
-        let wants_city = opts.reverse_geocode && opts.show_city && loc.city.is_none();
-        let looked_up = city_lookup_due(wants_city, resolved, city_failed_at, now);
-        if looked_up {
-            city_failed_at = match location::with_city(&mut loc) {
-                Ok(()) => None,
-                Err(e) => {
-                    debug(&format!("reverse geocode: {e}"));
-                    Some(now)
-                }
-            };
-        }
-
-        if (resolved || looked_up)
-            && let Some(path) = &cache_path
-        {
-            // Best-effort: remember it for the next invocations. A retried
-            // city keeps the location's own age.
-            let resolved_at = match remembered {
-                Some(c) if !resolved => c.resolved_at,
-                _ => now,
-            };
-            let mut entry = load();
-            entry.locations.insert(
-                source,
-                cache::CachedLocation {
-                    resolved_at,
-                    lat: loc.lat,
-                    lon: loc.lon,
-                    city: loc.city.clone(),
-                    country: loc.country.clone(),
-                    city_failed_at,
-                },
-            );
-            let _ = cache::write(path, &entry);
-        }
-        loc
+        auto_location(opts, &cached, path, &now, locate)?
     };
 
-    let provider_name = opts.provider.as_str();
-    let key = cache::Key::new(provider_name, &loc, opts);
-
-    // 2. Cache lookup. If fresh, write rendered line and return.
-    if let Some(hit) = cached.lookup(&key)
-        && !hit.is_stale(now, ttl)
+    let key = cache::Key::new(&opts.provider, &loc, opts);
+    let hit = cached.lookup(&key);
+    let started = now();
+    if hit.is_some_and(|h| !h.is_stale(started, ttl))
+        || cached.backing_off(key.as_str(), started, ttl)
     {
-        let _ = crate::output::write(format_args!("{}", hit.rendered));
-        return Ok(());
+        return Ok(hit.map(|h| h.rendered.clone()).unwrap_or_default());
     }
-
-    // 3. Cache miss or stale. Try the network.
-    let provider = providers::resolve(provider_name, opts.api_key.as_deref())?;
-    let fetch_result = provider.fetch(loc.lat, loc.lon, &opts.units);
-
-    match fetch_result {
+    match fetch(&loc) {
         Ok(data) => {
-            // Merge city from geolocation if the provider didn't supply one.
-            let city = data.city.clone().or_else(|| loc.city.clone());
-            let country = data.country.clone().or_else(|| loc.country.clone());
-            let rendered = format::render_line(&data, city.as_deref(), country.as_deref(), opts);
-
-            // Best-effort cache write.
-            if let Some(path) = &cache_path {
-                let mut entry = load();
-                entry.insert(key, cache::Hit::new(now, rendered.clone()));
-                let _ = cache::write(path, &entry);
-            }
-
-            let _ = crate::output::write(format_args!("{rendered}"));
-            Ok(())
+            let city = data.city.as_deref().or(loc.city.as_deref());
+            let country = data.country.as_deref().or(loc.country.as_deref());
+            let rendered = format::render_line(&data, city, country, opts);
+            cache::update(path, |entry| {
+                entry.insert(key, cache::Hit::new(started, rendered.clone()));
+            });
+            Ok(rendered)
         }
         Err(e) => {
-            // Network failed. Fall back to stale cached render if present.
             debug(&format!("provider fetch: {e}"));
-            let entry = load();
-            if let Some(hit) = entry.lookup(&key) {
-                let _ = crate::output::write(format_args!("{}", hit.rendered));
+            let failed_at = now();
+            // A concurrent writer may have installed a usable line while we waited.
+            let mut entry = path.and_then(cache::read).unwrap_or_default();
+            entry.failed(key.as_str(), failed_at, ttl);
+            if let Some(path) = path {
+                let _ = cache::write(path, &entry);
             }
-            let _ = e; // explicit: failure is non-fatal and not propagated
-            Ok(())
+            Ok(entry
+                .lookup(&key)
+                .or(hit)
+                .map(|h| h.rendered.clone())
+                .unwrap_or_default())
         }
     }
 }
@@ -198,39 +153,95 @@ fn city_lookup_due(wants_city: bool, resolved: bool, failed_at: Option<u64>, now
     wants_city && (resolved || failed_at.is_some_and(|t| !cache::fresh(t, now, CITY_RETRY_SECS)))
 }
 
-/// The location for a run without explicit coordinates, and whether it
-/// was resolved on this run. A remembered location younger than `ttl` is reused
-/// without calling `resolve` — the status bar runs this every second,
-/// and `resolve` may cost a network round trip. When resolution fails
-/// (offline), the remembered location, however old, still locates the
-/// stale cached render.
+/// Prefer a fresh command result, then a fresh IP result. An expired
+/// command location remains the first offline fallback even if IP failed
+/// more recently. Never renew a timestamp just for using a stale answer.
 fn auto_location(
-    cached: Option<&cache::CachedLocation>,
-    now: u64,
-    ttl: u64,
-    resolve: impl FnOnce() -> Result<location::Location, String>,
-) -> Result<(location::Location, bool), String> {
-    let remembered = |c: &cache::CachedLocation| {
-        let loc = location::Location {
-            lat: c.lat,
-            lon: c.lon,
-            city: c.city.clone(),
-            country: c.country.clone(),
-        };
-        (loc, false)
-    };
-    if let Some(c) = cached
-        && cache::fresh(c.resolved_at, now, ttl)
+    opts: &Options,
+    cached: &cache::Entry,
+    path: Option<&std::path::Path>,
+    now: impl Fn() -> u64,
+    mut locate: impl FnMut(Option<&str>) -> Result<location::Location, String>,
+) -> Result<location::Location, String> {
+    let ttl = opts.cache_ttl_secs();
+    let mut stale = None;
+    for command in opts
+        .location_cmd
+        .as_deref()
+        .into_iter()
+        .map(Some)
+        .chain([None])
     {
-        return Ok(remembered(c));
-    }
-    match resolve() {
-        Ok(loc) => Ok((loc, true)),
-        Err(e) => {
-            debug(&format!("location: {e}"));
-            cached.map(remembered).ok_or(e)
+        let key = cache::location_key(command);
+        let started = now();
+        if let Some(c) = cached.locations.get(&key) {
+            if cache::fresh(c.resolved_at, started, ttl) {
+                return Ok(with_city(opts, path, key, c.clone(), false, started));
+            }
+            stale.get_or_insert(c);
+        }
+        if cached.backing_off(&key, started, ttl) {
+            continue;
+        }
+        match locate(command) {
+            Ok(loc) => {
+                let c = cache::CachedLocation {
+                    resolved_at: started,
+                    lat: loc.lat,
+                    lon: loc.lon,
+                    city: loc.city,
+                    country: loc.country,
+                    city_failed_at: None,
+                };
+                return Ok(with_city(opts, path, key, c, true, now()));
+            }
+            Err(e) => {
+                debug(&format!("location: {e}"));
+                let failed_at = now();
+                cache::update(path, |entry| entry.failed(&key, failed_at, ttl));
+            }
         }
     }
+    let c = stale.ok_or("no cached location available")?;
+    Ok(location::Location {
+        lat: c.lat,
+        lon: c.lon,
+        city: c.city.clone(),
+        country: c.country.clone(),
+    })
+}
+
+fn with_city(
+    opts: &Options,
+    path: Option<&std::path::Path>,
+    source: String,
+    mut cached: cache::CachedLocation,
+    resolved: bool,
+    now: u64,
+) -> location::Location {
+    let mut loc = location::Location {
+        lat: cached.lat,
+        lon: cached.lon,
+        city: cached.city.take(),
+        country: cached.country.take(),
+    };
+    let wants_city = opts.reverse_geocode && opts.show_city && loc.city.is_none();
+    let lookup = city_lookup_due(wants_city, resolved, cached.city_failed_at, now);
+    if lookup {
+        cached.city_failed_at = match location::with_city(&mut loc) {
+            Ok(()) => None,
+            Err(e) => {
+                debug(&format!("reverse geocode: {e}"));
+                Some(now)
+            }
+        };
+    }
+    if resolved || lookup {
+        cached.city.clone_from(&loc.city);
+        cached.country.clone_from(&loc.country);
+        cache::update(path, |entry| entry.resolved(source, cached));
+    }
+    loc
 }
 
 /// Merge CLI opts with TOML config. CLI values already contain env overrides
@@ -390,45 +401,172 @@ mod tests {
         assert!(!city_lookup_due(true, false, None, 1_000_000));
     }
 
-    fn elsewhere() -> location::Location {
-        location::Location {
-            lat: 1.0,
-            lon: 2.0,
-            city: None,
-            country: None,
+    fn command_options() -> Options {
+        Options {
+            location_cmd: Some("locate".into()),
+            ..Options::default()
         }
     }
 
     #[test]
-    fn fresh_remembered_location_skips_resolution() {
-        let c = remembered(1_000);
-        let (loc, resolved) = auto_location(Some(&c), 1_059, 60, || {
-            panic!("a fresh remembered location must not re-resolve")
-        })
-        .unwrap();
-        assert!((loc.lat - 47.25).abs() < 1e-9);
-        assert_eq!(loc.city.as_deref(), Some("Tacoma"));
-        assert!(!resolved);
+    fn command_retries_independently_of_a_fresh_ip_result() {
+        let opts = command_options();
+        let command = cache::location_key(opts.location_cmd.as_deref());
+        for recovers in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("weather.json");
+            let mut initial = cache::Entry::default();
+            // A legacy entry may be an IP result under the command's name.
+            initial
+                .locations
+                .insert(command.replace("command-v2:", "command:"), remembered(0));
+            cache::write(&path, &initial).unwrap();
+            let mut commands = vec![];
+            let mut ips = vec![];
+            for second in 0..60 {
+                let entry = cache::read(&path).unwrap();
+                let loc = auto_location(
+                    &opts,
+                    &entry,
+                    Some(&path),
+                    || second,
+                    |source| {
+                        if source.is_none() {
+                            ips.push(second);
+                            return Ok(location::Location::coordinates(1.0, 2.0));
+                        }
+                        commands.push(second);
+                        if recovers && second >= 5 {
+                            Ok(location::Location::coordinates(3.0, 4.0))
+                        } else {
+                            Err("command failed".into())
+                        }
+                    },
+                )
+                .unwrap();
+                let expected = if recovers && second >= 5 { 3.0 } else { 1.0 };
+                assert!((loc.lat - expected).abs() < f64::EPSILON);
+            }
+            assert_eq!(ips, [0]);
+            assert_eq!(
+                commands,
+                if recovers {
+                    vec![0, 5]
+                } else {
+                    vec![0, 5, 15, 35]
+                }
+            );
+            let entry = cache::read(&path).unwrap();
+            assert_eq!(entry.locations.contains_key(&command), recovers);
+            assert_eq!(entry.locations["ip"].resolved_at, 0);
+        }
     }
 
     #[test]
-    fn stale_or_missing_location_is_resolved_anew() {
-        let c = remembered(1_000);
-        let (loc, resolved) = auto_location(Some(&c), 1_060, 60, || Ok(elsewhere())).unwrap();
-        assert!((loc.lat - 1.0).abs() < 1e-9);
-        assert!(resolved);
-        let (loc, resolved) = auto_location(None, 5, 60, || Ok(elsewhere())).unwrap();
-        assert!((loc.lon - 2.0).abs() < 1e-9);
-        assert!(resolved);
+    fn offline_backoff_keeps_the_original_age_and_prefers_the_command() {
+        let opts = command_options();
+        let command = cache::location_key(opts.location_cmd.as_deref());
+        for prior in 0..=2 {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("weather.json");
+            let mut initial = cache::Entry::default();
+            if prior >= 1 {
+                initial.locations.insert("ip".into(), remembered(20));
+            }
+            if prior == 2 {
+                initial.locations.insert(
+                    command.clone(),
+                    cache::CachedLocation {
+                        city: Some("Seattle".into()),
+                        ..remembered(10)
+                    },
+                );
+            }
+            cache::write(&path, &initial).unwrap();
+            let mut attempts = vec![];
+            for second in 0..60 {
+                let entry = cache::read(&path).unwrap();
+                let result = auto_location(
+                    &opts,
+                    &entry,
+                    Some(&path),
+                    || 1000 + second,
+                    |source| {
+                        attempts.push((second, source.is_some()));
+                        Err("offline".into())
+                    },
+                );
+                if prior == 0 {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(
+                        result.unwrap().city.as_deref(),
+                        if prior == 2 {
+                            Some("Seattle")
+                        } else {
+                            Some("Tacoma")
+                        }
+                    );
+                }
+            }
+            let entry = cache::read(&path).unwrap();
+            if prior == 2 {
+                assert_eq!(entry.locations[&command].resolved_at, 10);
+            }
+            assert_eq!(
+                attempts,
+                [
+                    (0, true),
+                    (0, false),
+                    (5, true),
+                    (5, false),
+                    (15, true),
+                    (15, false),
+                    (35, true),
+                    (35, false)
+                ]
+            );
+        }
     }
 
     #[test]
-    fn failed_resolution_falls_back_to_the_stale_location() {
-        let c = remembered(1_000);
-        let (loc, resolved) = auto_location(Some(&c), 9_999, 60, || Err("offline".into())).unwrap();
-        assert!((loc.lon + 122.44).abs() < 1e-9);
-        assert!(!resolved);
-        assert!(auto_location(None, 9_999, 60, || Err("offline".into())).is_err());
+    fn provider_backoff_starts_on_completion_and_zero_ttl_bypasses_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("weather.json");
+        let mut opts = Options {
+            lat: Some(1.0),
+            lon: Some(2.0),
+            ..command_options()
+        };
+        let key = cache::Key::new(
+            &opts.provider,
+            &location::Location::coordinates(1.0, 2.0),
+            &opts,
+        );
+        let mut initial = cache::Entry::default();
+        initial.insert(key, cache::Hit::new(0, "offline".into()));
+        cache::write(&path, &initial).unwrap();
+        let mut attempts = vec![];
+        for second in [1000, 1005, 1006, 1007, 1008] {
+            if second == 1008 {
+                opts.cache_ttl_min = 0;
+            }
+            let clock = std::cell::Cell::new(second);
+            let line = forecast(
+                &opts,
+                Some(&path),
+                || clock.get(),
+                |_| panic!("explicit coordinates bypass both resolvers"),
+                |_| {
+                    attempts.push(second);
+                    clock.set(second + 2);
+                    Err("offline".into())
+                },
+            )
+            .unwrap();
+            assert_eq!(line, "offline");
+        }
+        assert_eq!(attempts, [1000, 1007, 1008]);
     }
 
     #[test]

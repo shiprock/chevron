@@ -31,6 +31,7 @@ LivePrompt GuardCollapse INVARIANT CollapseSurvivesCompletion
 LivePrompt GuardContinuation INVARIANT NoResetDuringContinuation
 ZshTerminal RestoreOnInterrupt INVARIANT TtyRestored
 ZshTerminal PreserveTruncatedInput INVARIANT TypeaheadPreserved
+ZshTerminal ResumeFragment INVARIANT NoLeakedReport
 ZshTerminal SweepLate INVARIANT NoLeakedReport
 ZshTerminal LingerLate INVARIANT NoLeakedReport
 ZshTerminal RecheckGeometry INVARIANT RewriteUsesSavedGeometry
@@ -126,6 +127,7 @@ WatchCoverage ResolveDefaultExcludes INVARIANT Routing
 LiveCache.countless SignalCovered PROPERTY FinalEditEventuallyPaints
 RepositoryIdentity CheckDriver INVARIANT NoFalseClean
 RepositoryIdentity CheckWorktree INVARIANT NoFalseClean
+RepositoryIdentity CheckBytes INVARIANT NoFalseClean
 RepositoryIdentity CheckMode INVARIANT NoFalseClean
 ForegroundPrompt CheckHelloDeadline INVARIANT NoLateHello
 WireProtocol GateWork INVARIANT CompatibleWork
