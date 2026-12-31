@@ -45,7 +45,7 @@ struct KubeConfig {
 
 fn context_in(path: &std::path::Path) -> Option<String> {
     let contents = crate::file_io::read_text(path, 4 * 1024 * 1024).ok()?;
-    serde_yaml_ng::from_str::<KubeConfig>(&contents)
+    serde_saphyr::from_str::<KubeConfig>(&contents)
         .ok()?
         .current_context
         .filter(|name| !name.is_empty())
@@ -108,6 +108,25 @@ mod tests {
             "arn:aws:eks:us-east-1:123:cluster/prod"
         );
         unsafe { std::env::remove_var("KUBECONFIG") };
+    }
+
+    #[test]
+    fn context_parsing_accepts_aliases_and_json_and_skips_invalid_files() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config");
+        for (contents, expected) in [
+            (
+                "contexts:\n- name: &name 'dev: east'\n  context: {cluster: east}\ncurrent-context: *name\n",
+                Some("dev: east"),
+            ),
+            (r#"{"current-context":"prod","users":[]}"#, Some("prod")),
+            ("current-context: null\n", None),
+            ("current-context: one\ncurrent-context: two\n", None),
+            ("current-context: prod\nusers: [", None),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert_eq!(context_in(&path).as_deref(), expected, "{contents}");
+        }
     }
 
     #[test]

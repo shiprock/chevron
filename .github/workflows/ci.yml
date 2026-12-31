@@ -37,14 +37,13 @@ jobs:
       checks: write
     steps:
       - uses: actions/checkout@v7
+      # Use the project toolchain for audit-check's cargo install too.
+      # Cargo 1.100 uses cargo-audit 0.23's bundled lockfile, which pins
+      # yanked serde and pin-project-lite versions.
+      - uses: dtolnay/rust-toolchain@1.98.1
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # fxhash is unmaintained (RUSTSEC-2025-0057) but pulled in
-          # transitively, with no CVE — informational only. Ignore it so the
-          # job fails on real vulnerabilities, not a deprecation notice. Drop
-          # this once the dependency that pulls fxhash moves to rustc-hash.
-          ignore: RUSTSEC-2025-0057
 
   # Fast gate: formatting and lint before spending time on compilation.
   # Matrix on both OSes so macOS-only code (e.g. src/health/macos.rs,

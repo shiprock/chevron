@@ -494,6 +494,8 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
             git(&["--no-optional-locks", "status", "--porcelain"]),
             expected
         );
+        let index = root.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
         for mut command in [cmd(), daemon.cmd()] {
             let result = command
                 .current_dir(root)
@@ -503,6 +505,10 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
                 .arg("prompt")
                 .assert()
                 .success();
+            assert!(
+                std::fs::read(&index).unwrap() == before,
+                "prompt rewrote the Git index for {expected:?}"
+            );
             if expected.is_empty() {
                 result.stdout(predicate::str::contains("\x1b[48;5;148m"));
             } else {

@@ -35,7 +35,7 @@ host = ["dep:alacritty_terminal"]
 # maintained, vtebench-fast VT model from the Alacritty project; chevron
 # drives a Term from the forwarded child stream to know the cursor/grid.
 alacritty_terminal = { version = "0.26", optional = true }
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.22", default-features = false }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 # `chevron configure` wizard. Default-features pulls in the crossterm
 # backend, which is what we need for the interactive question flow.
@@ -45,7 +45,7 @@ notify = { version = "9", optional = true }
 rusqlite = { version = "0.43", optional = true, features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
-serde_yaml_ng = "0.10"
+serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] }
 tempfile = "3"
 toml = "1.1"
 ulid = { version = "3", optional = true }

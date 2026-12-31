@@ -208,6 +208,9 @@ fn status_counts(repo: &Repository) -> Option<(u32, u32, u32, u32)> {
     let mut opts = StatusOptions::new();
     opts.show(StatusShow::IndexAndWorkdir);
     opts.include_untracked(true);
+    // libgit2 2 defaults to refreshing the on-disk index. Prompt scans
+    // must preserve intent-to-add flags and the daemon's metadata stamp.
+    opts.update_index(false);
 
     // For example, libgit2 cannot read Git's split index.
     let statuses = repo.statuses(Some(&mut opts)).ok()?;
