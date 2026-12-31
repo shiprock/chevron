@@ -253,6 +253,18 @@ timeout_ms = 300   # longest wait for current counts; 0 never waits, at most 100
 prompt starts the daemon too. With a zero wait, the prompt can still use
 safe cached counts. It never waits for a scan.
 
+On startup, the daemon can prepare up to eight frequently used local
+worktrees before the first prompt there. It considers the last 4,096
+history rows within 30 days, ranks up to 32 directories from this host by
+how often and how recently you used them, and combines directories in the
+same worktree. It reads timestamps, directory names and hostnames only.
+Discovery runs in a separate process with a five-second deadline.
+
+The daemon starts one startup scan at a time, only when no foreground
+scans are queued or running. It stops when half the Git metadata watch
+slots are occupied. Unvisited entries are evicted first. These snapshots
+follow the same freshness and fallback rules as other scans.
+
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,
 packed refs, the stash, shared `info/exclude` rules, and the loose refs and

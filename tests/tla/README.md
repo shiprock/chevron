@@ -36,6 +36,11 @@ configuration in `GitCache.cfg`.
 | `ReplySafety` | Counts belong to the requested worktree and branch. Fresh replies respect TTL and the observed invalidation. A full reply after waiting fits its deadline and comes from a scan begun after the request. A cached reply is valid at reply time, even when a checkout occurs during the wait. |
 | `WaitersHaveWork` | Each pending prompt is backed by a queued or active refresh, and shutdown releases all pending prompts. |
 
+The `Prewarm` action starts a speculative scan only when the foreground
+queue and worker pool are empty. It permits any uncached worktree, including
+repeat attempts after a failure. The implementation uses a bounded startup
+list. The same install and invalidation rules apply to both kinds of scan.
+
 The normal model covers two worktrees, two shells, pools of one and two
 background workers, one queued refresh per worktree, and one competing standalone scan.
 The clock has three values. The eviction model adds one eviction and uses one

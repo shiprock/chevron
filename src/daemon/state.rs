@@ -409,6 +409,15 @@ impl MetadataStamp {
     }
 }
 
+/// Discovery hints from the startup helper. The normal scanner validates
+/// the current repository identity again before installing any counts.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct WarmRepo {
+    pub(super) workdir: PathBuf,
+    pub(super) git_dir: PathBuf,
+    pub(super) common_dir: PathBuf,
+}
+
 struct GitRefresh {
     common_dir: PathBuf,
     workdir: PathBuf,
@@ -524,6 +533,8 @@ pub struct PromptWait {
 }
 
 pub enum StateMsg {
+    /// A single ranked startup batch. It has no place in the prompt FIFO.
+    Prewarm(Vec<WarmRepo>),
     /// Look up a fresh entry. `reply` receives `Some(status)` only when the
     /// entry exists and is within `ttl`; `None` for miss or stale.
     Get {
@@ -638,6 +649,7 @@ struct State {
     cache: HashMap<PathBuf, CacheEntry>,
     refreshing: HashSet<PathBuf>,
     refresh_queue: VecDeque<GitRefresh>,
+    startup: VecDeque<WarmRepo>,
     /// One entry for each queued or running worktree, including warm refreshes
     /// without a cold caller. This also deduplicates requests in constant time.
     refresh_waiters: HashMap<PathBuf, Vec<ColdWaiter>>,
@@ -709,6 +721,7 @@ impl State {
             cache: HashMap::new(),
             refreshing: HashSet::new(),
             refresh_queue: VecDeque::new(),
+            startup: VecDeque::new(),
             refresh_waiters: HashMap::new(),
             scan,
             #[cfg(test)]
@@ -973,6 +986,9 @@ impl State {
     /// Recording it once per scan lets a later scan install instead of being
     /// rejected by every request that arrives before it finishes.
     fn observe_stamp(&mut self, workdir: &Path, stamp: &MetadataStamp, now: Instant) {
+        if let Some(watch) = self.watches.get_mut(workdir) {
+            watch.unvisited = false;
+        }
         if let Some(entry) = self.cache.get(workdir)
             && entry.stamp != *stamp
             && !self.snapshot_invalidated(workdir, entry)
@@ -1015,6 +1031,48 @@ impl State {
         }
     }
 
+    fn prewarm(&mut self, repos: Vec<WarmRepo>) {
+        self.startup = repos.into_iter().take(super::prewarm::MAX_REPOS).collect();
+        self.start_refreshes();
+    }
+
+    /// Admit a single speculative scan only when the foreground queue
+    /// and pool are empty. Never displace a watch to do startup work.
+    fn next_refresh(&mut self) -> Option<GitRefresh> {
+        if let Some(prompt) = self.refresh_queue.pop_front() {
+            return Some(prompt);
+        }
+        if !self.refreshing.is_empty() {
+            return None;
+        }
+        if self.watches.len() >= MAX_WATCHES / 2 {
+            self.startup.clear();
+            return None;
+        }
+        while let Some(repo) = self.startup.pop_front() {
+            if self.watches.contains_key(&repo.workdir) {
+                continue;
+            }
+            let tx = self.events.clone()?;
+            self.ensure_watch(
+                &repo.git_dir,
+                &repo.workdir,
+                Instant::now(),
+                &repo.common_dir,
+            );
+            self.watches.get_mut(&repo.workdir)?.unvisited = true;
+            self.refresh_waiters
+                .insert(repo.workdir.clone(), Vec::new());
+            return Some(GitRefresh {
+                workdir: repo.workdir,
+                git_dir: repo.git_dir,
+                common_dir: repo.common_dir,
+                tx,
+            });
+        }
+        None
+    }
+
     fn start_refreshes(&mut self) {
         while self.refreshing.len() < MAX_REFRESHES {
             let Some(GitRefresh {
@@ -1022,7 +1080,7 @@ impl State {
                 workdir,
                 git_dir,
                 tx,
-            }) = self.refresh_queue.pop_front()
+            }) = self.next_refresh()
             else {
                 break;
             };
@@ -1459,7 +1517,7 @@ impl State {
             .filter(|(path, _)| {
                 !self.refreshing.contains(*path) && self.watches.contains_key(*path)
             })
-            .min_by_key(|(_, t)| **t)
+            .min_by_key(|(path, t)| (!self.watches[*path].unvisited, **t))
             .map(|(k, _)| k.clone())
         else {
             return;
@@ -1714,6 +1772,8 @@ fn subscriber_matches(sub: &Subscriber, payload: &EventPayload) -> bool {
 /// A linked worktree has private HEAD/index paths and shared refs. Keep
 /// recursive watch roots separate from the paths that affect each worktree.
 struct GitWatch {
+    /// Speculative entries leave before any worktree a shell requested.
+    unvisited: bool,
     last_event: Option<Instant>,
     git_dir: PathBuf,
     common_dir: PathBuf,
@@ -1724,6 +1784,7 @@ struct GitWatch {
 impl GitWatch {
     fn new(git_dir: &Path, common_dir: &Path) -> Self {
         Self {
+            unvisited: false,
             git_dir: git_dir.to_owned(),
             common_dir: common_dir.to_owned(),
             last_event: None,
@@ -1870,6 +1931,7 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
                 state.observe_stamp(&workdir, &stamp, Instant::now());
                 state.query_status(stamp.common_dir(&git_dir), &workdir, &git_dir, ttl, &reply);
             }
+            StateMsg::Prewarm(repos) => state.prewarm(repos),
             msg @ StateMsg::GetPromptStatus { .. } => state.request_prompt_status(msg, ttl),
             StateMsg::PromptFellBack { workdir, asked } => state.prompt_fell_back(workdir, asked),
             StateMsg::PromptRefreshDone {

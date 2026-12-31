@@ -87,6 +87,16 @@ Start ==
     /\ lastReplies' = {}
     /\ UNCHANGED <<now, head, epoch, cache, newest, standalone, waiting, open>>
 
+\* Startup may discover a previously unseen repository. Model a superset
+\* of the finite ranked list. Dispatch only into an idle pool, never ahead
+\* of a queued prompt. Completion uses the same invalidation checks.
+Prewarm(w) ==
+    /\ open /\ queue = <<>> /\ Running = {}
+    /\ cache[w] = NoValue
+    /\ workers' = [workers EXCEPT ![w] = Snapshot(w, NoValue)]
+    /\ lastReplies' = {}
+    /\ UNCHANGED <<now, head, epoch, cache, newest, queue, standalone, waiting, open>>
+
 StartStandalone(w) ==
     /\ open /\ standalone = NoValue
     /\ standalone' = Snapshot(w, eviction)
@@ -177,6 +187,7 @@ Action ==
     \/ Shutdown
     \/ FinishStandalone
     \/ \E w \in Worktrees:
+           \/ Prewarm(w)
            \/ StartStandalone(w)
            \/ \E succeeded \in BOOLEAN: Finish(w, succeeded)
            \/ \E branch \in Heads: Invalidate(w, branch)

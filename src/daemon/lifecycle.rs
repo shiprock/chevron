@@ -529,6 +529,17 @@ pub fn serve() -> io::Result<()> {
         });
     }
 
+    let tx = state_tx.clone();
+    let db_path = state_dir.join(paths::DB_FILE);
+    let _ = startup.spawn("chevrond-prewarm", move |cancel| {
+        if let Some(repos) = super::git_scan::startup_candidates(&db_path, cancel)
+            && !repos.is_empty()
+            && !cancel.cancelled()
+        {
+            let _ = tx.send(state::StateMsg::Prewarm(repos));
+        }
+    });
+
     listener::serve_loop(&unix_listener, &state_tx, &hooks);
 
     // Orderly drain: no further event is accepted (handlers answer ERR

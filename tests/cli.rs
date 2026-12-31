@@ -491,6 +491,66 @@ fn reftable_reports_branch_and_changes_inline_and_through_daemon() {
     }
 }
 
+fn porcelain_git(root: &std::path::Path, args: &[&str]) -> String {
+    let result = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "git {args:?}: {result:?}");
+    String::from_utf8(result.stdout).unwrap()
+}
+
+fn smudged_checkout(root: &std::path::Path) {
+    let git = |args: &[&str]| porcelain_git(root, args);
+    let sample = root.join("sample");
+    // Git records the checkout's metadata alongside a different blob.
+    git(&["config", "filter.demo.clean", "sed s/^visible:/stored:/"]);
+    git(&["config", "filter.demo.smudge", "sed s/^stored:/visible:/"]);
+    std::fs::write(&sample, "visible:one\n").unwrap();
+    git(&["add", ".gitattributes", "sample"]);
+    git(&["commit", "-qm", "filtered"]);
+    std::fs::remove_file(&sample).unwrap();
+    git(&["checkout", "--", "sample"]);
+    assert_eq!(git(&["show", ":sample"]), "stored:one\n");
+    assert_eq!(std::fs::read_to_string(&sample).unwrap(), "visible:one\n");
+    // An index as old as the file forces libgit2 to compare the raw
+    // checkout again, even though Git recorded its current stat data.
+    std::fs::File::open(root.join(".git/index"))
+        .unwrap()
+        .set_modified(sample.metadata().unwrap().modified().unwrap())
+        .unwrap();
+}
+
+#[test]
+fn startup_prewarms_a_historical_repository_without_a_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    init_repo(root);
+    std::fs::write(root.join(".gitattributes"), "sample filter=demo\n").unwrap();
+    smudged_checkout(root);
+    let dir = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    cmd()
+        .args(["event", "cmd-start", "startup-test"])
+        .arg(root)
+        .arg("true")
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .env_remove("CHEVRON_NO_DAEMON")
+        .assert()
+        .success();
+    // The filtered checkout publishes evidence only on an actual scan.
+    // Polling PROMPT or STATUS here would populate the cache itself.
+    let _daemon =
+        DaemonGuard::start_customized(dir, &[("XDG_CACHE_HOME", cache.path().to_str().unwrap())]);
+    let evidence = cache.path().join("chevron/filtered-v1");
+    wait_until("startup Git scan from spooled history", 15, || {
+        std::fs::read_dir(&evidence).is_ok_and(|mut files| files.next().is_some())
+    });
+}
+
 #[test]
 fn regression_git_porcelain_matches_inline_and_daemon_counts() {
     use std::os::unix::fs::PermissionsExt;
@@ -498,17 +558,7 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     init_repo(root);
-    let git = |args: &[&str]| {
-        let result = Command::new("git")
-            .current_dir(root)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "git {args:?}: {result:?}");
-        String::from_utf8(result.stdout).unwrap()
-    };
+    let git = |args: &[&str]| porcelain_git(root, args);
     std::fs::write(root.join(".gitattributes"), "sample filter=demo\n").unwrap();
     let sample = root.join("sample");
     std::fs::write(&sample, "original").unwrap();
@@ -565,22 +615,7 @@ fn regression_git_porcelain_matches_inline_and_daemon_counts() {
     check(" M sample\n");
     git(&["restore", "sample"]);
 
-    // Git records the checkout's metadata alongside a different blob.
-    git(&["config", "filter.demo.clean", "sed s/^visible:/stored:/"]);
-    git(&["config", "filter.demo.smudge", "sed s/^stored:/visible:/"]);
-    std::fs::write(&sample, "visible:one\n").unwrap();
-    git(&["add", "sample"]);
-    git(&["commit", "-qm", "filtered"]);
-    std::fs::remove_file(&sample).unwrap();
-    git(&["checkout", "--", "sample"]);
-    assert_eq!(git(&["show", ":sample"]), "stored:one\n");
-    assert_eq!(std::fs::read_to_string(&sample).unwrap(), "visible:one\n");
-    // An index as old as the file forces libgit2 to compare the raw
-    // checkout again, even though Git recorded its current stat data.
-    std::fs::File::open(root.join(".git/index"))
-        .unwrap()
-        .set_modified(sample.metadata().unwrap().modified().unwrap())
-        .unwrap();
+    smudged_checkout(root);
     check("");
     // Keep the bytes intact but invalidate Git's stat shortcut.
     let earlier =

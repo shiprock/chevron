@@ -97,7 +97,7 @@ fn new_ulid() -> String {
     ulid::Ulid::generate().to_string()
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     // SystemTime is wall-clock; we deliberately use it (rather than
     // Instant) so the stored timestamps are interpretable by `chevron
     // history`. Saturating-cast keeps us sane past year 2262.
@@ -106,7 +106,7 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     // `gethostname(3)` writes up to `buf.len()` bytes and null-terminates
     // unless the name is exactly that length. 256 covers RFC 1035's
     // 253-byte limit; an "unknown" fallback keeps the field non-empty.

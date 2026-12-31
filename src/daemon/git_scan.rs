@@ -26,6 +26,20 @@ const MAX_RESULT_BYTES: usize = 64 * 1024;
 // by a test binary or another program with a different CLI.
 static EXECUTABLE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 const INSPECT: &str = "--inspect-v1";
+const PREWARM: &str = "--prewarm-v1";
+
+/// One cancellable child for the whole ranking pass. Only the real
+/// daemon enables helpers. Embedded hosts do not inspect user history.
+pub(super) fn startup_candidates(
+    db: &Path,
+    cancel: &Cancellation,
+) -> Option<Vec<super::state::WarmRepo>> {
+    let mut command = Command::new(EXECUTABLE.get()?);
+    command.arg(COMMAND).arg(PREWARM).arg(db);
+    let deadline = Deadline::after(SCAN_TIMEOUT);
+    let bytes = Worker::spawn(command, deadline)?.receive(deadline, cancel)?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 #[cfg(not(test))]
 pub(super) fn enable_helpers() -> io::Result<()> {
@@ -459,6 +473,15 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             // without library cleanup that could wait on the scan thread.
             unsafe { libc::_exit(1) };
         })?;
+    if workdir == PREWARM {
+        let ranked = super::prewarm::rank(
+            Path::new(&git_dir),
+            &crate::event::hostname(),
+            crate::event::now_ms(),
+        )
+        .unwrap_or_default();
+        return Ok(serde_json::to_writer(io::stdout().lock(), &ranked)?);
+    }
     if workdir == INSPECT {
         return Ok(serde_json::to_writer(
             io::stdout().lock(),

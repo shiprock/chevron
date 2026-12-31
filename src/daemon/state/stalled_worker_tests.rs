@@ -23,6 +23,7 @@ impl Workers {
         let (tx, rx) = mpsc::channel();
         let (paused_tx, paused) = mpsc::channel();
         let mut state = State::new(None, open_memory_db().unwrap());
+        state.events = Some(tx.clone());
         if let Some(scan) = scan {
             state.scan = scan;
         }
@@ -235,6 +236,82 @@ fn delayed_notification_still_blocks_unverified_standalone_insert() {
     state.invalidate_for_event_paths(&[dir.join("HEAD")]);
     assert!(state.scan_started[&root].recheck.load(Ordering::Acquire));
     assert!(!state.insert(&root, dir, RepoStatus::default(), started));
+}
+
+#[test]
+fn startup_yields_to_prompts_and_skips_worktrees_they_already_scanned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (first, a) = repo_at(&root, "first");
+    let (foreground, b) = repo_at(&root, "foreground");
+    let (last, c) = repo_at(&root, "last");
+    let workers = Workers::start(HashSet::from([
+        first.clone(),
+        foreground.clone(),
+        last.clone(),
+    ]));
+    let ranked = [&a, &b, &c].map(|repo| WarmRepo {
+        workdir: repo.workdir().unwrap().to_path_buf(),
+        git_dir: repo.path().to_path_buf(),
+        common_dir: repo.commondir().to_path_buf(),
+    });
+    workers.tx.send(StateMsg::Prewarm(ranked.into())).unwrap();
+    let initial = workers.next_paused();
+    assert_eq!(initial.workdir, first);
+    // No second speculative job may be running. The prompt for B must
+    // still start before A finishes, without duplicating B later.
+    workers.warm(&foreground);
+    let interactive = workers.next_paused();
+    assert_eq!(interactive.workdir, foreground);
+    initial.release.send(()).unwrap();
+    workers.wait_for_cache(&first, a.path());
+    assert!(workers.paused.try_recv().is_err());
+    interactive.release.send(()).unwrap();
+    let final_scan = workers.next_paused();
+    assert_eq!(final_scan.workdir, last);
+    workers.wait_for_cache(&foreground, b.path());
+    // A command invalidating C mid-scan must win over speculative counts.
+    std::fs::write(last.join("edit"), "new").unwrap();
+    assert_eq!(workers.zero_wait(&last, true), Response::Refreshing(None));
+    final_scan.release.send(()).unwrap();
+    let replacement = workers.next_paused();
+    assert_eq!(replacement.workdir, last);
+    assert!(workers.cached(&last, c.path()).is_none());
+    replacement.release.send(()).unwrap();
+    assert_eq!(workers.wait_for_cache(&last, c.path()).untracked, 1);
+}
+
+#[test]
+fn startup_never_evicts_active_worktrees_and_unused_results_leave_first() {
+    let mut state = State::new(None, open_memory_db().unwrap());
+    state.events = Some(mpsc::channel().0);
+    let candidate = |name: &str| WarmRepo {
+        workdir: name.into(),
+        git_dir: Path::new(name).join(".git"),
+        common_dir: Path::new(name).join(".git"),
+    };
+    let add = |state: &mut State, name: &str| {
+        let repo = candidate(name);
+        state.ensure_watch(
+            &repo.git_dir,
+            &repo.workdir,
+            Instant::now(),
+            &repo.common_dir,
+        );
+    };
+    add(&mut state, "visited");
+    state.startup.push_back(candidate("spare"));
+    state.next_refresh().unwrap();
+    state.evict_lru();
+    assert!(state.watches.contains_key(Path::new("visited")));
+    assert!(!state.watches.contains_key(Path::new("spare")));
+    for i in 1..MAX_WATCHES / 2 {
+        add(&mut state, &format!("active-{i}"));
+    }
+    state.startup.push_back(candidate("over-limit"));
+    assert!(state.next_refresh().is_none());
+    assert!(state.startup.is_empty());
+    assert_eq!(state.watches.len(), MAX_WATCHES / 2);
 }
 
 #[test]

@@ -35,6 +35,8 @@ pub mod listener;
 #[cfg(feature = "daemon")]
 pub mod paths;
 #[cfg(feature = "daemon")]
+mod prewarm;
+#[cfg(feature = "daemon")]
 pub mod proto;
 #[cfg(feature = "daemon")]
 mod service_log;
