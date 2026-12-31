@@ -128,6 +128,7 @@ RepositoryIdentity CheckDriver INVARIANT NoFalseClean
 RepositoryIdentity CheckWorktree INVARIANT NoFalseClean
 RepositoryIdentity CheckMode INVARIANT NoFalseClean
 ForegroundPrompt CheckHelloDeadline INVARIANT NoLateHello
+WireProtocol GateWork INVARIANT CompatibleWork
 WireProtocol ExplicitOnly INVARIANT ExplicitRejection
 WireProtocol FreshSocket INVARIANT SeparateStreams
 WireProtocol FreshId INVARIANT UniqueIds

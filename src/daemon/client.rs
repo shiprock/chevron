@@ -261,7 +261,6 @@ fn request_response(
 
 pub(crate) struct LiveReader {
     reader: BufReader<RequestSocket>,
-    legacy: bool,
 }
 
 // All daemon clients negotiate here. A reconnect is only allowed before
@@ -289,20 +288,17 @@ fn transact(
     }
     let hello = exchange_frame(&mut reader, "HELLO 2", v2::LIMIT)?;
     if hello == "ERR unsupported%20version\n" {
-        if !legacy_paths_fit(request) {
+        if !call.recovery() {
             return Err(io::ErrorKind::Unsupported.into());
         }
         time_left(timeout, deadline).ok_or(io::ErrorKind::TimedOut)?;
         drop(reader);
         let mut reader = handshake(reconnect()?, timeout, deadline)?;
-        let reply = request_response_v1(&mut reader, request)?;
-        return Ok((
-            reply,
-            LiveReader {
-                reader,
-                legacy: true,
-            },
-        ));
+        let reply = exchange(&mut reader, &proto::encode_request(request))?;
+        if matches!(&reply, proto::Response::Version(v) if v.proto != proto::PROTO_VERSION) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        return Ok((reply, LiveReader { reader }));
     }
     if hello.starts_with("HELLO ") {
         return Err(io::ErrorKind::Unsupported.into());
@@ -313,73 +309,14 @@ fn transact(
     if !greeting.supports(&call) {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    let encoded = v2::encode(&call).ok_or(io::ErrorKind::InvalidInput)?;
+    let encoded = call.encode().ok_or(io::ErrorKind::InvalidInput)?;
     let line = exchange_frame(&mut reader, &encoded, v2::LIMIT)?;
-    let reply = Answer::parse(&line)
-        .and_then(|a| a.response(&call))
-        .ok_or(io::ErrorKind::InvalidData)?;
-    Ok((
-        reply,
-        LiveReader {
-            reader,
-            legacy: false,
-        },
-    ))
-}
-
-// V1 converts paths to text. Never redirect a lookup or watch through a
-// lossy conversion when talking to a legacy daemon.
-fn legacy_paths_fit(request: &proto::Request) -> bool {
-    match request {
-        proto::Request::Status(path) | proto::Request::PromptStatusWait { path, .. } => {
-            path.to_str().is_some()
-        }
-        proto::Request::CmdStart(e) => e.cwd.to_str().is_some(),
-        proto::Request::Subscribe(spec) => [&spec.cwd, &spec.shell_cwd, &spec.watch_cwd]
-            .into_iter()
-            .flatten()
-            .all(|p| p.to_str().is_some()),
-        _ => true,
+    let answer = Answer::parse(&line).ok_or(io::ErrorKind::InvalidData)?;
+    if matches!(&answer, Answer::Version(version) if version.version != greeting.version) {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-}
-
-fn request_response_v1(
-    reader: &mut BufReader<RequestSocket>,
-    request: &proto::Request,
-) -> io::Result<proto::Response> {
-    // Use new wire opcodes so earlier daemons cannot acknowledge a history
-    // event before commit. Spool files keep the original interoperable format.
-    let mut encoded = proto::encode_request(request);
-    if let Some(opcode) = match request {
-        proto::Request::CmdStart(_) => Some("CMD_START"),
-        proto::Request::CmdEnd(_) => Some("CMD_END"),
-        _ => None,
-    } {
-        encoded.insert_str(opcode.len(), "_DURABLE");
-    }
-    let mut response = exchange(reader, &encoded)?;
-    let rejected = |response: &proto::Response| matches!(response, proto::Response::Err(reason) if reason == "malformed request");
-    if let proto::Request::PromptStatusWait { path, .. } = request
-        && rejected(&response)
-    {
-        // Daemons before PROMPT_STATUS_WAIT accept PROMPT_STATUS on the
-        // established connection, with their own wait.
-        let legacy = proto::encode_request(&proto::Request::PromptStatus(path.clone()));
-        response = exchange(reader, &legacy)?;
-    }
-    if let proto::Request::PromptStatus(cwd) | proto::Request::PromptStatusWait { path: cwd, .. } =
-        request
-        && rejected(&response)
-    {
-        // Older daemons accept STATUS on the established connection.
-        // Keep the time already spent on startup and the first exchange.
-        let legacy = proto::encode_request(&proto::Request::Status(cwd.clone()));
-        return match exchange(reader, &legacy)? {
-            status @ proto::Response::Status(Some(_)) => Ok(status),
-            _ => Err(io::ErrorKind::InvalidData.into()),
-        };
-    }
-    Ok(response)
+    let reply = answer.response(&call).ok_or(io::ErrorKind::InvalidData)?;
+    Ok((reply, LiveReader { reader }))
 }
 
 fn handshake(
@@ -421,13 +358,8 @@ pub(crate) fn subscribe(
 
 impl LiveReader {
     pub(crate) fn next_frame(&mut self, line: &mut String) -> Option<proto::Response> {
-        if self.legacy {
-            proto::read_frame(&mut self.reader, line, proto::RESPONSE_LIMIT).ok()?;
-            proto::decode_response(line).ok()
-        } else {
-            proto::read_frame(&mut self.reader, line, proto::v2::LIMIT).ok()?;
-            proto::v2::Notification::parse(line)
-        }
+        proto::read_frame(&mut self.reader, line, proto::v2::LIMIT).ok()?;
+        proto::v2::Notification::parse(line)
     }
 }
 
@@ -527,15 +459,22 @@ pub(super) fn request_shutdown(
 }
 
 pub(crate) fn version_at(path: &Path, deadline: Instant) -> io::Result<proto::DaemonVersion> {
-    let conn = UnixStream::connect(path)?;
-    let timeout = deadline.saturating_duration_since(Instant::now());
-    match transact(
-        conn,
-        &proto::Request::Version,
-        timeout,
+    let connect = || UnixStream::connect(path);
+    read_version(
+        connect()?,
+        deadline.saturating_duration_since(Instant::now()),
         Some(deadline),
-        || UnixStream::connect(path),
-    )? {
+        connect,
+    )
+}
+
+fn read_version(
+    conn: UnixStream,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    reconnect: impl FnOnce() -> io::Result<UnixStream>,
+) -> io::Result<proto::DaemonVersion> {
+    match transact(conn, &proto::Request::Version, timeout, deadline, reconnect)? {
         (proto::Response::Version(version), _) => Ok(version),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
@@ -561,25 +500,27 @@ fn write_line(mut writer: impl Write, line: &str) -> io::Result<()> {
 /// rather than an error.
 #[must_use]
 pub fn try_version() -> Option<proto::DaemonVersion> {
-    let conn = connect().ok()?;
-    let timeout = diagnostic_timeout();
-    match request_response(
-        conn,
-        &proto::Request::Version,
-        timeout,
-        Some(Instant::now().checked_add(timeout)?),
-    )? {
-        proto::Response::Version(v) => Some(v),
-        _ => None,
-    }
+    read_version(connect().ok()?, diagnostic_timeout(), None, connect).ok()
 }
+
+pub(crate) fn version_requirements() -> String {
+    format!(
+        "Daemon work requires Chevron {}, protocol {}, schema {}.",
+        env!("CARGO_PKG_VERSION"),
+        proto::v2::VERSION,
+        super::state::CURRENT_SCHEMA_VERSION
+    )
+}
+
+pub(crate) const RESTART_ADVICE: &str =
+    "Run `chevron daemon stop`, then `chevron daemon start` to use the installed binary.";
 
 pub(crate) fn restart_advice(binary: &str) -> &'static str {
     // The 0.7 daemon predates the shutdown request used by 0.8.
     if binary.starts_with("0.7.") {
         "Run `chevron daemon stop` with the 0.7 binary, then `chevron daemon start` with the new binary."
     } else {
-        "Run `chevron daemon stop`, then `chevron daemon start` to use the installed binary."
+        RESTART_ADVICE
     }
 }
 
@@ -596,9 +537,20 @@ pub fn print_version() -> i32 {
 
     crate::cli_print!("chevron cli:    {cli_binary} ({cli_build}, proto={cli_proto})\n");
 
-    let Some(v) = try_version() else {
+    let Ok(conn) = connect() else {
         crate::cli_print!("chevron daemon: not running\n");
         return 0;
+    };
+    let v = match read_version(conn, diagnostic_timeout(), None, connect) {
+        Ok(v) => v,
+        Err(error) => {
+            eprintln!(
+                "WARNING: daemon negotiation failed ({error}). {}",
+                version_requirements()
+            );
+            eprintln!("{RESTART_ADVICE}");
+            return 1;
+        }
     };
     crate::cli_print!(
         "chevron daemon: {} ({}, proto={}, schema={})\n",
@@ -608,38 +560,12 @@ pub fn print_version() -> i32 {
         v.schema
     );
 
-    let mut mismatch = false;
-    if v.build != cli_build {
-        eprintln!();
-        eprintln!(
-            "WARNING: daemon build ({}) differs from CLI ({}): the running daemon is a different binary.",
-            v.build, cli_build
-        );
-        mismatch = true;
-    }
-    if v.binary != cli_binary {
-        eprintln!();
-        eprintln!(
-            "WARNING: daemon binary ({}) differs from CLI ({}).",
-            v.binary, cli_binary
-        );
-        mismatch = true;
-    }
-    if v.proto != cli_proto && v.proto != proto::PROTO_VERSION {
-        eprintln!();
-        eprintln!(
-            "WARNING: daemon proto ({}) differs from CLI ({}) — protocol drift.",
-            v.proto, cli_proto
-        );
-        mismatch = true;
-    }
-    if mismatch {
+    if !v.compatible() {
+        eprintln!("WARNING: {}", version_requirements());
         eprintln!("{}", restart_advice(&v.binary));
+        return 1;
     }
-    // Schema mismatch isn't necessarily a problem (forward-compat),
-    // but it's worth flagging since most schema bumps come with
-    // CLI-side reader changes too.
-    i32::from(mismatch)
+    0
 }
 
 /// Publish a lifecycle event (`CMD_START` or `CMD_END`) to the running
@@ -819,26 +745,48 @@ mod tests {
     }
 
     #[test]
-    fn legacy_subscription_reconnects_once_and_keeps_buffered_notifications() {
-        let (client, mut daemon) = UnixStream::pair().unwrap();
-        let (fallback, mut older) = UnixStream::pair().unwrap();
-        daemon.write_all(b"ERR unsupported%20version\n").unwrap();
-        older.write_all(b"HELLO 1\nACK\nPING 123\n").unwrap();
-        let request = proto::Request::Subscribe(proto::SubscribeSpec::default());
-        let (reply, mut stream) =
-            transact(client, &request, TEST_TIMEOUT, None, || Ok(fallback)).unwrap();
-        assert_eq!(reply, proto::Response::Ack);
-        assert_eq!(
-            stream.next_frame(&mut String::new()),
-            Some(proto::Response::Ping(123))
-        );
-        drop(stream);
-        let mut frames = String::new();
-        daemon.read_to_string(&mut frames).unwrap();
-        assert_eq!(frames, "HELLO 2\n");
-        frames.clear();
-        older.read_to_string(&mut frames).unwrap();
-        assert_eq!(frames, "HELLO 1\nSUBSCRIBE\n");
+    fn mismatched_peers_never_receive_work_or_trigger_a_retry() {
+        use proto::v2::{self, Answer, Greeting, Reply};
+        for request in [
+            proto::Request::Status("/tmp".into()),
+            proto::Request::Subscribe(proto::SubscribeSpec::default()),
+            proto::Request::CmdEnd(proto::CmdEndEvent {
+                id: "id".into(),
+                finished_at_ms: 1,
+                duration_ms: 1,
+                exit_status: 0,
+                output_bytes: None,
+                output_truncated: None,
+            }),
+        ] {
+            for mismatch in ["legacy", "binary", "schema", "protocol"] {
+                let (client, mut daemon) = UnixStream::pair().unwrap();
+                let mut hello = Greeting::new(true);
+                match mismatch {
+                    "binary" => hello.version.binary = "other".into(),
+                    "schema" => hello.version.schema = "other".into(),
+                    "protocol" => hello.version.proto = 3,
+                    _ => (),
+                }
+                let greeting = if mismatch == "legacy" {
+                    "ERR unsupported%20version".to_string()
+                } else {
+                    v2::encode(&Reply {
+                        request_id: v2::new_id(),
+                        body: Answer::Hello(hello),
+                    })
+                    .unwrap()
+                };
+                writeln!(daemon, "{greeting}").unwrap();
+                let result = transact(client, &request, TEST_TIMEOUT, None, || {
+                    panic!("unexpected retry")
+                });
+                assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::Unsupported));
+                let mut frames = String::new();
+                daemon.read_to_string(&mut frames).unwrap();
+                assert_eq!(frames, "HELLO 2\n");
+            }
+        }
     }
 
     #[test]
@@ -848,7 +796,8 @@ mod tests {
             proto::Request::Subscribe(proto::SubscribeSpec::default()),
         ] {
             let (client, mut daemon) = UnixStream::pair().unwrap();
-            let hello = r#"{"op":"HELLO","request_id":"01HW4ZAA00000000000000TEST","instance":"d","proto":2,"binary":"test","schema":"2","build":"test","caps":[]}"#;
+            let hello = serde_json::json!({"op":"HELLO","request_id":"01HW4ZAA00000000000000TEST",
+                "instance":"d","proto":2,"binary":env!("CARGO_PKG_VERSION"),"schema":state::CURRENT_SCHEMA_VERSION,"build":"test","caps":[]});
             writeln!(daemon, "{hello}").unwrap();
             assert!(
                 transact(client, &request, TEST_TIMEOUT, None, || panic!(

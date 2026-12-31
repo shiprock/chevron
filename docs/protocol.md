@@ -2,9 +2,9 @@
 
 **Implementation on master.** Chevron 0.11.0 speaks [V1](../src/daemon/proto.rs).
 Current clients use [V2 JSON Lines](../src/daemon/proto/v2.rs) for all
-daemon requests and subscription traffic. The daemon still accepts V1
-clients. A current client retries V1 only after an explicit version
-rejection. The shell helper's stdout and [history spool](../src/daemon/spool.rs)
+daemon requests and subscription traffic. Normal work requires matching
+release and schema versions. V1 is limited to diagnostics and shutdown.
+The shell helper's stdout and [history spool](../src/daemon/spool.rs)
 retain their existing formats. Sequenced live updates, stronger freshness
 guarantees and probe caching remain proposals under `beads_plx-rzh`.
 
@@ -37,7 +37,8 @@ The [test-only spike](../src/daemon/proto/wire_spike.rs) uses the same
 owned Rust messages with a handwritten keyed codec and Serde's internally
 tagged JSON enum. Adding a field to that enum gives JSON both directions
 of the mapping. Keyed text requires separate encoder and parser changes.
-Here are equivalent requests, each terminated by LF.
+Here are the original benchmark requests, each terminated by LF. They predate
+the client version check.
 
 ```text
 PROMPT path=/Users/dev/src/chevron wait_ms=300 after_cmd=false
@@ -122,21 +123,28 @@ HELLO 2
 
 The response above is illustrative. The daemon chooses exactly the requested
 version or rejects it. `instance` is a fresh opaque identifier on every
-daemon start. `binary`, `build` and `schema` are diagnostics. Neither a
-version string nor a build ID grants permission to replace a process.
-Clients use the intersection of their features and the server's advertised
-capabilities. A request opts in to that feature. New optional fields may
-be ignored only when doing so preserves the operation's semantics. A new
-required behavior needs a capability or a new protocol version.
+daemon start. The client checks `proto`, `binary` (the exact package version)
+and `schema` before sending any work. Each work request includes the client's
+own `binary` and `schema` under `client`. The server checks both before
+dispatch, including on reused connections. A missing or mismatched identity
+returns an `ERR` reply with code `incompatible`. The check detects version drift. Peer UID and
+directory ownership checks still apply. Build IDs remain diagnostic because
+Cargo and Nix can abbreviate the same revision differently.
+
+Clients also check required capabilities. A mismatch never authorizes a
+restart or a retry over V1. Standalone Git can compute inline, prompts
+retain the branch fallback and history can spool. Live subscriptions resume
+when a compatible peer becomes available. Use `chevron daemon version` or
+`chevron doctor` to diagnose drift, then explicitly stop the old daemon. The version command exits 1 on incompatibility.
 
 | Client | Daemon | Result |
 |---|---|---|
-| v1 | v1 or dual | `HELLO 1` gets exactly `HELLO 1`. Keep v1 grammar, limits, replies and spool semantics for the entire stream. |
-| dual | dual | `HELLO 2` selects v2. Use only offered operations. |
-| dual | v1 | On the exact legacy rejection below, reconnect once with `HELLO 1` for a v1-compatible operation. |
-| Any | No common version | Close, report incompatibility in diagnostics and use the operation's safe fallback. |
+| V1 | Current | Accept the V1 handshake for `VERSION`, `QUIT` and `SHUTDOWN`. Refuse work. |
+| Current | V2 | Require matching release and schema for work. Allow `VERSION`, `QUIT` and supported `SHUTDOWN` during upgrades. |
+| Current | V1 | Retry only diagnostics or explicit shutdown after the exact rejection below. |
+| Any | No common version | Close and use the operation's safe fallback. |
 
-Here is the complete downgrade sequence against 0.11.0. The daemon closes
+Here is the recovery handshake against 0.11.0. The daemon closes
 the first socket after the rejection. The next pair uses a new socket.
 
 ```text
@@ -149,8 +157,8 @@ HELLO 1
 The listener retains the legacy rejection for unknown numeric versions.
 Only the exact rejection above permits a single V1 retry on a new socket.
 Timeout, EOF, a malformed greeting, peer mismatch or any application error
-ends the exchange. Both attempts share the original deadline. Never downgrade
-a non-UTF-8 path. A missing capability ends the operation without a retry. Re-negotiate on every new connection.
+ends the exchange. Both attempts share the original deadline. A missing
+capability ends the operation without a retry. Negotiate on every new connection.
 
 In V2 send one request, read its reply, then reuse or close the stream.
 Abandoning a request closes the socket so a late reply cannot satisfy
@@ -183,7 +191,7 @@ and every subsequent request is one UTF-8 JSON object followed by LF.
 - Each complete request gets a server-generated ULID in `request_id`,
   even on error. Client-supplied request IDs have no effect. Use `id`
   for a durable command across retries. An error reply has `op` equal to
-  `ERR` and a `code` of `malformed`, `unsupported`, `unavailable` or
+  `ERR` and a `code` of `malformed`, `unsupported`, `incompatible`, `unavailable` or
   `too_large`. A response too large to encode is replaced before writing.
   Unexpected responses fail the operation.
 - The client recomputes its remaining budget on partial transfers. The
@@ -214,9 +222,9 @@ a foreground request after a command can return the branch while a scan
 continues. A later redraw can obtain counts.
 
 ```text
-{"op":"PROMPT","path":"/src/app","wait_ms":100,"after_cmd":true}
+{"op":"PROMPT","client":{"binary":"0.11.0","schema":"2"},"path":"/src/app","wait_ms":100,"after_cmd":true}
 {"op":"GIT","request_id":"01HW4ZAA000000000000000002","state":"branch","repo_name":"app","branch":"main","detached":false}
-{"op":"PROMPT","path":"/src/app","wait_ms":0,"after_cmd":false}
+{"op":"PROMPT","client":{"binary":"0.11.0","schema":"2"},"path":"/src/app","wait_ms":0,"after_cmd":false}
 {"op":"GIT","request_id":"01HW4ZAA000000000000000003","state":"fresh","repo_name":"app","branch":"main","detached":false,"staged":0,"modified":1,"untracked":0,"conflicted":0,"ahead":0,"behind":0,"stashed":0}
 ```
 
@@ -234,7 +242,7 @@ The scan must still pass invalidation and Git metadata checks. With no
 usable timestamp the barrier stays at request processing time. Older
 daemons ignore the field.
 
-Standalone `{"op":"STATUS","path":"/src/app"}` may compute on a miss within its own
+Standalone `{"op":"STATUS","client":{"binary":"0.11.0","schema":"2"},"path":"/src/app"}` may compute on a miss within its own
 deadline. It can also return `branch` when no stable snapshot is available. Never
 fall through to standalone computation on a v2 prompt timeout.
 
@@ -277,11 +285,6 @@ Omit `barrier` on all other replies. For `state=none` there is no worktree
 to invalidate. Test propagation of
 the acknowledgement through the shell handoff before relying on it.
 
-A v1 fallback uses the [existing compatibility path](../src/daemon/client.rs).
-Preserve `RECENT` and legacy `STALE` as cached results. If an older operation
-cannot express a required barrier, omit its counts. The v2 guarantee must
-never be inferred from a successful legacy `STATUS`.
-
 ## Subscriptions and lifecycle
 
 ### Subscription streams
@@ -292,7 +295,7 @@ directory and its ancestors. Omit both for all events. The optional
 `watch_cwd` registers the shell directory independently of those filters.
 
 ```text
-{"op":"SUBSCRIBE","shell_cwd":"/src/app/sub","watch_cwd":"/src/app/sub"}
+{"op":"SUBSCRIBE","client":{"binary":"0.11.0","schema":"2"},"shell_cwd":"/src/app/sub","watch_cwd":"/src/app/sub"}
 {"op":"SUBSCRIBED","request_id":"01HW4ZAA000000000000000004"}
 {"op":"EVENT","type":"git","cwd":"/src/app"}
 {"op":"PING","timestamp_ms":1760000000000}
@@ -300,8 +303,8 @@ directory and its ancestors. Omit both for all events. The optional
 
 Registration completes before the reply. The client retains any buffered
 frames that follow it. Unsolicited events and heartbeats carry no request
-ID. Command events can also carry the command `id`. The relay uses the same
-bounded mailbox and cancellation rules for both versions. The subscriber
+ID. Command events can also carry the command `id`. The relay uses a bounded mailbox
+and releases the subscription on cancellation. The subscriber
 helper translates notifications to the existing shell-facing line format
 and negotiates again on reconnect.
 
@@ -316,7 +319,7 @@ worktrees. A directory change replaces the subscription. The following
 example shows a request, registration reply and three daemon frames.
 
 ```text
-{"op":"SUBSCRIBE","path":"/src/app/sub","scope":"cwd"}
+{"op":"SUBSCRIBE","client":{"binary":"0.11.0","schema":"2"},"path":"/src/app/sub","scope":"cwd"}
 {"op":"SUBSCRIBED","request_id":"01HW4ZAA000000000000000004","seq":0}
 {"op":"EVENT","seq":1,"type":"git","path":"/src/app","rev":"r7:13"}
 {"op":"EVENT","seq":2,"type":"resync","reason":"overflow"}
@@ -362,9 +365,9 @@ receives a fresh request ID. Optional `output_bytes` (nonnegative i64) and
 `output_truncated` (boolean) carry capture metadata. Exit status is i32.
 
 ```text
-{"op":"CMD_START","id":"cmd1","session":"s1","host":"example","cwd":"/src/app","started_at":10,"cmd":"git status"}
+{"op":"CMD_START","client":{"binary":"0.11.0","schema":"2"},"id":"cmd1","session":"s1","host":"example","cwd":"/src/app","started_at":10,"cmd":"git status"}
 {"op":"ACK","request_id":"01HW4ZAA000000000000000005","id":"cmd1"}
-{"op":"CMD_END","id":"cmd1","finished_at":20,"duration_ms":10,"exit":0}
+{"op":"CMD_END","client":{"binary":"0.11.0","schema":"2"},"id":"cmd1","finished_at":20,"duration_ms":10,"exit":0}
 {"op":"ACK","request_id":"01HW4ZAA000000000000000006","id":"cmd1"}
 ```
 
@@ -372,7 +375,6 @@ Each successful request receives its own ACK. A matching ACK requires a
 committed write, including a committed pending end when the start has yet
 to arrive. Preserve duplicate and end-before-start handling. A lost ACK
 leaves the outcome unknown. Replay the same event with the same ID.
-On v1 use only the existing `_DURABLE` wire opcodes.
 
 Check the entire encoded line before sending. If too large, unavailable,
 unacknowledged or unsupported, use the existing [spool](../src/daemon/spool.rs)
@@ -532,7 +534,7 @@ properties outside the models.
 
 | Gate | Required evidence |
 |---|---|
-| Bootstrap | Real 0.11.0 client against dual daemon and dual client against 0.11.0. Verify exact bytes, single bounded reconnect, v1 limits and no shutdown on error. Alternate Nix and Cargo builds, including equal versions with different IDs. |
+| Bootstrap | Test 0.11.0 against a current peer in both directions. Verify work refusal, bounded recovery and no shutdown on error. Alternate Nix and Cargo builds, including equal versions with different IDs. |
 | Codec and admission | Golden frames and round trips for escaped bytes, invalid UTF-8 paths, NUL rejection in paths, empty values and numeric bounds. Reject duplicate keys, bad escapes, oversized and unterminated lines. Exercise slow partial frames, full connection and relay quotas, idle reuse and wrong UID. |
 | Git freshness | Model command, empty Enter, invalidation during wait, late scan, eviction, restart and lost reply. Compare the first count-bearing reply to Git in primary and linked worktrees, including an in-place ref rewrite with delayed watcher delivery. |
 | Live recovery | Fill the queue, drop the final change and stop all producers. With a progressing writer and reader the display must converge. Repeat with changes during resync and initial read, blocked writer, disconnect, reused sequence numbers and a daemon restart between the two greetings. |

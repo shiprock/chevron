@@ -310,18 +310,12 @@ fn git_dirty_repo_shows_dirty_indicator() {
 #[cfg(all(feature = "daemon", target_os = "macos"))]
 #[test]
 fn standby_scanner_takes_the_next_repo_at_dispatch_and_is_reaped_on_shutdown() {
-    use chevron::daemon::{
-        listener,
-        proto::{self, Request, Response},
-        state,
-    };
+    use chevron::daemon::{listener, state};
     use std::io::{Read, Write};
     use std::os::unix::{
         fs::{PermissionsExt, symlink},
         net::UnixStream,
     };
-    use std::time::Duration;
-
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let wrapper = root.join("scanner");
@@ -347,17 +341,8 @@ exec "$dir/real" "$@"
             .unwrap();
     let scan = |path| {
         let (mut client, server) = UnixStream::pair().unwrap();
-        for request in [
-            Request::Hello(proto::PROTO_VERSION),
-            Request::PromptStatusWait {
-                path,
-                wait: Duration::from_secs(5),
-                after_command: true,
-            },
-            Request::Quit,
-        ] {
-            writeln!(client, "{}", proto::encode_request(&request)).unwrap();
-        }
+        let prompt = serde_json::json!({"op":"PROMPT","client":client_version(),"path":path,"wait_ms":5000,"after_cmd":true});
+        writeln!(client, "HELLO 2\n{prompt}\n{{\"op\":\"QUIT\"}}").unwrap();
         listener::handle_connection(
             server,
             &tx,
@@ -367,12 +352,10 @@ exec "$dir/real" "$@"
         );
         let mut replies = String::new();
         client.read_to_string(&mut replies).unwrap();
-        let Response::Status(Some(status)) =
-            proto::decode_response(replies.lines().nth(1).unwrap()).unwrap()
-        else {
-            panic!("missing scan result: {replies}");
-        };
-        status.untracked
+        let reply: serde_json::Value =
+            serde_json::from_str(replies.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(reply["state"], "fresh", "{replies}");
+        reply["untracked"].as_u64().unwrap()
     };
     let pids = || {
         std::fs::read_to_string(root.join("standbys"))
@@ -1970,9 +1953,10 @@ fn attached_subscriber(daemon: &DaemonGuard) -> std::io::BufReader<std::os::unix
         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .unwrap();
     let mut reader = BufReader::new(socket);
-    reader.get_mut().write_all(b"HELLO 1\nSUBSCRIBE\n").unwrap();
-    assert_eq!(read_socket_line(&mut reader), "HELLO 1\n");
-    assert_eq!(read_socket_line(&mut reader), "ACK\n");
+    let request = serde_json::json!({"op":"SUBSCRIBE","client":client_version()});
+    writeln!(reader.get_mut(), "HELLO 2\n{request}").unwrap();
+    assert_eq!(read_json(&mut reader)["op"], "HELLO");
+    assert_eq!(read_json(&mut reader)["op"], "SUBSCRIBED");
     reader
 }
 
@@ -2274,17 +2258,18 @@ fn foreground_prompt_allows_a_slow_hello_within_the_git_wait() {
     // 10 ms standalone timeout. Using that timeout for HELLO must still fail.
     let stdout = scripted_foreground_prompt(1000, 0, |reader| {
         let accepted = std::time::Instant::now();
-        assert_eq!(read_socket_line(reader), "HELLO 1\n");
+        assert_eq!(read_socket_line(reader), "HELLO 2\n");
         let hello = accepted.elapsed();
         std::thread::sleep(Duration::from_millis(50));
         eprintln!(
             "HELLO received at {hello:?}, answering at {:?} after accept",
             accepted.elapsed()
         );
-        reader.get_mut().write_all(b"HELLO 1\n").unwrap();
-        let request = read_socket_line(reader);
-        assert!(request.starts_with("PROMPT_STATUS_WAIT "), "{request}");
-        assert!(request.contains("wait_ms=1000"), "{request}");
+        writeln!(reader.get_mut(), "{}", daemon_hello()).unwrap();
+        let request = read_json(reader);
+        assert_eq!(request["op"], "PROMPT");
+        assert_eq!(request["wait_ms"], 1000);
+        assert_eq!(request["client"], client_version());
         reader
             .get_mut()
             .write_all(daemon_prompt_reply().as_bytes())
@@ -2296,21 +2281,14 @@ fn foreground_prompt_allows_a_slow_hello_within_the_git_wait() {
 
 #[test]
 fn foreground_prompt_enforces_deadline_on_fragmented_replies() {
-    use chevron::daemon::proto::{self, Request, Response};
     use std::io::{BufRead as _, Write as _};
     use std::time::Duration;
 
     for fragment_hello in [false, true] {
         for delay in [Duration::ZERO, Duration::from_millis(120)] {
             let stdout = scripted_foreground_prompt(300, 300, move |reader| {
-                assert!(matches!(
-                    proto::decode_request(&read_socket_line(reader)),
-                    Ok(Request::Hello(_))
-                ));
-                let hello = format!(
-                    "{}\n",
-                    proto::encode_response(&Response::Hello(proto::PROTO_VERSION))
-                );
+                assert_eq!(read_socket_line(reader), "HELLO 2\n");
+                let hello = format!("{}\n", daemon_hello());
                 if fragment_hello {
                     if write_fragments(reader.get_mut(), &hello, delay).is_err() {
                         return;
@@ -2323,10 +2301,10 @@ fn foreground_prompt_enforces_deadline_on_fragmented_replies() {
                     assert!(fragment_hello && !delay.is_zero());
                     return;
                 }
-                assert!(matches!(
-                    proto::decode_request(&line),
-                    Ok(Request::PromptStatusWait { .. })
-                ));
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap()["op"],
+                    "PROMPT"
+                );
                 let delay = if fragment_hello {
                     Duration::ZERO
                 } else {
@@ -2348,83 +2326,23 @@ fn foreground_prompt_enforces_deadline_on_fragmented_replies() {
 }
 
 #[test]
-fn foreground_prompt_legacy_status_shares_the_original_deadline() {
-    use chevron::daemon::proto::{self, Request, Response};
-    use std::io::Write as _;
-    use std::time::Duration;
-
-    // Allow a full second of scheduling slack for the legacy requests on
-    // loaded macOS runners. Each response fits its own budget, but together
-    // they exceed the original deadline. Resetting it would accept the reply.
-    // The oldest daemons know neither prompt request, so the client retries
-    // twice on the same connection.
-    const BUDGET_MS: u64 = 1500;
-    for old_peer_delay in [Duration::ZERO, Duration::from_millis(500)] {
-        let stdout = scripted_foreground_prompt(300, BUDGET_MS, move |reader| {
-            assert!(matches!(
-                proto::decode_request(&read_socket_line(reader)),
-                Ok(Request::Hello(_))
-            ));
-            writeln!(reader.get_mut(), "HELLO {}", proto::PROTO_VERSION).unwrap();
-            let unsupported = proto::encode_response(&Response::Err("malformed request".into()));
-            assert!(matches!(
-                proto::decode_request(&read_socket_line(reader)),
-                Ok(Request::PromptStatusWait { .. })
-            ));
-            writeln!(reader.get_mut(), "{unsupported}").unwrap();
-            assert!(matches!(
-                proto::decode_request(&read_socket_line(reader)),
-                Ok(Request::PromptStatus(_))
-            ));
-            std::thread::sleep(old_peer_delay);
-            writeln!(reader.get_mut(), "{unsupported}").unwrap();
-            assert!(matches!(
-                proto::decode_request(&read_socket_line(reader)),
-                Ok(Request::Status(_))
-            ));
-            if !old_peer_delay.is_zero() {
-                std::thread::sleep(Duration::from_millis(1250));
+fn foreground_prompt_withholds_work_from_incompatible_daemons() {
+    use std::io::{BufRead as _, Write as _};
+    for field in ["binary", "schema", "legacy"] {
+        let stdout = scripted_foreground_prompt(300, 1500, move |reader| {
+            assert_eq!(read_socket_line(reader), "HELLO 2\n");
+            if field == "legacy" {
+                writeln!(reader.get_mut(), "ERR unsupported%20version").unwrap();
+            } else {
+                let mut hello = daemon_hello();
+                hello[field] = "different".into();
+                writeln!(reader.get_mut(), "{hello}").unwrap();
             }
-            let _ = reader.get_mut().write_all(daemon_prompt_reply().as_bytes());
+            let mut line = String::new();
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0, "{line}");
         });
-        let expected = if old_peer_delay.is_zero() {
-            "daemon-reply"
-        } else {
-            "local-fallback"
-        };
-        assert!(
-            stdout.contains(expected),
-            "old_peer_delay={old_peer_delay:?}: {stdout}"
-        );
+        assert!(stdout.contains("local-fallback"), "{field}: {stdout}");
     }
-}
-
-/// A daemon from before `PROMPT_STATUS_WAIT` still answers the prompt
-/// request it knows, on the same connection.
-#[test]
-fn foreground_prompt_falls_back_to_prompt_status_on_an_older_daemon() {
-    use chevron::daemon::proto::{self, Request, Response};
-    use std::io::Write as _;
-
-    let stdout = scripted_foreground_prompt(300, 1500, |reader| {
-        assert!(matches!(
-            proto::decode_request(&read_socket_line(reader)),
-            Ok(Request::Hello(_))
-        ));
-        writeln!(reader.get_mut(), "HELLO {}", proto::PROTO_VERSION).unwrap();
-        assert!(matches!(
-            proto::decode_request(&read_socket_line(reader)),
-            Ok(Request::PromptStatusWait { .. })
-        ));
-        let unsupported = proto::encode_response(&Response::Err("malformed request".into()));
-        writeln!(reader.get_mut(), "{unsupported}").unwrap();
-        assert!(matches!(
-            proto::decode_request(&read_socket_line(reader)),
-            Ok(Request::PromptStatus(_))
-        ));
-        let _ = reader.get_mut().write_all(daemon_prompt_reply().as_bytes());
-    });
-    assert!(stdout.contains("daemon-reply"), "{stdout}");
 }
 
 fn scripted_foreground_prompt(
@@ -2455,10 +2373,7 @@ fn scripted_foreground_prompt(
     listener.set_nonblocking(true).unwrap();
     let start = std::time::Instant::now();
     let server = std::thread::spawn(move || {
-        use std::io::Write as _;
-        let accept = || {
-            // Both HELLOs share one client deadline. On loaded macOS runners
-            // two 20 ms polling sleeps can consume the entire 300 ms budget.
+        let conn = {
             let mut probe = libc::pollfd {
                 fd: listener.as_raw_fd(),
                 events: libc::POLLIN,
@@ -2493,14 +2408,6 @@ fn scripted_foreground_prompt(
             conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             conn
         };
-        let mut first = BufReader::new(accept());
-        assert_eq!(read_socket_line(&mut first), "HELLO 2\n");
-        first
-            .get_mut()
-            .write_all(b"ERR unsupported%20version\n")
-            .unwrap();
-        drop(first);
-        let conn = accept();
         serve(&mut BufReader::new(conn));
     });
 
@@ -2526,14 +2433,20 @@ fn read_socket_line(reader: &mut impl std::io::BufRead) -> String {
     line
 }
 
+fn read_json(reader: &mut impl std::io::BufRead) -> serde_json::Value {
+    serde_json::from_str(&read_socket_line(reader)).unwrap()
+}
+
+fn daemon_hello() -> serde_json::Value {
+    serde_json::json!({"op":"HELLO","request_id":"01HW4ZAA00000000000000TEST",
+        "instance":"daemon","proto":2,"binary":env!("CARGO_PKG_VERSION"),
+        "schema":chevron::daemon::state::CURRENT_SCHEMA_VERSION,"build":"other-build","caps":["history"]})
+}
+
 fn daemon_prompt_reply() -> String {
-    use chevron::daemon::proto::{self, Response};
-    use chevron::segments::git::RepoStatus;
-    let line = proto::encode_response(&Response::Status(Some(RepoStatus {
-        branch: "daemon-reply".into(),
-        ..RepoStatus::default()
-    })));
-    format!("{line}\n")
+    let reply = serde_json::json!({"op":"GIT","state":"branch","branch":"daemon-reply",
+        "repo_name":"repo","detached":false,"request_id":"01HW4ZAA00000000000000TESA"});
+    format!("{reply}\n")
 }
 
 fn write_fragments(
@@ -2557,7 +2470,6 @@ fn write_fragments(
 /// SIGTERM under load lost a handful of commands nobody would replay.
 #[test]
 fn events_acknowledged_during_shutdown_are_recorded() {
-    use chevron::daemon::proto::{self, CmdStartEvent, Request, Response};
     use std::io::Write as _;
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
@@ -2574,35 +2486,28 @@ fn events_acknowledged_during_shutdown_are_recorded() {
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
         let mut line = String::new();
-        let hello = proto::encode_request(&Request::Hello(proto::PROTO_VERSION));
-        if writeln!(conn, "{hello}").is_err() || reader.read_line(&mut line).unwrap_or(0) == 0 {
+        if writeln!(conn, "HELLO 2").is_err() || reader.read_line(&mut line).unwrap_or(0) == 0 {
             return acked;
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         for n in 0.. {
             assert!(Instant::now() < deadline, "daemon never shut down");
             let id = format!("EVT{tag}N{n:06}");
-            let event = Request::CmdStart(CmdStartEvent {
-                id: id.clone(),
-                session_id: "sess-shutdown".into(),
-                hostname: "host".into(),
-                cwd: "/tmp".into(),
-                cmd: "true".into(),
-                started_at_ms: 1,
-            });
+            let event = serde_json::json!({"op":"CMD_START","client":client_version(),"id":id,
+                "session":"sess-shutdown","host":"host","cwd":"/tmp","cmd":"true","started_at":1});
             line.clear();
-            if writeln!(conn, "{}", proto::encode_request(&event)).is_err()
-                || reader.read_line(&mut line).unwrap_or(0) == 0
-            {
+            if writeln!(conn, "{event}").is_err() || reader.read_line(&mut line).unwrap_or(0) == 0 {
                 break;
             }
-            match proto::decode_response(&line) {
-                Ok(Response::Ack) => {
-                    acked.push(id);
-                    acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                _ => break,
+            let Ok(reply) = serde_json::from_str::<serde_json::Value>(&line) else {
+                break;
+            };
+            if reply["op"] != "ACK" {
+                break;
             }
+            assert_eq!(reply["id"], id);
+            acked.push(id);
+            acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(Duration::from_micros(300));
         }
         acked
@@ -3018,12 +2923,13 @@ mod daemon_resources {
         };
         assert_eq!(ask("HELLO 2")["proto"], 2);
         // Initial watch registration may revoke the first scan.
-        let prompt = json!({"op":"PROMPT","path":repo,"wait_ms":1000,"after_cmd":false});
+        let prompt = json!({"op":"PROMPT","client":super::client_version(),"path":repo,"wait_ms":1000,"after_cmd":false});
         wait_until("scanner result", 5, || {
             let reply = ask(&prompt.to_string());
             reply["op"] == "GIT" && reply["state"] == "fresh"
         });
-        let subscribe = json!({"op":"SUBSCRIBE","cwd":repo,"watch_cwd":repo});
+        let subscribe =
+            json!({"op":"SUBSCRIBE","client":super::client_version(),"cwd":repo,"watch_cwd":repo});
         assert_eq!(ask(&subscribe.to_string())["op"], "SUBSCRIBED");
         let event: Value = serde_json::from_str(&super::read_socket_line(&mut conn)).unwrap();
         assert_eq!(event["op"], "EVENT");
@@ -3877,6 +3783,51 @@ fn daemon_version_no_daemon_prints_cli_info_and_exits_zero() {
     );
 }
 
+fn client_version() -> serde_json::Value {
+    serde_json::json!({"binary":env!("CARGO_PKG_VERSION"),"schema":chevron::daemon::state::CURRENT_SCHEMA_VERSION})
+}
+
+#[test]
+fn incompatible_client_cannot_dispatch_work_on_a_real_daemon() {
+    use serde_json::json;
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let daemon = DaemonGuard::start();
+    let connect = || {
+        let conn = UnixStream::connect(daemon.socket_dir().join("chevrond.sock")).unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        BufReader::new(conn)
+    };
+    let mut peer = connect();
+    writeln!(peer.get_mut(), "HELLO 2").unwrap();
+    assert_eq!(read_json(&mut peer)["op"], "HELLO");
+    for client in [None, Some("binary"), Some("schema")] {
+        let mut work = json!({"op":"CMD_START","id":"denied","session":"test","host":"test","cwd":"/tmp","started_at":1,"cmd":"should not run"});
+        if let Some(key) = client {
+            work["client"] = client_version();
+            work["client"][key] = "different".into();
+        }
+        writeln!(peer.get_mut(), "{work}").unwrap();
+        let err = read_json(&mut peer);
+        assert_eq!(err["op"], "ERR", "{err}");
+        assert_eq!(err["code"], "incompatible");
+    }
+    writeln!(peer.get_mut(), r#"{{"op":"VERSION"}}"#).unwrap();
+    assert_eq!(read_json(&mut peer)["op"], "VERSION");
+    let mut old = connect();
+    writeln!(old.get_mut(), "HELLO 1\nSUBSCRIBE").unwrap();
+    assert_eq!(read_socket_line(&mut old), "HELLO 1\n");
+    assert!(read_socket_line(&mut old).starts_with("ERR "));
+    let db = rusqlite::Connection::open(daemon.socket_dir().join("commands.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM commands WHERE id='denied'", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
 #[test]
 fn daemon_version_against_live_daemon_reports_matching_versions() {
     // Against a daemon spawned by the same binary, all three
@@ -3982,7 +3933,6 @@ fn capture_help_exits_zero() {
 
 #[test]
 fn capture_publishes_lifecycle_when_daemon_handshake_is_slow() {
-    use chevron::daemon::proto::{self, Request, Response};
     use std::io::{BufReader, Write as _};
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
@@ -3998,46 +3948,20 @@ fn capture_publishes_lifecycle_when_daemon_handshake_is_slow() {
     let server = std::thread::spawn(move || {
         let mut events = Vec::new();
         for _ in 0..2 {
-            let mut first = BufReader::new(listener.accept().unwrap().0);
-            first
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            reader
                 .get_ref()
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            assert_eq!(read_socket_line(&mut first), "HELLO 2\n");
-            first
-                .get_mut()
-                .write_all(b"ERR unsupported%20version\n")
-                .unwrap();
-            drop(first);
-            let (mut conn, _) = listener.accept().unwrap();
-            if conn.set_read_timeout(Some(Duration::from_secs(5))).is_err() {
-                continue;
-            }
-            let mut reader = BufReader::new(conn.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            assert!(matches!(
-                proto::decode_request(&line),
-                Ok(Request::Hello(_))
-            ));
-            // A loaded runner can delay scheduling the handler beyond the
-            // shell hook's 25 ms budget. Capture must still publish its row.
+            assert_eq!(read_socket_line(&mut reader), "HELLO 2\n");
+            // Capture must tolerate a delay longer than the shell hook's 25 ms budget.
             std::thread::sleep(Duration::from_millis(100));
-            if writeln!(
-                conn,
-                "{}",
-                proto::encode_response(&Response::Hello(proto::PROTO_VERSION))
-            )
-            .is_err()
-            {
-                continue;
-            }
-            line.clear();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                continue;
-            }
-            events.push(proto::decode_request(&line).unwrap());
-            let _ = writeln!(conn, "{}", proto::encode_response(&Response::Ack));
+            writeln!(reader.get_mut(), "{}", daemon_hello()).unwrap();
+            let event = read_json(&mut reader);
+            assert_eq!(event["client"], client_version());
+            let ack = serde_json::json!({"op":"ACK","id":event["id"],"request_id":"01HW4ZAA00000000000000TESA"});
+            writeln!(reader.get_mut(), "{ack}").unwrap();
+            events.push(event);
         }
         events
     });
@@ -4054,16 +3978,13 @@ fn capture_publishes_lifecycle_when_daemon_handshake_is_slow() {
         2,
         "capture must publish both lifecycle events"
     );
-    let Request::CmdStart(start) = &events[0] else {
-        panic!("expected CMD_START")
-    };
-    let Request::CmdEnd(end) = &events[1] else {
-        panic!("expected CMD_END")
-    };
-    assert_eq!(start.id, end.id);
-    assert_eq!(start.cmd, "echo slow-daemon");
-    assert_eq!(end.exit_status, 0);
-    assert!(end.output_bytes.is_some_and(|bytes| bytes > 0));
+    let (start, end) = (&events[0], &events[1]);
+    assert_eq!(start["op"], "CMD_START");
+    assert_eq!(end["op"], "CMD_END");
+    assert_eq!(start["id"], end["id"]);
+    assert_eq!(start["cmd"], "echo slow-daemon");
+    assert_eq!(end["exit"], 0);
+    assert!(end["output_bytes"].as_u64().unwrap() > 0);
 }
 
 #[test]
@@ -4325,7 +4246,6 @@ fn subscribe_receives_git_event_from_real_daemon() {
     // This test exercises event delivery, so setup must confirm the daemon
     // actually handled STATUS instead of accepting the CLI fallback.
     {
-        use chevron::daemon::proto::{self, Request, Response};
         use std::io::Write as _;
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
@@ -4335,29 +4255,11 @@ fn subscribe_receives_git_event_from_real_daemon() {
         conn.set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
-        let mut line = String::new();
-        writeln!(
-            conn,
-            "{}",
-            proto::encode_request(&Request::Hello(proto::PROTO_VERSION))
-        )
-        .unwrap();
-        reader.read_line(&mut line).unwrap();
-        assert!(
-            matches!(proto::decode_response(&line), Ok(Response::Hello(v)) if v == proto::PROTO_VERSION)
-        );
-        writeln!(
-            conn,
-            "{}",
-            proto::encode_request(&Request::Status(repo_path.clone()))
-        )
-        .unwrap();
-        line.clear();
-        reader.read_line(&mut line).unwrap();
-        assert!(matches!(
-            proto::decode_response(&line),
-            Ok(Response::Status(Some(_)))
-        ));
+        writeln!(conn, "HELLO 2").unwrap();
+        assert_eq!(read_json(&mut reader)["op"], "HELLO");
+        let request = serde_json::json!({"op":"STATUS","path":repo_path,"client":client_version()});
+        writeln!(conn, "{request}").unwrap();
+        assert_eq!(read_json(&mut reader)["state"], "fresh");
     }
 
     // Spawn the subscriber as a child; capture its stdout. Kill-on-drop
@@ -5059,7 +4961,13 @@ fn json_control_stream_correlates_replies_and_redacts_service_logs() {
         ),
         (r#"{"op":"VERSION"}"#, "VERSION"),
     ] {
-        writeln!(socket, "{request}").unwrap();
+        if matches!(expected, "GIT" | "ACK") {
+            let mut request: Value = serde_json::from_str(request).unwrap();
+            request["client"] = client_version();
+            writeln!(socket, "{request}").unwrap();
+        } else {
+            writeln!(socket, "{request}").unwrap();
+        }
         let line = read_socket_line(&mut reader);
         let reply: Value =
             serde_json::from_str(&line).unwrap_or_else(|_| panic!("expected JSON, got {line}"));
@@ -5125,6 +5033,7 @@ fn ambiguous_greeting_or_rejection_after_dispatch_never_reconnects() {
             .args(["daemon", "version"])
             .env("CHEVRON_SOCKET_DIR", dir.path())
             .env("CHEVRON_DAEMON_TIMEOUT_MS", "1000")
+            .stderr(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
@@ -5148,7 +5057,9 @@ fn ambiguous_greeting_or_rejection_after_dispatch_never_reconnects() {
         }
         drop(sock);
         let out = child.wait_with_output().unwrap();
-        assert!(String::from_utf8_lossy(&out.stdout).contains("not running"));
+        assert_eq!(out.status.code(), Some(1), "{reply:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("not running"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("negotiation failed"));
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,

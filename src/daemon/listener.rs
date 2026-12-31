@@ -4,7 +4,7 @@
 //! freshly-spawned thread. The handler reads a `HELLO` exchange, then loops
 //! reading requests until the client disconnects.
 //!
-//! Synchronous `STATUS` handlers compute on a cache miss. `PROMPT_STATUS`
+//! Synchronous `STATUS` handlers compute on a cache miss. `PROMPT`
 //! asks the state actor for a snapshot and leaves the scan to a background
 //! worker, coalescing concurrent requests for the same worktree.
 
@@ -121,7 +121,6 @@ pub fn handle_connection(
     );
 }
 
-#[allow(clippy::too_many_lines)] // One arm per opcode keeps the protocol linear.
 fn serve_connection(
     conn: &UnixStream,
     state_tx: &Sender<StateMsg>,
@@ -198,42 +197,6 @@ fn serve_connection(
                     return;
                 }
             }
-            Request::Status(path) => {
-                let resp = handle_status(&path, state_tx);
-                if send_resp(conn, &resp).is_err() {
-                    return;
-                }
-            }
-            Request::PromptStatus(path) => {
-                // Older clients give up shortly after the legacy wait.
-                let resp = handle_prompt_status(&path, state_tx, super::LEGACY_PROMPT_WAIT, false);
-                if send_resp(conn, &resp).is_err() {
-                    return;
-                }
-            }
-            Request::PromptStatusWait {
-                path,
-                wait,
-                after_command,
-            } => {
-                let wait = wait.min(super::MAX_PROMPT_WAIT);
-                let resp = handle_prompt_status(&path, state_tx, wait, after_command);
-                if send_resp(conn, &resp).is_err() {
-                    return;
-                }
-            }
-            Request::CmdStart(event) => {
-                let resp = lifecycle_ack(state_tx, intake, LifecycleEvent::Start(event));
-                if send_resp(conn, &resp).is_err() {
-                    return;
-                }
-            }
-            Request::CmdEnd(event) => {
-                let resp = lifecycle_ack(state_tx, intake, LifecycleEvent::End(event));
-                if send_resp(conn, &resp).is_err() {
-                    return;
-                }
-            }
             Request::Version => {
                 let resp = Response::Version(proto::DaemonVersion {
                     binary: env!("CARGO_PKG_VERSION").to_string(),
@@ -245,17 +208,10 @@ fn serve_connection(
                     return;
                 }
             }
-            Request::Subscribe(spec) => {
-                match Registered::open(state_tx, spec) {
-                    Ok(registered) => {
-                        if send_resp(conn, &Response::Ack).is_ok() {
-                            registered.relay(conn, relay_count, cancel, relay_loop);
-                        }
-                    }
-                    Err(reason) => {
-                        let _ = send_resp(conn, &Response::Err(reason.into()));
-                    }
-                }
+            // V1 cannot identify the client's release or schema. Leave
+            // only diagnostics and explicit shutdown available for upgrades.
+            _ => {
+                let _ = send_resp(conn, &Response::Err("incompatible".into()));
                 return;
             }
         }
@@ -298,13 +254,12 @@ impl Registered {
         conn: &UnixStream,
         count: &Arc<AtomicUsize>,
         cancel: &super::lifecycle::Cancellation,
-        run: fn(&Receiver<EventPayload>, &UnixStream, Duration),
     ) {
         let _ = conn.set_read_timeout(None);
         let _relay = RelayGuard::new(Arc::clone(count), cancel);
         // Closing the socket alone cannot wake a relay waiting on its mailbox.
         cancel.on_cancel(move || drop(self.subscription));
-        run(&self.events, conn, HEARTBEAT_INTERVAL);
+        relay_json(&self.events, conn, HEARTBEAT_INTERVAL);
     }
 }
 
@@ -362,17 +317,17 @@ fn serve_json(
             ("HELLO", Answer::Hello(Greeting::new(can_shutdown)))
         } else {
             match Call::parse(&line) {
-                None => ("INVALID", Answer::error("malformed")),
-                Some(Call::Unknown) => ("UNKNOWN", Answer::error("unsupported")),
-                Some(Call::Version) => ("VERSION", Answer::Version(Greeting::new(can_shutdown))),
-                Some(Call::Status { path }) => (
+                Err(code) => ("INVALID", Answer::error(code)),
+                Ok(Call::Unknown) => ("UNKNOWN", Answer::error("unsupported")),
+                Ok(Call::Version) => ("VERSION", Answer::Version(Greeting::new(can_shutdown))),
+                Ok(Call::Status { path }) => (
                     "STATUS",
                     Answer::status(handle_status(
                         Path::new(std::ffi::OsStr::from_bytes(&path)),
                         state_tx,
                     )),
                 ),
-                Some(Call::Prompt {
+                Ok(Call::Prompt {
                     path,
                     wait_ms,
                     after_cmd,
@@ -386,11 +341,11 @@ fn serve_json(
                         after_cmd.then_some(end_us.unwrap_or_default()),
                     )),
                 ),
-                Some(Call::CmdStart(e)) => {
+                Ok(Call::CmdStart(e)) => {
                     ("CMD_START", commit(e.id.clone(), LifecycleEvent::Start(e)))
                 }
-                Some(Call::CmdEnd(e)) => ("CMD_END", commit(e.id.clone(), LifecycleEvent::End(e))),
-                Some(Call::Subscribe(spec)) => {
+                Ok(Call::CmdEnd(e)) => ("CMD_END", commit(e.id.clone(), LifecycleEvent::End(e))),
+                Ok(Call::Subscribe(spec)) => {
                     registered = Registered::open(state_tx, spec).ok();
                     close = true;
                     (
@@ -402,15 +357,15 @@ fn serve_json(
                         },
                     )
                 }
-                Some(Call::Quit) => {
+                Ok(Call::Quit) => {
                     close = true;
                     ("QUIT", Answer::Ack { id: None })
                 }
-                Some(Call::Shutdown) if can_shutdown => {
+                Ok(Call::Shutdown) if can_shutdown => {
                     shutdown = true;
                     ("SHUTDOWN", Answer::Ack { id: None })
                 }
-                Some(Call::Shutdown) => ("SHUTDOWN", Answer::error("unsupported")),
+                Ok(Call::Shutdown) => ("SHUTDOWN", Answer::error("unsupported")),
             }
         };
         let sent = send_json_reply(conn, Reply { request_id, body }, op, start);
@@ -418,7 +373,7 @@ fn serve_json(
             super::lifecycle::request_shutdown();
         }
         if sent && let Some(registered) = registered {
-            registered.relay(conn, relay_count, cancel, relay_json);
+            registered.relay(conn, relay_count, cancel);
         }
         if !sent || shutdown || close {
             return;
@@ -894,6 +849,24 @@ mod tests {
             line
         }
 
+        fn hello(&mut self) {
+            self.send("HELLO 2");
+            assert!(matches!(
+                proto::v2::Answer::parse(&self.recv()),
+                Some(proto::v2::Answer::Hello(_))
+            ));
+        }
+
+        fn request(&mut self, request: &Request) -> Response {
+            use proto::v2::{Answer, Call};
+            let call = Call::from_request(request).unwrap();
+            self.send(&call.encode().unwrap());
+            Answer::parse(&self.recv())
+                .unwrap()
+                .response(&call)
+                .unwrap()
+        }
+
         fn close(self) {
             drop(self.reader);
             drop(self.stream);
@@ -915,11 +888,18 @@ mod tests {
             );
         });
         let mut client = Client::new(a);
-        client.send("HELLO 1");
-        assert_eq!(client.recv(), "HELLO 1\n");
-        let line = "CMD_START_DURABLE id=test session=s host=h cwd=/tmp started_at=1 cmd=ls";
+        client.hello();
+        let call = proto::v2::Call::CmdStart(proto::CmdStartEvent {
+            id: "test".into(),
+            session_id: "s".into(),
+            hostname: "h".into(),
+            cwd: "/tmp".into(),
+            started_at_ms: 1,
+            cmd: "ls".into(),
+        });
+        let line = call.encode().unwrap();
         for outcome in [HistoryWrite::Rejected, HistoryWrite::Committed] {
-            client.send(line);
+            client.send(&line);
             let msg = rx.recv_timeout(Duration::from_secs(1)).unwrap();
             let StateMsg::Lifecycle {
                 committed: Some(reply),
@@ -936,7 +916,7 @@ mod tests {
             reply.send(outcome).unwrap();
             let response = client.recv();
             assert_eq!(
-                response.starts_with("ACK"),
+                proto::v2::Answer::parse(&response).unwrap().response(&call) == Some(Response::Ack),
                 outcome == HistoryWrite::Committed,
                 "{response}"
             );
@@ -1062,13 +1042,12 @@ mod tests {
     #[test]
     fn status_on_non_repo_returns_none() {
         let (mut client, join) = spawn_handler();
-        client.send("HELLO 1");
-        let _ = client.recv();
+        client.hello();
         let tmp = tempfile::TempDir::new().unwrap();
-        client.send(&format!("STATUS {}", tmp.path().display()));
-        let resp = client.recv();
-        assert!(resp.starts_with("NONE"), "got: {resp:?}");
-        client.send("QUIT");
+        assert_eq!(
+            client.request(&Request::Status(tmp.path().to_owned())),
+            Response::Status(None)
+        );
         client.close();
         join.join().unwrap();
     }
@@ -1076,23 +1055,16 @@ mod tests {
     #[test]
     fn status_on_repo_returns_ok() {
         let (mut client, join) = spawn_handler();
-        client.send("HELLO 1");
-        let _ = client.recv();
+        client.hello();
         let tmp = tempfile::TempDir::new().unwrap();
         crate::segments::testutil::init_repo(tmp.path());
-        client.send(&format!("STATUS {}", tmp.path().display()));
-        let resp = client.recv();
-        assert!(resp.starts_with("OK "), "got: {resp:?}");
-        // Parsing the response back should yield a valid RepoStatus.
-        let parsed = proto::decode_response(&resp).unwrap();
-        match parsed {
+        match client.request(&Request::Status(tmp.path().to_owned())) {
             Response::Status(Some(s)) => {
                 assert!(!s.repo_name.is_empty());
                 assert!(!s.branch.is_empty());
             }
             other => panic!("unexpected response: {other:?}"),
         }
-        client.send("QUIT");
         client.close();
         join.join().unwrap();
     }
@@ -1100,18 +1072,20 @@ mod tests {
     #[test]
     fn prompt_status_uses_background_snapshot_when_ready() {
         let (mut client, join) = spawn_handler();
-        client.send("HELLO 1");
-        assert_eq!(client.recv().trim(), "HELLO 1");
+        client.hello();
         let tmp = tempfile::TempDir::new().unwrap();
         let repo = crate::segments::testutil::init_repo(tmp.path());
         let branch = RepoStatus::branch_only(&repo);
         std::fs::write(tmp.path().join("untracked"), "test").unwrap();
-        let request = proto::encode_request(&Request::PromptStatus(tmp.path().to_path_buf()));
+        let request = Request::PromptStatusWait {
+            path: tmp.path().to_owned(),
+            wait: super::super::LEGACY_PROMPT_WAIT,
+            after_command: false,
+        };
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            client.send(&request);
-            match proto::decode_response(&client.recv()).unwrap() {
+            match client.request(&request) {
                 Response::Status(Some(status)) | Response::Recent(status) => {
                     assert_eq!(status.branch, branch.branch);
                     assert_eq!(status.untracked, 1);
@@ -1124,7 +1098,6 @@ mod tests {
                 response => panic!("unexpected response: {response:?}"),
             }
         }
-        client.send("QUIT");
         client.close();
         join.join().unwrap();
     }
@@ -1343,19 +1316,14 @@ mod tests {
         // After the first STATUS computes and caches, the second STATUS for
         // the same workdir should be served from cache. We can't easily
         // observe "did we touch libgit2" from outside, but we can verify the
-        // response is identical byte-for-byte.
+        // decoded status is identical.
         let (mut client, join) = spawn_handler();
-        client.send("HELLO 1");
-        let _ = client.recv();
+        client.hello();
         let tmp = tempfile::TempDir::new().unwrap();
         crate::segments::testutil::init_repo(tmp.path());
-        let path_arg = format!("STATUS {}", tmp.path().display());
-        client.send(&path_arg);
-        let first = client.recv();
-        client.send(&path_arg);
-        let second = client.recv();
-        assert_eq!(first, second);
-        client.send("QUIT");
+        let request = Request::Status(tmp.path().to_owned());
+        let first = client.request(&request);
+        assert_eq!(first, client.request(&request));
         client.close();
         join.join().unwrap();
     }
@@ -1369,10 +1337,9 @@ mod tests {
         let err = client.recv();
         assert!(err.starts_with("ERR "), "got: {err:?}");
         // Connection should still be usable for a follow-up request.
-        let tmp = tempfile::TempDir::new().unwrap();
-        client.send(&format!("STATUS {}", tmp.path().display()));
+        client.send("VERSION");
         let resp = client.recv();
-        assert!(resp.starts_with("NONE"), "got: {resp:?}");
+        assert!(resp.starts_with("VERSION "), "got: {resp:?}");
         client.send("QUIT");
         client.close();
         join.join().unwrap();

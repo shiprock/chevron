@@ -49,9 +49,8 @@ use std::path::Path;
 
 use crate::segments::git::{PromptFreshness, RepoStatus};
 
-/// How long a legacy `PROMPT_STATUS` request may wait for a Git scan. Older
-/// clients stop reading shortly after it.
-#[cfg(feature = "daemon")]
+/// Legacy prompt budget used by the scan timing regressions.
+#[cfg(all(test, feature = "daemon"))]
 const LEGACY_PROMPT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 /// Default limit on how long a prompt waits for current Git counts. Past
 /// it the prompt shows the branch and counts arrive with the next render.

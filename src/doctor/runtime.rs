@@ -241,12 +241,10 @@ fn private_dir_check(name: &'static str, label: &'static str, dir: &Path) -> Opt
 
 #[cfg(feature = "daemon")]
 fn daemon_check(path: &Path, expected: bool) -> Check {
-    use crate::daemon::{proto, state};
     use probe::Failure;
     use std::io::ErrorKind;
     use std::time::Duration;
-    let restart =
-        "run `chevron daemon stop`, then `chevron daemon start` to use the installed binary";
+    let restart = crate::daemon::client::RESTART_ADVICE;
     match probe::version(path, Duration::from_millis(500)) {
         Ok((version, elapsed)) => {
             let restart = crate::daemon::client::restart_advice(&version.binary);
@@ -258,19 +256,18 @@ fn daemon_check(path: &Path, expected: bool) -> Check {
                 version.schema,
                 elapsed.as_secs_f64() * 1000.0
             );
-            if !matches!(version.proto, proto::PROTO_VERSION | proto::v2::VERSION)
-                || version.schema != state::CURRENT_SCHEMA_VERSION
-            {
-                Check::critical("daemon_connection", "daemon connection", value, restart)
-            } else if version.binary != env!("CARGO_PKG_VERSION") {
-                Check::warn(
+            if version.compatible() {
+                Check::ok("daemon_connection", "daemon connection", value)
+            } else {
+                Check::critical(
                     "daemon_connection",
                     "daemon connection",
                     value,
-                    format!("CLI is {}; {restart}", env!("CARGO_PKG_VERSION")),
+                    format!(
+                        "{} {restart}",
+                        crate::daemon::client::version_requirements()
+                    ),
                 )
-            } else {
-                Check::ok("daemon_connection", "daemon connection", value)
             }
         }
         Err(Failure::Io(ErrorKind::NotFound)) if !expected => Check::info(
@@ -377,7 +374,7 @@ mod tests {
             (
                 "old-version",
                 state::CURRENT_SCHEMA_VERSION.to_string(),
-                Severity::Warn,
+                Severity::Critical,
             ),
             (
                 env!("CARGO_PKG_VERSION"),
@@ -388,19 +385,18 @@ mod tests {
             let mut version = Greeting::new(false);
             version.version.binary = binary.into();
             version.version.schema = schema;
-            let replies = [
-                Answer::Hello(Greeting::new(false)),
-                Answer::Version(version),
-            ]
-            .into_iter()
-            .map(|body| {
-                v2::encode(&Reply {
-                    request_id: v2::new_id(),
-                    body,
+            let mut hello = Greeting::new(false);
+            hello.version = version.version.clone();
+            let replies = [Answer::Hello(hello), Answer::Version(version)]
+                .into_iter()
+                .map(|body| {
+                    v2::encode(&Reply {
+                        request_id: v2::new_id(),
+                        body,
+                    })
+                    .unwrap()
                 })
-                .unwrap()
-            })
-            .collect();
+                .collect();
             let (tmp, join) = peer(replies);
             let check = daemon_check(&tmp.path().join("daemon.sock"), true);
             assert_eq!(check.severity, expected, "{}", check.value);

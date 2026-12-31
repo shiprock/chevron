@@ -158,6 +158,10 @@ def daemon_call(sock_path, request, timeout=5.0):
             hello = read_frame(stream)
             if hello.get("op") != "HELLO" or hello.get("proto") != 2:
                 raise OSError(f"bad handshake {hello!r}")
+            if request["op"] == "PROMPT" and any(
+                hello.get(key) != value for key, value in request["client"].items()
+            ):
+                raise OSError("daemon release or schema changed during the trial")
             conn.sendall((json.dumps(request) + "\n").encode())
             reply = read_frame(stream)
             expected = "GIT" if request["op"] == "PROMPT" else "VERSION"
@@ -766,6 +770,7 @@ class Run:
                                                     stdout=out, stderr=err, start_new_session=True)
         self.save_record()
         reply = wait_for_daemon(daemon, self.sock)
+        self.client = {"binary": self.version, "schema": reply["schema"]}
         if parse_reply(reply)[1].get("build") != self.build:
             raise HarnessFault(f"daemon reply {reply!r} is not build {self.build}")
 
@@ -1027,7 +1032,7 @@ class Run:
 
     def prompt_status(self, path):
         try:
-            return daemon_call(self.sock, {"op": "PROMPT", "path": str(path), "wait_ms": 100, "after_cmd": False})
+            return daemon_call(self.sock, {"op": "PROMPT", "client": self.client, "path": str(path), "wait_ms": 100, "after_cmd": False})
         except OSError as err:
             raise Violation("daemon", f"no PROMPT_STATUS reply within 5 s ({err})") from None
 
@@ -1689,7 +1694,7 @@ class GitTrial:
             raise HarnessFault(f"unknown operation {op}")
 
     def prompt(self, repo, wait, after):
-        return daemon_call(self.sock, {"op": "PROMPT", "path": str(repo), "wait_ms": wait, "after_cmd": bool(after)})
+        return daemon_call(self.sock, {"op": "PROMPT", "client": self.client, "path": str(repo), "wait_ms": wait, "after_cmd": bool(after)})
 
     def fresh(self, repo):
         deadline = time.monotonic() + EVENTUAL
@@ -1761,7 +1766,8 @@ def git_trial(binary, steps):
                 daemon = subprocess.Popen([binary, "daemon", "serve"], cwd=trial.root, env=trial.env,
                                           stdin=subprocess.DEVNULL, stdout=log, stderr=log)
                 try:
-                    wait_for_daemon(daemon, trial.sock)
+                    version = wait_for_daemon(daemon, trial.sock)
+                    trial.client = {"binary": version["binary"], "schema": version["schema"]}
                     yield
                 finally:
                     if daemon.poll() is None:

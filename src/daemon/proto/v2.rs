@@ -92,7 +92,7 @@ impl<'de> de::Visitor<'de> for Strict<'_> {
     }
 }
 
-pub(super) fn decode<T: DeserializeOwned>(frame: &str) -> Option<T> {
+fn strict_object(frame: &str) -> Option<Value> {
     let line = frame.strip_suffix('\n')?;
     if frame.len() as u64 > LIMIT || line.contains(['\r', '\n']) {
         return None;
@@ -106,7 +106,11 @@ pub(super) fn decode<T: DeserializeOwned>(frame: &str) -> Option<T> {
     .ok()?;
     d.end().ok()?;
     value.as_object()?;
-    serde_json::from_value(value).ok()
+    Some(value)
+}
+
+pub(super) fn decode<T: DeserializeOwned>(frame: &str) -> Option<T> {
+    serde_json::from_value(strict_object(frame)?).ok()
 }
 
 // Caller appends the single LF after the complete frame passes the bound.
@@ -150,9 +154,51 @@ fn valid_path(bytes: &[u8]) -> bool {
     bytes.starts_with(b"/") && !bytes.contains(&0)
 }
 
+// The connection selects the protocol. Each work request supplies the
+// two remaining compatibility dimensions, without an extra round trip.
+#[derive(Serialize)]
+struct Frame<'a> {
+    client: ClientVersion<'static>,
+    #[serde(flatten)]
+    call: &'a Call,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct ClientVersion<'a> {
+    binary: &'a str,
+    schema: &'a str,
+}
+
+const LOCAL: ClientVersion<'static> = ClientVersion {
+    binary: env!("CARGO_PKG_VERSION"),
+    schema: crate::daemon::state::CURRENT_SCHEMA_VERSION,
+};
+
+impl DaemonVersion {
+    pub(crate) fn compatible(&self) -> bool {
+        self.proto == VERSION && self.binary == LOCAL.binary && self.schema == LOCAL.schema
+    }
+}
+
 impl Call {
-    pub(crate) fn parse(frame: &str) -> Option<Self> {
-        let call = decode(frame)?;
+    pub(crate) fn recovery(&self) -> bool {
+        matches!(self, Self::Version | Self::Shutdown | Self::Quit)
+    }
+
+    pub(crate) fn encode(&self) -> Option<String> {
+        if self.recovery() {
+            return encode(self);
+        }
+        encode(&Frame {
+            client: LOCAL,
+            call: self,
+        })
+    }
+
+    pub(crate) fn parse(frame: &str) -> Result<Self, &'static str> {
+        let object = strict_object(frame).ok_or("malformed")?;
+        let compatible = ClientVersion::deserialize(&object["client"]).is_ok_and(|v| v == LOCAL);
+        let call: Self = serde_json::from_value(object).map_err(|_| "malformed")?;
         let valid = match &call {
             Self::Status { path } | Self::Prompt { path, .. } => valid_path(path),
             Self::Subscribe(spec) => [&spec.cwd, &spec.shell_cwd, &spec.watch_cwd]
@@ -171,7 +217,13 @@ impl Call {
             }
             _ => true,
         };
-        valid.then_some(call)
+        if !valid {
+            return Err("malformed");
+        }
+        if !call.recovery() && !matches!(call, Self::Unknown) && !compatible {
+            return Err("incompatible");
+        }
+        Ok(call)
     }
     pub(crate) fn from_request(r: &Request) -> Option<Self> {
         Some(match r {
@@ -221,10 +273,10 @@ impl Greeting {
         }
         Self {
             version: DaemonVersion {
-                binary: env!("CARGO_PKG_VERSION").into(),
+                binary: LOCAL.binary.into(),
                 build: env!("CHEVRON_BUILD_ID").into(),
                 proto: VERSION,
-                schema: crate::daemon::state::CURRENT_SCHEMA_VERSION.to_string(),
+                schema: LOCAL.schema.into(),
             },
             instance: INSTANCE.get_or_init(new_id).clone(),
             caps,
@@ -233,6 +285,7 @@ impl Greeting {
     pub(crate) fn supports(&self, call: &Call) -> bool {
         self.version.proto == VERSION
             && valid_id(&self.instance)
+            && (call.recovery() || self.version.compatible())
             && match call {
                 Call::Shutdown => self.caps.iter().any(|s| s == "shutdown"),
                 Call::Subscribe(_) => self.caps.iter().any(|s| s == "subscribe"),
@@ -513,14 +566,14 @@ mod tests {
             watch_cwd: Some(path.clone()),
             cwd: None,
         };
-        let encoded = encode(&Call::Subscribe(spec.clone())).unwrap();
+        let encoded = Call::Subscribe(spec.clone()).encode().unwrap();
         assert!(
-            matches!(Call::parse(&format!("{encoded}\n")), Some(Call::Subscribe(decoded)) if decoded == spec)
+            matches!(Call::parse(&format!("{encoded}\n")), Ok(Call::Subscribe(decoded)) if decoded == spec)
         );
         for field in ["cwd", "shell_cwd", "watch_cwd"] {
             for invalid in [r#""relative""#, r#""/bad\u0000""#, r#"{"pct":"/%GG"}"#] {
                 let frame = format!("{{\"op\":\"SUBSCRIBE\",\"{field}\":{invalid}}}\n");
-                assert!(Call::parse(&frame).is_none(), "{frame}");
+                assert!(matches!(Call::parse(&frame), Err("malformed")), "{frame}");
             }
         }
         let event = EventPayload {
@@ -558,7 +611,7 @@ mod tests {
     fn numeric_tags_cannot_select_a_variant_by_index() {
         for index in 0..8 {
             assert!(
-                Call::parse(&format!("{{\"op\":{index}}}\n")).is_none(),
+                Call::parse(&format!("{{\"op\":{index}}}\n")).is_err(),
                 "{index}"
             );
         }
@@ -576,36 +629,41 @@ mod tests {
             r#""x":1e2"#,
             r#""x":0} {"op":"QUIT""#,
         ] {
-            assert!(version(bad).is_none(), "{bad}");
+            assert!(version(bad).is_err(), "{bad}");
         }
-        assert!(version(r#""x":[[[]]]"#).is_some());
+        assert!(version(r#""x":[[[]]]"#).is_ok());
         for n in [62, 63] {
             let extra = format!("\"x\":[{}]", vec!["0"; n].join(","));
-            assert_eq!(version(&extra).is_some(), n == 62);
+            assert_eq!(version(&extra).is_ok(), n == 62);
         }
     }
 
     #[test]
     fn byte_paths_are_lossless_and_distinct() {
         for path in [b"/space %FF\n".to_vec(), b"/space \xff\n".to_vec()] {
-            let line = encode(&Call::Status { path: path.clone() }).unwrap();
+            let line = Call::Status { path: path.clone() }.encode().unwrap();
             assert!(!line.contains('\n'));
             assert!(
-                matches!(Call::parse(&format!("{line}\n")),Some(Call::Status{path:p}) if p==path)
+                matches!(Call::parse(&format!("{line}\n")),Ok(Call::Status{path:p}) if p==path)
             );
         }
-        assert!(Call::parse("{\"op\":\"STATUS\",\"path\":{\"pct\":\"/%00\"}}\n").is_none());
+        assert!(matches!(
+            Call::parse("{\"op\":\"STATUS\",\"path\":{\"pct\":\"/%00\"}}\n"),
+            Err("malformed")
+        ));
     }
 
     #[test]
     fn reject_wrong_ack_and_out_of_range_history() {
         let end = |exit: &str, duration: &str| {
             Call::parse(&format!(
-                "{{\"op\":\"CMD_END\",\"id\":\"a\",\"finished_at\":0,\"exit\":{exit},\"duration_ms\":{duration}}}\n"
+                "{{\"client\":{{\"binary\":\"{}\",\"schema\":\"{}\"}},\"op\":\"CMD_END\",\"id\":\"a\",\"finished_at\":0,\"exit\":{exit},\"duration_ms\":{duration}}}\n",
+                env!("CARGO_PKG_VERSION"),
+                crate::daemon::state::CURRENT_SCHEMA_VERSION
             ))
         };
-        assert!(end("2147483648", "0").is_none());
-        assert!(end("0", "9223372036854775808").is_none());
+        assert!(end("2147483648", "0").is_err());
+        assert!(end("0", "9223372036854775808").is_err());
         let call = end("-2147483648", "9223372036854775807").unwrap();
         assert!(
             Answer::Ack {

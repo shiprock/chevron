@@ -144,8 +144,15 @@ and conditional execution cannot be verified statically.
 `chevron daemon version` reports the CLI's preferred protocol and the version
 negotiated with the running daemon. All daemon operations use
 [V2 JSON Lines](docs/protocol.md), including live subscriptions, doctor
-and shutdown. The CLI can reconnect using V1 when an older daemon explicitly
-rejects V2. Existing V1 clients can still use a current daemon.
+and shutdown. Git, history and live updates require V2 and matching Chevron
+release and database schema versions on both ends. Build IDs can differ.
+
+After an upgrade, run `chevron daemon version` to check compatibility. If
+it reports a mismatch, run `chevron daemon stop` and then `chevron daemon start`
+using the installed CLI. Chevron never replaces the daemon automatically.
+Until the versions match, prompts can show the local branch, standalone Git
+can run inline, and history uses the existing spool when enabled. V1 remains
+available only for diagnostics and explicit shutdown.
 
 For opt-in diagnostics set `CHEVRON_LOG_DIR` **in the daemon environment**
 to an existing absolute directory you own with mode 0700. For example, on

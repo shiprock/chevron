@@ -3538,6 +3538,7 @@ mod tests {
             (5, false, false, false, false), // older v2 client
         ] {
             let mut request = serde_json::json!({
+                "client": {"binary": env!("CARGO_PKG_VERSION"), "schema": CURRENT_SCHEMA_VERSION},
                 "op": "PROMPT", "path": root, "wait_ms": 1000, "after_cmd": true
             });
             let wall = unix_us();

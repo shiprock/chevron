@@ -115,7 +115,9 @@ pub fn run(args: &[String]) -> i32 {
         ) {
             Action::Exit(code) => {
                 if code == 2 {
-                    eprintln!("chevron subscribe: daemon not running");
+                    eprintln!(
+                        "chevron subscribe: daemon not running or incompatible. Check `chevron daemon version`."
+                    );
                 }
                 return code;
             }

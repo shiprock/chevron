@@ -4,6 +4,10 @@
 //!
 //! ## V1 grammar
 //!
+//! The listener accepts only the handshake, VERSION, SHUTDOWN and QUIT
+//! from V1 clients. The history spool, private scanner and shell helper
+//! still use parts of the text codec below.
+//!
 //! Each message is one line terminated by `\n`. The parser accepts an optional
 //! trailing `\r` for resilience. The daemon reads at most 8 KiB per line
 //! and clients accept replies up to 64 KiB. A missing terminator or oversized
