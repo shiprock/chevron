@@ -27,7 +27,9 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::lifecycle::{Cancellation, Jobs, Worker};
 use super::proto::{CmdEndEvent, CmdStartEvent, EventPayload, Response};
-use super::watch_limits::{Limits, metadata_plan};
+use super::watch_limits::{
+    Coverage, Enrollment, Lease, Limits, Side, local_filesystem, metadata_plan,
+};
 use super::worktree_watch::WorktreeWatches;
 use super::{git_scan, paths};
 use crate::segments::git::RepoStatus;
@@ -471,11 +473,12 @@ fn cached_prompt(
     age: Duration,
     ttl: Duration,
     invalidated: bool,
+    covered: bool,
     revoked: impl FnOnce() -> bool,
 ) -> Response {
     if cache_is_fresh(age, ttl, invalidated) {
         Response::Status(Some(status.clone()))
-    } else if age < MAX_STALE_AGE && !revoked() {
+    } else if (age < MAX_STALE_AGE || (covered && !invalidated)) && !revoked() {
         Response::Recent(status.clone())
     } else {
         Response::Refreshing(None)
@@ -789,6 +792,7 @@ impl State {
         )
     }
 
+    #[cfg(test)]
     fn prompt_status(
         &mut self,
         workdir: &Path,
@@ -799,6 +803,7 @@ impl State {
         self.prompt_status_at(workdir, git_dir, head, ttl, Instant::now())
     }
 
+    #[cfg(test)]
     fn prompt_status_at(
         &mut self,
         workdir: &Path,
@@ -807,20 +812,44 @@ impl State {
         ttl: Duration,
         now: Instant,
     ) -> Response {
+        self.prompt_reply_at(workdir, git_dir, head, ttl, now).0
+    }
+
+    fn prompt_reply_at(
+        &mut self,
+        workdir: &Path,
+        git_dir: &Path,
+        head: (&str, bool),
+        ttl: Duration,
+        now: Instant,
+    ) -> (Response, Option<std::sync::Weak<()>>) {
         let Some(entry) = self.cache.get(workdir).filter(|entry| {
             entry.git_dir == git_dir
                 && (entry.status.branch.as_str(), entry.status.detached) == head
         }) else {
-            return Response::Refreshing(None);
+            return (Response::Refreshing(None), None);
         };
         self.last_query.insert(workdir.to_path_buf(), now);
-        cached_prompt(
+        let age = now.duration_since(entry.computed_at);
+        let invalidated = self.was_invalidated(workdir, entry);
+        // Younger fallbacks survive worktree edits. Older ones must keep
+        // both native registrations through the listener's entire wait.
+        let coverage = if age >= MAX_STALE_AGE && !invalidated {
+            self.watches
+                .get(workdir)
+                .and_then(|watch| watch.coverage().before(entry.computed_at))
+        } else {
+            None
+        };
+        let reply = cached_prompt(
             &entry.status,
-            now.duration_since(entry.computed_at),
+            age,
             ttl,
-            self.was_invalidated(workdir, entry),
+            invalidated,
+            coverage.is_some(),
             || self.snapshot_invalidated(workdir, entry),
-        )
+        );
+        (reply, coverage)
     }
 
     /// Answer a prompt from the cache and queue a refresh when the answer is
@@ -870,11 +899,13 @@ impl State {
             if let Some(watch) = self.watches.get_mut(&workdir) {
                 watch.last_command = Some(advance_barrier(watch.last_command, cutoff));
                 watch.generation = Arc::new(());
+                watch.coverage().invalidate();
             }
             let last = advance_barrier(self.last_invalidated.get(&workdir).copied(), cutoff);
             self.last_invalidated.insert(workdir.clone(), last);
         }
-        let mut status = self.prompt_status(&workdir, &git_dir, (&branch, detached), ttl);
+        let (mut status, coverage) =
+            self.prompt_reply_at(&workdir, &git_dir, (&branch, detached), ttl, requested);
         if command_end_us.is_some() && matches!(status, Response::Recent(_)) {
             status = Response::Refreshing(None);
         }
@@ -917,7 +948,8 @@ impl State {
             PromptWait {
                 cutoff,
                 deadline,
-                generation: Arc::downgrade(&self.watches[&workdir].generation),
+                generation: coverage
+                    .unwrap_or_else(|| Arc::downgrade(&self.watches[&workdir].generation)),
             }
         });
         let _ = reply.send((status, wait));
@@ -1472,6 +1504,7 @@ impl State {
     fn invalidate_metadata(&mut self, workdir: PathBuf, cutoff: Instant, now: Instant) {
         if let Some(watch) = self.watches.get_mut(&workdir) {
             watch.generation = Arc::new(());
+            watch.coverage().invalidate();
             watch.last_event = Some(now);
             self.last_metadata_change.insert(workdir.clone(), cutoff);
             self.last_invalidated.insert(workdir.clone(), cutoff);
@@ -1483,7 +1516,8 @@ impl State {
     /// Record a working-tree edit: older scans cannot install, but the
     /// snapshot stays servable while the refresh runs.
     fn worktree_edited(&mut self, workdir: PathBuf, now: Instant) {
-        if self.watches.contains_key(&workdir) {
+        if let Some(watch) = self.watches.get(&workdir) {
+            watch.coverage().invalidate();
             self.last_invalidated.insert(workdir.clone(), now);
             self.schedule_edit(&workdir, now);
             self.broadcast_git_paced(workdir, now);
@@ -1552,14 +1586,29 @@ impl State {
         if let Some(watches) = &self.worktree_watches {
             let mut roots: Vec<_> = self.watches.keys().cloned().collect();
             roots.sort_by_key(|root| std::cmp::Reverse(self.last_query.get(root).copied()));
-            watches.sync(roots);
+            watches.sync(
+                roots
+                    .into_iter()
+                    .map(|root| {
+                        let token = Arc::downgrade(&self.watches[&root].coverage);
+                        (root, token)
+                    })
+                    .collect(),
+            );
         }
         if let Some(watcher) = &self.watcher {
             let roots = self
                 .watches
-                .values()
-                .flat_map(GitWatch::roots)
-                .map(Path::to_owned)
+                .iter()
+                .map(|(root, watch)| {
+                    (
+                        root.clone(),
+                        MetadataRequest {
+                            roots: watch.roots().map(Path::to_owned).collect(),
+                            enrollment: Arc::downgrade(&watch.coverage),
+                        },
+                    )
+                })
                 .collect();
             *watcher
                 .desired
@@ -1839,6 +1888,7 @@ struct GitWatch {
     git_dir: PathBuf,
     common_dir: PathBuf,
     generation: Arc<()>,
+    coverage: Arc<Mutex<Coverage>>,
     last_command: Option<Instant>,
 }
 
@@ -1852,8 +1902,13 @@ impl GitWatch {
             common_dir: common_dir.to_owned(),
             last_event: None,
             generation: Arc::new(()),
+            coverage: Arc::default(),
             last_command: None,
         }
+    }
+
+    fn coverage(&self) -> std::sync::MutexGuard<'_, Coverage> {
+        self.coverage.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn roots(&self) -> impl Iterator<Item = &Path> {
@@ -1922,13 +1977,12 @@ pub(super) fn worktree_watch_dirs_for_repo(
     let mut stack = vec![workdir.to_path_buf()];
     let index = repo.index().ok();
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = std::fs::read_dir(&dir).ok()?;
+        for entry in entries {
+            let entry = entry.ok()?;
             // `file_type` does not follow symlinks, so a symlinked directory
             // reads as a non-dir and is skipped — no watch, no walk cycles.
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if !entry.file_type().ok()?.is_dir() {
                 continue;
             }
             let path = entry.path();
@@ -1940,11 +1994,7 @@ pub(super) fn worktree_watch_dirs_for_repo(
             let Ok(rel) = path.strip_prefix(workdir) else {
                 continue;
             };
-            if repo.is_path_ignored(rel).unwrap_or(false)
-                && index
-                    .as_ref()
-                    .is_none_or(|idx| !has_tracked_descendant(idx, rel))
-            {
+            if repo.is_path_ignored(rel).ok()? && !has_tracked_descendant(index.as_ref()?, rel) {
                 continue;
             }
             dirs.push(path.clone());
@@ -2151,12 +2201,96 @@ fn forward_fs_event(tx: &Sender<StateMsg>, changes: &PendingPaths, event: notify
     }
 }
 
+#[derive(Clone)]
+struct MetadataRequest {
+    roots: Vec<PathBuf>,
+    enrollment: Enrollment,
+}
+
+#[derive(Default)]
+struct MetadataBackend {
+    active: HashSet<PathBuf>,
+    leases: HashMap<PathBuf, Lease>,
+}
+
+impl MetadataBackend {
+    fn reconcile(
+        &mut self,
+        watcher: &mut impl Watcher,
+        desired: &HashMap<PathBuf, MetadataRequest>,
+        limit: usize,
+        reset: bool,
+        mut registered: impl FnMut(&Path),
+    ) -> bool {
+        let roots = desired
+            .values()
+            .flat_map(|request| request.roots.iter().cloned())
+            .collect();
+        let recursive = cfg!(target_os = "macos");
+        let mut plan = metadata_plan(&roots, limit, recursive);
+        let mode = if recursive {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+        // Retain continuous coverage only for unchanged, complete plans.
+        let changed: Vec<_> = self.active.symmetric_difference(&plan.paths).collect();
+        self.leases.retain(|root, lease| {
+            !reset
+                && desired.get(root).is_some_and(|request| {
+                    request.enrollment.ptr_eq(&lease.enrollment)
+                        && request.roots.iter().all(|dir| {
+                            plan.complete.contains(dir)
+                                && !changed.iter().any(|path| path.starts_with(dir))
+                        })
+                })
+        });
+        self.active.retain(|dir| {
+            if !reset && plan.paths.contains(dir) {
+                return true;
+            }
+            let _ = watcher.unwatch(dir);
+            false
+        });
+        let mut added = false;
+        for path in plan.paths {
+            if self.active.contains(&path) {
+                continue;
+            }
+            if watcher.watch(&path, mode).is_ok() {
+                registered(&path);
+                self.active.insert(path);
+                added = true;
+            } else {
+                plan.complete.retain(|root| !path.starts_with(root));
+            }
+        }
+        // A directory can appear between enumeration and registration.
+        // Verify the listing under live watches before granting coverage.
+        if !recursive && added {
+            return true;
+        }
+        for (root, request) in desired {
+            if !self.leases.contains_key(root)
+                && request
+                    .roots
+                    .iter()
+                    .all(|dir| plan.complete.contains(dir) && local_filesystem(dir))
+                && let Some(lease) = Lease::start(&request.enrollment, Side::Metadata)
+            {
+                self.leases.insert(root.clone(), lease);
+            }
+        }
+        false
+    }
+}
+
 // The worker reconciles the latest desired set. No filesystem call
 // runs with the shared lock held, and at most one wakeup can be pending.
 struct MetadataWatches {
     limits: Limits,
     changes: Arc<PendingPaths>,
-    desired: Arc<RwLock<HashSet<PathBuf>>>,
+    desired: Arc<RwLock<HashMap<PathBuf, MetadataRequest>>>,
     wake: SyncSender<()>,
     _worker: Worker,
     #[cfg(test)]
@@ -2165,7 +2299,7 @@ struct MetadataWatches {
 
 fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
     let limits = Limits::current();
-    let desired = Arc::new(RwLock::new(HashSet::<PathBuf>::new()));
+    let desired = Arc::new(RwLock::new(HashMap::new()));
     let pending = Arc::clone(&desired);
     let (wake, rx) = mpsc::sync_channel(1);
     let state = tx.clone();
@@ -2175,6 +2309,8 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
     let events = tx.clone();
     let replan = wake.clone();
     let verify = wake.clone();
+    let reset = Arc::new(AtomicBool::new(false));
+    let lost = reset.clone();
     #[cfg(test)]
     let installed = Arc::new(RwLock::new(HashSet::new()));
     #[cfg(test)]
@@ -2191,66 +2327,56 @@ fn make_watcher(tx: &Sender<StateMsg>) -> Option<MetadataWatches> {
         move || {
             let Ok(mut watcher) =
                 notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                    if let Ok(event) = res {
-                        if !cfg!(target_os = "macos")
-                            && (event.need_rescan()
-                                || matches!(
-                                    event.kind,
-                                    notify::EventKind::Create(notify::event::CreateKind::Folder)
-                                        | notify::EventKind::Remove(
-                                            notify::event::RemoveKind::Folder
-                                        )
-                                        | notify::EventKind::Modify(
-                                            notify::event::ModifyKind::Name(_)
-                                        )
-                                ))
-                        {
-                            let _ = replan.try_send(());
-                        }
-                        forward_fs_event(&events, &incoming, event);
+                    use notify::EventKind;
+                    use notify::event::{CreateKind, Flag, ModifyKind, RemoveKind};
+                    let event = res.unwrap_or_else(|_| {
+                        notify::Event::new(EventKind::Other).set_flag(Flag::Rescan)
+                    });
+                    if event.need_rescan() {
+                        lost.store(true, Ordering::Release);
+                        let _ = replan.try_send(());
+                    } else if !cfg!(target_os = "macos")
+                        && matches!(
+                            event.kind,
+                            EventKind::Create(CreateKind::Folder)
+                                | EventKind::Remove(RemoveKind::Folder)
+                                | EventKind::Modify(ModifyKind::Name(_))
+                        )
+                    {
+                        let _ = replan.try_send(());
                     }
+                    forward_fs_event(&events, &incoming, event);
                 })
             else {
                 return;
             };
-            let mut active = HashSet::<PathBuf>::new();
+            let mut backend = MetadataBackend::default();
             while rx.recv().is_ok() && !stopping.load(Ordering::Acquire) {
-                let roots = pending
+                let requests = pending
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                let recursive = cfg!(target_os = "macos");
-                let plan = metadata_plan(&roots, limits.metadata, recursive);
-                let mode = if recursive {
-                    RecursiveMode::Recursive
-                } else {
-                    RecursiveMode::NonRecursive
-                };
-                active.retain(|root| {
-                    if plan.contains(root) {
-                        return true;
-                    }
-                    let _ = watcher.unwatch(root);
-                    false
-                });
-                let mut added = false;
-                for path in plan {
-                    if !active.contains(&path) && watcher.watch(&path, mode).is_ok() {
-                        // Cover the interval between logical and native registration.
-                        if registered.record([path.clone()]) {
+                if backend.reconcile(
+                    &mut watcher,
+                    &requests,
+                    limits.metadata,
+                    reset.swap(false, Ordering::AcqRel),
+                    |path| {
+                        if registered.record([path.to_owned()]) {
                             let _ = state.send(StateMsg::MetadataReady);
                         }
-                        active.insert(path);
-                        added = true;
-                    }
-                }
-                if !recursive && added {
-                    // Directories may have appeared before registration.
+                    },
+                ) {
                     let _ = verify.try_send(());
                 }
                 #[cfg(test)]
                 {
-                    *applied.write().unwrap() = active.intersection(&roots).cloned().collect();
+                    *applied.write().unwrap() = requests
+                        .values()
+                        .flat_map(|request| request.roots.iter())
+                        .filter(|path| backend.active.contains(*path))
+                        .cloned()
+                        .collect();
                 }
             }
         },
@@ -2704,9 +2830,18 @@ mod proofs {
         // and commands also have individual barriers against fallback.
         let last = edit.max(metadata).max(command);
         let invalidated = !scan_after(started, last);
-        let response = cached_prompt(&RepoStatus::default(), age, TTL, invalidated, || {
-            snapshot_revoked(started, metadata, command)
-        });
+        let metadata_since: Option<u64> = kani::any();
+        let worktree_since: Option<u64> = kani::any();
+        let covered =
+            super::super::watch_limits::covered_before(metadata_since, worktree_since, started);
+        let response = cached_prompt(
+            &RepoStatus::default(),
+            age,
+            TTL,
+            invalidated,
+            covered,
+            || snapshot_revoked(started, metadata, command),
+        );
 
         // Check the production windows in integer nanoseconds and classify
         // each event independently, including events tied with scan start.
@@ -2714,7 +2849,9 @@ mod proofs {
         let since_scan = |event: Option<u64>| event.is_some_and(|at| at >= started);
         let safe = !since_scan(metadata) && !since_scan(command);
         let fresh = safe && !since_scan(edit) && elapsed < 100_000_000;
-        let usable = safe && elapsed < 30_000_000_000;
+        let continuous =
+            matches!((metadata_since, worktree_since), (Some(a), Some(b)) if a.max(b) < started);
+        let usable = safe && (elapsed < 30_000_000_000 || (continuous && !since_scan(edit)));
         assert_eq!(cache_is_fresh(age, TTL, invalidated), fresh);
         assert_eq!(matches!(response, Response::Status(Some(_))), fresh);
         assert_eq!(matches!(response, Response::Recent(_)), usable && !fresh);
@@ -2975,6 +3112,100 @@ mod tests {
             Response::Refreshing(None)
         );
         assert!(!state.insert(&workdir, &git_dir, fixture("outdated"), started));
+    }
+
+    #[test]
+    fn native_watches_allow_an_aged_fallback_only_until_coverage_is_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = crate::segments::testutil::init_repo(&root);
+        let git = repo.path();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", ".ignore-local")
+            .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(make_watcher(&tx), open_memory_db().unwrap());
+        state.worktree_watches = WorktreeWatches::spawn(tx);
+        let status = fixture("main");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Registration happens off-thread. Only a scan started after both
+        // native workers finish can survive the synthetic clock advance.
+        let later = loop {
+            let start = Instant::now();
+            assert!(state.insert(&root, git, status.clone(), start));
+            let later = start + MAX_STALE_AGE + Duration::from_secs(1);
+            if state.prompt_status_at(&root, git, ("main", false), TTL, later)
+                == Response::Recent(status.clone())
+            {
+                break later;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native watches never permitted an aged fallback"
+            );
+            std::thread::yield_now();
+        };
+        assert!(state.get(&root, git, Duration::ZERO).is_none());
+        state.worktree_watches = None;
+        assert_eq!(
+            state.prompt_status_at(&root, git, ("main", false), TTL, later),
+            Response::Refreshing(None)
+        );
+    }
+
+    #[test]
+    fn aged_fallback_requires_uninterrupted_coverage_for_the_current_enrollment() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let root = PathBuf::from("/example");
+        let git = root.join(".git");
+        let status = fixture("main");
+        let before = Instant::now();
+        state.ensure_watch(&git, &root, before, &git);
+        let enrollment = Arc::downgrade(&state.watches[&root].coverage);
+        let _metadata = Lease::start(&enrollment, Side::Metadata).unwrap();
+        let reply = |state: &mut State, start| {
+            state.prompt_reply_at(&root, &git, ("main", false), TTL, start + MAX_STALE_AGE)
+        };
+        let install = |state: &mut State, start| {
+            assert!(state.install_at(
+                &root,
+                &git,
+                status.clone(),
+                start,
+                MetadataStamp::default(),
+                start
+            ));
+        };
+        install(&mut state, before);
+        assert_eq!(reply(&mut state, before).0, Response::Refreshing(None));
+        let tree = Lease::start(&enrollment, Side::Worktree).unwrap();
+        assert_eq!(reply(&mut state, before).0, Response::Refreshing(None));
+        let scan = Instant::now();
+        install(&mut state, scan);
+        let (response, waiting) = reply(&mut state, scan);
+        assert_eq!(response, Response::Recent(status.clone()));
+        let waiting = waiting.unwrap();
+        assert!(waiting.upgrade().is_some());
+        drop(tree);
+        assert!(waiting.upgrade().is_none());
+        let _again = Lease::start(&enrollment, Side::Worktree).unwrap();
+        assert_eq!(reply(&mut state, scan).0, Response::Refreshing(None));
+        let updated = Instant::now();
+        install(&mut state, updated);
+        let waiting = reply(&mut state, updated).1.unwrap();
+        state.worktree_edited(root.clone(), updated);
+        assert!(waiting.upgrade().is_none());
+        assert_eq!(reply(&mut state, updated).0, Response::Refreshing(None));
+        assert_eq!(
+            state.prompt_status_at(&root, &git, ("main", false), TTL, updated + TTL),
+            Response::Recent(status.clone())
+        );
+        state.evict_lru();
+        let after = Instant::now();
+        install(&mut state, after);
+        assert!(Lease::start(&enrollment, Side::Worktree).is_none());
+        assert_eq!(reply(&mut state, after).0, Response::Refreshing(None));
     }
 
     #[test]

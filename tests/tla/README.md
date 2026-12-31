@@ -684,6 +684,18 @@ replacements have restored the original pathname. Replacing the watch
 also discards the cached snapshot. Disabling `DropSnapshot` retains counts
 that could be served as a fallback when the original pathname returns.
 
+`AgedFallbackSafe` checks the additional eligibility rule for snapshots at
+least 30 seconds old. `Grant` models a successful local registration by
+one of the two native workers. Disabling `MatchEnrollment` lets a delayed
+grant apply to a replacement. Disabling `RequirePriorCoverage` lets a scan
+that began before registration qualify. Disabling `RevokeWait` leaves a
+listener holding counts across a coverage gap. The model assumes that
+watch losses reach the worker. It cannot prove that the kernel delivers
+every event. Rust tests exercise real registrations, partial directory
+and ignore-file plans, and worker teardown. Kani checks the strict time
+comparisons, invalidation barriers and the fallback decision. The
+`GitCache` age bound describes the ordinary, uncovered case.
+
 `LiveCache.tla` also covers replacement of a live worktree's watch set.
 An edit between dropping the old watch and installing the replacement
 cannot queue a callback. TLC checks that the replacement is installed and

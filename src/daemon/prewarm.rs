@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, params};
 
 use super::state::WarmRepo;
+use super::watch_limits::local_filesystem;
 
 const DAY_MS: i64 = 86_400_000;
 pub(super) const MAX_REPOS: usize = 8;
@@ -67,41 +68,6 @@ fn discover(cwd: &Path) -> Option<WarmRepo> {
         git_dir: repo.path().to_owned(),
         common_dir: repo.commondir().to_owned(),
     })
-}
-
-/// Only speculate on known local filesystems. Network and unknown mounts
-/// can still be queried normally by an interactive prompt.
-fn local_filesystem(path: &Path) -> bool {
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: path is NUL-terminated and stat points to writable storage.
-    if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: a successful statfs initialized the structure.
-    let stat = unsafe { stat.assume_init() };
-    #[cfg(target_os = "macos")]
-    {
-        stat.f_flags & u32::try_from(libc::MNT_LOCAL).unwrap_or_default() != 0
-    }
-    #[cfg(target_os = "linux")]
-    {
-        matches!(
-            stat.f_type,
-            libc::EXT4_SUPER_MAGIC
-                | libc::BTRFS_SUPER_MAGIC
-                | libc::XFS_SUPER_MAGIC
-                | libc::TMPFS_MAGIC
-                | libc::OVERLAYFS_SUPER_MAGIC
-        )
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = stat;
-        false
-    }
 }
 
 #[cfg(test)]

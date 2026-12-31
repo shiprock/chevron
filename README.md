@@ -315,9 +315,18 @@ Fish, older shell hooks and requests without a usable timestamp keep the
 stricter rule that a scan must start after the prompt request.
 
 After an empty Enter, a valid snapshot younger than 100 ms is fresh.
-If the scan misses its deadline, the prompt can reuse counts younger than
-30 seconds. A working-tree edit triggers a refresh but still permits this
-fallback. Changing the worktree's Git directory discards the snapshot,
+When the scan misses its deadline, the prompt can reuse counts younger
+than 30 seconds, even after a working-tree edit.
+
+At 30 seconds and beyond, counts qualify only as a fallback for an
+unchanged worktree. The daemon must have established both Git metadata
+and worktree watches on known local filesystems before the scan started.
+A partial directory plan, an unwatched external ignore file, a watch gap,
+or an observed edit disqualifies those older counts. Replacing a watch
+requires another scan before older counts qualify again. The prompt still
+requests a refresh because filesystem notifications can be delayed or lost.
+
+Changing the worktree's Git directory discards the snapshot,
 even if the original path returns. With live refresh on, the
 prompt repaints when counts arrive. Otherwise they appear on the following
 prompt. Standalone Git queries still wait for a full result.

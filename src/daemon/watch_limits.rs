@@ -2,7 +2,119 @@
 //! Each worktree backend also costs one thread and one native instance.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Instant;
+
+// The actor owns one Coverage per GitWatch. Only weak handles cross
+// worker queues. Reusing the same pathname cannot revive a retired watch.
+pub(super) type Enrollment = Weak<Mutex<Coverage>>;
+
+#[derive(Default)]
+pub(super) struct Coverage {
+    metadata: Option<Instant>,
+    worktree: Option<Instant>,
+    waiting: Option<Arc<()>>,
+}
+
+pub(super) fn covered_before<T: Copy + Ord>(
+    metadata: Option<T>,
+    worktree: Option<T>,
+    scan: T,
+) -> bool {
+    metadata.is_some_and(|at| at < scan) && worktree.is_some_and(|at| at < scan)
+}
+
+impl Coverage {
+    pub fn before(&mut self, scan: Instant) -> Option<Weak<()>> {
+        if !covered_before(self.metadata, self.worktree, scan) {
+            return None;
+        }
+        Some(Arc::downgrade(
+            self.waiting.get_or_insert_with(|| Arc::new(())),
+        ))
+    }
+
+    pub fn invalidate(&mut self) {
+        self.waiting = None;
+    }
+}
+
+// Only the worker holding the corresponding native watches can grant
+// coverage. Release the grant before removing or replacing the backend.
+pub(super) struct Lease {
+    pub enrollment: Enrollment,
+    side: Side,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Side {
+    Metadata,
+    Worktree,
+}
+
+impl Lease {
+    pub fn start(enrollment: &Enrollment, side: Side) -> Option<Self> {
+        let lease = Self {
+            enrollment: enrollment.clone(),
+            side,
+        };
+        lease.update(Some(Instant::now()))?;
+        Some(lease)
+    }
+
+    fn update(&self, since: Option<Instant>) -> Option<()> {
+        let owner = self.enrollment.upgrade()?;
+        let mut coverage = owner.lock().unwrap_or_else(PoisonError::into_inner);
+        coverage.invalidate();
+        match self.side {
+            Side::Metadata => coverage.metadata = since,
+            Side::Worktree => coverage.worktree = since,
+        }
+        Some(())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.update(None);
+    }
+}
+
+/// Only trust known local filesystems. Network and unknown mounts
+/// can still be queried normally by an interactive prompt.
+pub(super) fn local_filesystem(path: &Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated and stat points to writable storage.
+    if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: a successful statfs initialized the structure.
+    let stat = unsafe { stat.assume_init() };
+    #[cfg(target_os = "macos")]
+    {
+        stat.f_flags & u32::try_from(libc::MNT_LOCAL).unwrap_or_default() != 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            stat.f_type,
+            libc::EXT4_SUPER_MAGIC
+                | libc::BTRFS_SUPER_MAGIC
+                | libc::XFS_SUPER_MAGIC
+                | libc::TMPFS_MAGIC
+                | libc::OVERLAYFS_SUPER_MAGIC
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = stat;
+        false
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
@@ -82,41 +194,57 @@ impl Limits {
 // Linux recursive watches can grow without bound after enrollment. Watch
 // explicit directories breadth first, reserving roots before descendants.
 // Object contents do not determine which refs or index Git will report.
+pub(super) struct MetadataPlan {
+    pub paths: HashSet<PathBuf>,
+    pub complete: HashSet<PathBuf>,
+}
+
 pub(super) fn metadata_plan(
     roots: &HashSet<PathBuf>,
     limit: usize,
     recursive: bool,
-) -> HashSet<PathBuf> {
+) -> MetadataPlan {
     let mut sorted: Vec<_> = roots.iter().cloned().collect();
     sorted.sort();
     sorted.truncate(limit);
-    let mut plan: HashSet<_> = sorted.iter().cloned().collect();
-    if recursive {
-        return plan;
-    }
-    let mut pending = VecDeque::from(sorted);
-    while let Some(dir) = pending.pop_front() {
-        if plan.len() >= limit {
-            break;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if roots.contains(&dir)
-                && (entry.file_name() == "objects" || entry.file_name() == "worktrees")
-            {
+    let mut paths: HashSet<_> = sorted.iter().cloned().collect();
+    let mut complete = paths.clone();
+    if !recursive {
+        let mut pending: VecDeque<_> = sorted.iter().map(|root| (root, root.clone())).collect();
+        while let Some((root, dir)) = pending.pop_front() {
+            if paths.len() >= limit {
+                complete.remove(root);
                 continue;
             }
-            if entry.file_type().is_ok_and(|ty| ty.is_dir()) && plan.insert(entry.path()) {
-                if plan.len() == limit {
-                    return plan;
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                complete.remove(root);
+                continue;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    complete.remove(root);
+                    continue;
+                };
+                if root == &dir
+                    && (entry.file_name() == "objects" || entry.file_name() == "worktrees")
+                {
+                    continue;
                 }
-                pending.push_back(entry.path());
+                let Ok(kind) = entry.file_type() else {
+                    complete.remove(root);
+                    continue;
+                };
+                if kind.is_dir() && paths.insert(entry.path()) {
+                    pending.push_back((root, entry.path()));
+                    if paths.len() == limit {
+                        complete.remove(root);
+                        break;
+                    }
+                }
             }
         }
     }
-    plan
+    MetadataPlan { paths, complete }
 }
 
 #[cfg(test)]
@@ -146,11 +274,14 @@ mod tests {
         }
         std::os::unix::fs::symlink(&b, a.join("link")).unwrap();
         let roots = HashSet::from([a.clone(), b]);
-        assert_eq!(metadata_plan(&roots, 2, false), roots);
-        assert_eq!(metadata_plan(&roots, 10, true), roots);
+        assert_eq!(metadata_plan(&roots, 2, false).paths, roots);
+        assert_eq!(metadata_plan(&roots, 10, true).paths, roots);
         let limited = metadata_plan(&roots, 3, false);
-        assert_eq!(limited.len(), 3);
-        assert!(limited.contains(&a.join("refs")));
-        assert_eq!(metadata_plan(&roots, 10, false).len(), 4);
+        assert_eq!(limited.paths.len(), 3);
+        assert!(limited.paths.contains(&a.join("refs")));
+        assert!(!limited.complete.contains(&a));
+        let full = metadata_plan(&roots, 10, false);
+        assert_eq!(full.paths.len(), 4);
+        assert_eq!(full.complete, roots);
     }
 }
