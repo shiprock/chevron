@@ -1,9 +1,9 @@
 # chevrond wire protocol
 
-**Implementation on master.** Chevron 0.11.0 speaks [V1](../src/daemon/proto.rs).
-Current clients use [V2 JSON Lines](../src/daemon/proto/v2.rs) for all
+**Chevron 0.12.0** uses [V2 JSON Lines](../src/daemon/proto/v2.rs) for all
 daemon requests and subscription traffic. Normal work requires matching
-release and schema versions. V1 is limited to diagnostics and shutdown.
+release and schema versions. [V1](../src/daemon/proto.rs), used by 0.11.0,
+is limited to diagnostics and shutdown.
 The shell helper's stdout and [history spool](../src/daemon/spool.rs)
 retain their existing formats. Sequenced live updates, stronger freshness
 guarantees and probe caching remain proposals under `beads_plx-rzh`.
@@ -118,7 +118,7 @@ directions alternate unless specified.
 
 ```text
 HELLO 2
-{"op":"HELLO","request_id":"01HW4ZAA000000000000000001","proto":2,"binary":"0.11.0","build":"example","schema":"2","instance":"01HW4ZAA000000000000000000","caps":["history","subscribe","shutdown"]}
+{"op":"HELLO","request_id":"01HW4ZAA000000000000000001","proto":2,"binary":"0.12.0","build":"example","schema":"2","instance":"01HW4ZAA000000000000000000","caps":["history","subscribe","shutdown"]}
 ```
 
 The response above is illustrative. The daemon chooses exactly the requested
@@ -222,9 +222,9 @@ a foreground request after a command can return the branch while a scan
 continues. A later redraw can obtain counts.
 
 ```text
-{"op":"PROMPT","client":{"binary":"0.11.0","schema":"2"},"path":"/src/app","wait_ms":100,"after_cmd":true}
+{"op":"PROMPT","client":{"binary":"0.12.0","schema":"2"},"path":"/src/app","wait_ms":100,"after_cmd":true}
 {"op":"GIT","request_id":"01HW4ZAA000000000000000002","state":"branch","repo_name":"app","branch":"main","detached":false}
-{"op":"PROMPT","client":{"binary":"0.11.0","schema":"2"},"path":"/src/app","wait_ms":0,"after_cmd":false}
+{"op":"PROMPT","client":{"binary":"0.12.0","schema":"2"},"path":"/src/app","wait_ms":0,"after_cmd":false}
 {"op":"GIT","request_id":"01HW4ZAA000000000000000003","state":"fresh","repo_name":"app","branch":"main","detached":false,"staged":0,"modified":1,"untracked":0,"conflicted":0,"ahead":0,"behind":0,"stashed":0}
 ```
 
@@ -242,7 +242,7 @@ The scan must still pass invalidation and Git metadata checks. With no
 usable timestamp the barrier stays at request processing time. Older
 daemons ignore the field.
 
-Standalone `{"op":"STATUS","client":{"binary":"0.11.0","schema":"2"},"path":"/src/app"}` may compute on a miss within its own
+Standalone `{"op":"STATUS","client":{"binary":"0.12.0","schema":"2"},"path":"/src/app"}` may compute on a miss within its own
 deadline. It can also return `branch` when no stable snapshot is available. Never
 fall through to standalone computation on a v2 prompt timeout.
 
@@ -295,7 +295,7 @@ directory and its ancestors. Omit both for all events. The optional
 `watch_cwd` registers the shell directory independently of those filters.
 
 ```text
-{"op":"SUBSCRIBE","client":{"binary":"0.11.0","schema":"2"},"shell_cwd":"/src/app/sub","watch_cwd":"/src/app/sub"}
+{"op":"SUBSCRIBE","client":{"binary":"0.12.0","schema":"2"},"shell_cwd":"/src/app/sub","watch_cwd":"/src/app/sub"}
 {"op":"SUBSCRIBED","request_id":"01HW4ZAA000000000000000004"}
 {"op":"EVENT","type":"git","cwd":"/src/app"}
 {"op":"PING","timestamp_ms":1760000000000}
@@ -319,7 +319,7 @@ worktrees. A directory change replaces the subscription. The following
 example shows a request, registration reply and three daemon frames.
 
 ```text
-{"op":"SUBSCRIBE","client":{"binary":"0.11.0","schema":"2"},"path":"/src/app/sub","scope":"cwd"}
+{"op":"SUBSCRIBE","client":{"binary":"0.12.0","schema":"2"},"path":"/src/app/sub","scope":"cwd"}
 {"op":"SUBSCRIBED","request_id":"01HW4ZAA000000000000000004","seq":0}
 {"op":"EVENT","seq":1,"type":"git","path":"/src/app","rev":"r7:13"}
 {"op":"EVENT","seq":2,"type":"resync","reason":"overflow"}
@@ -365,9 +365,9 @@ receives a fresh request ID. Optional `output_bytes` (nonnegative i64) and
 `output_truncated` (boolean) carry capture metadata. Exit status is i32.
 
 ```text
-{"op":"CMD_START","client":{"binary":"0.11.0","schema":"2"},"id":"cmd1","session":"s1","host":"example","cwd":"/src/app","started_at":10,"cmd":"git status"}
+{"op":"CMD_START","client":{"binary":"0.12.0","schema":"2"},"id":"cmd1","session":"s1","host":"example","cwd":"/src/app","started_at":10,"cmd":"git status"}
 {"op":"ACK","request_id":"01HW4ZAA000000000000000005","id":"cmd1"}
-{"op":"CMD_END","client":{"binary":"0.11.0","schema":"2"},"id":"cmd1","finished_at":20,"duration_ms":10,"exit":0}
+{"op":"CMD_END","client":{"binary":"0.12.0","schema":"2"},"id":"cmd1","finished_at":20,"duration_ms":10,"exit":0}
 {"op":"ACK","request_id":"01HW4ZAA000000000000000006","id":"cmd1"}
 ```
 

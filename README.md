@@ -8,6 +8,10 @@ Fast, powerline-styled terminal segments written in Rust (formerly published as 
 before replacing the binary. They cover stopping the old daemon, migrating
 history and removing the retired Zsh instant-prompt block.
 
+**Upgrading to 0.12?** [Restart the daemon and open new shells](docs/releases/v0.12.0.md#upgrading-from-011).
+Git requests, history events and live subscriptions require a matching CLI
+and daemon release.
+
 **Upgrading an existing shell setup?** Remove `CHEVRON_ASYNC`,
 `CHEVRON_CACHE_FILE` and `[shell].async_render`. These settings are ignored.
 Keep `eval "$(chevron init zsh)"` in Zsh and remove any pasted block marked
@@ -196,7 +200,6 @@ default build. Set `[shell] live = true` in your Chevron config or export
 Subscriptions follow directory changes (including symlinked paths).
 `chevron subscribe --cwd PATH` retains exact-directory matching for CLI consumers;
 `--shell-cwd PATH` selects events from that physical directory or its ancestors.
-Older daemons fall back to shell-side filtering until restarted.
 
 Shells in different subdirectories of the same Git worktree share a status
 cache and scan history. Other repos and linked worktrees get separate
