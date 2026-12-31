@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::listener::{handle_prompt_status, handle_status, warm_worktree};
+use crate::daemon::listener::{handle_prompt_status, handle_status};
 
 const TEST_WAIT: Duration = Duration::from_secs(5);
 
@@ -51,6 +51,31 @@ impl Workers {
         Self { tx, paused, actor }
     }
 
+    // These tests need a submitted request. Daemon startup's best-effort
+    // warmup can exhaust the 10 ms discovery budget before sending one.
+    fn warm(&self, workdir: &Path) {
+        let repo = git2::Repository::open(workdir).unwrap();
+        let branch = RepoStatus::branch_only(&repo);
+        let (reply, response) = mpsc::channel();
+        self.tx
+            .send(StateMsg::GetPromptStatus {
+                workdir: workdir.to_owned(),
+                git_dir: repo.path().to_owned(),
+                branch: branch.branch,
+                detached: branch.detached,
+                stamp: MetadataStamp::of(&repo),
+                command_end_us: None,
+                reply,
+                snapshot_ready: mpsc::channel().0,
+                deadline: Instant::now(),
+                tx: self.tx.clone(),
+            })
+            .unwrap();
+        let (_, wait) = response.recv_timeout(TEST_WAIT).unwrap();
+        assert!(wait.is_none(), "unexpected scan waiter for {workdir:?}");
+    }
+
+    #[track_caller]
     fn next_paused(&self) -> PausedScan {
         self.paused
             .recv_timeout(TEST_WAIT)
@@ -95,7 +120,7 @@ fn actor_shutdown_does_not_wait_for_a_pending_refresh() {
     let tmp = tempfile::tempdir().unwrap();
     let (root, _repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
     let workers = Workers::start(HashSet::from([root.clone()]));
-    warm_worktree(&root, &workers.tx);
+    workers.warm(&root);
     let scan = workers.next_paused();
     std::thread::scope(|scope| {
         let (done, wait) = mpsc::channel();
@@ -237,7 +262,7 @@ fn command_during_an_older_scan_still_warms_the_next_prompt() {
     let tmp = tempfile::tempdir().unwrap();
     let (root, repo) = repo_at(&tmp.path().canonicalize().unwrap(), "work");
     let workers = Workers::start(HashSet::from([root.clone()]));
-    warm_worktree(&root, &workers.tx);
+    workers.warm(&root);
     let old = workers.next_paused();
     std::fs::write(root.join("new"), "edit").unwrap();
     assert!(matches!(
@@ -463,6 +488,56 @@ fn linked_excludes_invalidate_with_or_without_a_watcher() {
 }
 
 #[test]
+fn cold_prompts_progress_while_metadata_registration_is_stalled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (first, repo) = repo_at(&root, "first");
+    let (second, other) = repo_at(&root, "second");
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = make_watcher(&tx).unwrap();
+    let installed = Arc::clone(&watcher.installed);
+    // Hold the first wake. The second request must still reach a scanner
+    // with the registration queue full.
+    let (wake, pending) = mpsc::sync_channel(1);
+    let resume = std::mem::replace(&mut watcher.wake, wake);
+    let state = State::new(Some(watcher), open_memory_db().unwrap());
+    let actor = spawn_actor(tx.clone(), move || {
+        run_inner(rx, Duration::from_mins(1), state);
+    })
+    .unwrap();
+    // Disconnect before joining the actor if a blocking send regresses.
+    let queued = pending;
+    let check = |path: &Path, untracked| {
+        let reply = handle_prompt_status(path, &tx, Duration::from_secs(1), false);
+        assert!(
+            matches!(&reply, Response::Status(Some(s)) if s.untracked == untracked),
+            "{path:?}: {reply:?}"
+        );
+    };
+    check(&first, 0);
+    std::fs::write(second.join("a"), "new").unwrap();
+    check(&second, 1);
+    assert!(installed.read().unwrap().is_empty());
+
+    // Registration must also invalidate a snapshot that missed an edit
+    // during the gap, even though the snapshot is still inside its TTL.
+    std::fs::write(first.join("b"), "new").unwrap();
+    queued.try_recv().unwrap();
+    resume.send(()).unwrap();
+    let roots = HashSet::from([repo.path().to_owned(), other.path().to_owned()]);
+    let deadline = Instant::now() + TEST_WAIT;
+    while *installed.read().unwrap() != roots {
+        assert!(
+            Instant::now() < deadline,
+            "metadata watches never installed"
+        );
+        std::thread::yield_now();
+    }
+    check(&first, 1);
+    actor.join().unwrap();
+}
+
+#[test]
 fn one_stalled_worker_leaves_capacity_for_a_quiet_repo() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -470,14 +545,14 @@ fn one_stalled_worker_leaves_capacity_for_a_quiet_repo() {
     let (noisy, _) = repo_at(&root, "noisy");
     let (quiet, _) = repo_at(&root, "quiet");
     let workers = Workers::start(HashSet::from([slow.clone()]));
-    warm_worktree(&slow, &workers.tx);
+    workers.warm(&slow);
     let stalled = workers.next_paused();
     assert_eq!(stalled.workdir, slow);
 
     // Place a burst of duplicate requests into the real state actor while
     // one worker remains blocked. A second repo must still get a scan.
     for _ in 0..64 {
-        warm_worktree(&noisy, &workers.tx);
+        workers.warm(&noisy);
     }
     let reply = handle_prompt_status(&quiet, &workers.tx, TEST_WAIT, false);
     assert!(matches!(reply, Response::Status(Some(status)) if status.repo_name == "quiet"));
@@ -540,9 +615,16 @@ fn saturated_workers_fall_back_then_resume_fifo_without_overwriting_newer_status
         .collect();
     let workers = Workers::start(pause_worktrees);
     for (workdir, _) in &blockers {
-        warm_worktree(workdir, &workers.tx);
+        workers.warm(workdir);
     }
     let mut stalled: Vec<_> = (0..MAX_REFRESHES).map(|_| workers.next_paused()).collect();
+    assert_eq!(
+        stalled
+            .iter()
+            .map(|scan| &scan.workdir)
+            .collect::<HashSet<_>>(),
+        blockers.iter().map(|(path, _)| path).collect()
+    );
     let (reply, answers) = mpsc::channel();
     let prompt_dir = quiet.clone();
     let prompt_tx = workers.tx.clone();
@@ -570,7 +652,7 @@ fn saturated_workers_fall_back_then_resume_fifo_without_overwriting_newer_status
         assert_eq!(workers.cached(&quiet, quiet_repo.path()), None);
     }
     caller.join().unwrap();
-    warm_worktree(&trailing, &workers.tx);
+    workers.warm(&trailing);
     assert!(
         workers.paused.try_recv().is_err(),
         "started work with no free slot"
@@ -623,7 +705,7 @@ fn shutdown_reaps_a_blocked_scanner_before_returning() {
             git_scan::supervise(command, budget, cancel)
         })),
     );
-    warm_worktree(&root, &workers.tx);
+    workers.warm(&root);
     let deadline = Instant::now() + TEST_WAIT;
     let pid = loop {
         if let Some(pid) = std::fs::read_to_string(root.join("scanner.pid"))
@@ -689,7 +771,7 @@ fn timed_out_processes_are_reaped_and_queued_scan_recovers_without_restart() {
         })),
     );
     for blocked in &blockers {
-        warm_worktree(blocked, &workers.tx);
+        workers.warm(blocked);
     }
     let started = Instant::now() + TEST_WAIT;
     for blocked in &blockers {

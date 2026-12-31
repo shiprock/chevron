@@ -1943,6 +1943,8 @@ fn serve_in(dir: &std::path::Path) -> KillOnDrop {
         std::process::Command::cargo_bin("chevron")
             .unwrap()
             .args(["daemon", "serve"])
+            .env_remove("CHEVRON_LOG_DIR")
+            .env_remove("CHEVRON_STATE_DIR")
             .env("CHEVRON_SOCKET_DIR", dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1958,19 +1960,75 @@ fn pidfile(dir: &std::path::Path) -> Option<String> {
         .map(|p| p.trim().to_string())
 }
 
-/// What macOS does to the default runtime directory: it deletes regular
-/// files in /tmp that sat untouched for three days — the lock file was
-/// never touched after creation. Then put a second daemon on the path,
-/// as the next prompt used to. Returns the successor and its pid.
+/// Hold a subscription on the original socket before replacing its path.
+fn attached_subscriber(daemon: &DaemonGuard) -> std::io::BufReader<std::os::unix::net::UnixStream> {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let socket = UnixStream::connect(daemon.socket_dir().join("chevrond.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(socket);
+    reader.get_mut().write_all(b"HELLO 1\nSUBSCRIBE\n").unwrap();
+    assert_eq!(read_socket_line(&mut reader), "HELLO 1\n");
+    assert_eq!(read_socket_line(&mut reader), "ACK\n");
+    reader
+}
+
+/// Model a cleaner unlinking the lock and a successor winning the race
+/// with the watchdog. The opposite ordering has its own relock test.
 fn displace(daemon: &DaemonGuard) -> (KillOnDrop, String) {
+    struct Resume(libc::pid_t);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            // SAFETY: the guard owns the unreaped child throughout displacement.
+            unsafe { libc::kill(self.0, libc::SIGCONT) };
+        }
+    }
+
     let dir = daemon.socket_dir();
-    let first = pidfile(dir).unwrap();
-    std::fs::remove_file(dir.join("chevrond.lock")).unwrap();
-    let successor = serve_in(dir);
-    wait_until("the second daemon to take the path over", 5, || {
-        pidfile(dir).is_some_and(|p| p != first)
+    let child = daemon.child.as_ref().unwrap();
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    assert_eq!(pidfile(dir), Some(pid.to_string()));
+    // Never suspend the daemon inside the ownership critical section.
+    let ownership = std::fs::File::open(dir.join("runtime-ownership.lock")).unwrap();
+    wait_until(
+        "exclusive access to daemon ownership",
+        5,
+        || match ownership.try_lock() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(e) => panic!("cannot lock daemon ownership: {e}"),
+        },
+    );
+    // SAFETY: pid belongs to the live test child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let _resume = Resume(pid);
+    wait_until("the original daemon to stop", 5, || {
+        // SAFETY: waitid fills info for this child. WNOWAIT leaves reaping
+        // to DaemonGuard even if the daemon unexpectedly exited.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT;
+            assert_eq!(
+                libc::waitid(libc::P_PID, child.id(), &raw mut info, flags),
+                0
+            );
+            info.si_pid() == pid
+        }
     });
-    let second = pidfile(dir).unwrap();
+    drop(ownership);
+    std::fs::remove_file(dir.join("chevrond.lock")).unwrap();
+    let mut successor = serve_in(dir);
+    let second = successor.0.id().to_string();
+    wait_until("the second daemon to take the path over", 5, || {
+        if let Some(status) = successor.0.try_wait().unwrap() {
+            let stderr = std::io::read_to_string(successor.0.stderr.take().unwrap()).unwrap();
+            panic!("successor exited before takeover ({status}): {stderr}");
+        }
+        pidfile(dir).as_ref() == Some(&second)
+    });
     (successor, second)
 }
 
@@ -2047,15 +2105,7 @@ fn displaced_daemon_steps_down_by_itself() {
     // The timeout only sets the watchdog's pace (a quarter of it); the
     // subscriber keeps idle retirement out of the picture.
     let mut daemon = DaemonGuard::start_with_env(&[("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "2000")]);
-    let _sub = KillOnDrop(
-        daemon
-            .cmd()
-            .arg("subscribe")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let _sub = attached_subscriber(&daemon);
     let (_successor, second) = displace(&daemon);
 
     let child = daemon.child.as_mut().unwrap();
@@ -2071,15 +2121,7 @@ fn displaced_daemon_steps_down_by_itself() {
 #[test]
 fn daemon_locks_the_path_again_after_its_lock_file_was_deleted() {
     let daemon = DaemonGuard::start_with_env(&[("CHEVRON_DAEMON_IDLE_TIMEOUT_MS", "2000")]);
-    let _sub = KillOnDrop(
-        daemon
-            .cmd()
-            .arg("subscribe")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let _sub = attached_subscriber(&daemon);
     let dir = daemon.socket_dir();
     let first = pidfile(dir).unwrap();
     let lock = dir.join("chevrond.lock");
