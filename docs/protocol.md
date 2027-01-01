@@ -213,8 +213,9 @@ prints the numeric fields without the protocol envelope.
 `worktree_watch_capacity` is the worktree watcher pool limit. Among cached
 entries, `covered_worktrees` counts those with both native watch grants.
 `missing_ignore_parents` counts those whose watch registration found the
-Git excludes file's parent directory missing. Reading stats does no filesystem
-probe and leaves cache recency unchanged.
+Git excludes file's parent directory missing. These counts can overlap
+when a watch on an existing ancestor covers directory creation. Reading
+stats does no filesystem probe and leaves cache recency unchanged.
 
 The remaining counters reset on daemon startup. Each prompt lookup with a
 matching, uninvalidated snapshot at least 30 seconds old increments one of

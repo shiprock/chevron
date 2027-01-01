@@ -2,6 +2,7 @@
 //! and watch reconfiguration run outside the prompt cache actor.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -84,12 +85,53 @@ impl WatchWake {
     }
 }
 
+// Watch the directory containing the file, or the first missing component.
+// Identity matters when an atomic replacement keeps the same spelling.
+#[derive(Clone, PartialEq, Eq)]
+struct IgnoreWatch {
+    target: PathBuf,
+    directory: (u64, u64),
+    missing_parent: bool,
+}
+
+impl IgnoreWatch {
+    fn resolve(repo: &git2::Repository) -> Option<Self> {
+        let file = excludes_file(repo)?;
+        let mut target = file.as_path();
+        loop {
+            let parent = target.parent()?;
+            match parent.canonicalize() {
+                Ok(dir) => {
+                    let meta = dir.metadata().ok()?;
+                    return meta.is_dir().then_some(Self {
+                        target: dir.join(target.file_name()?),
+                        directory: (meta.dev(), meta.ino()),
+                        missing_parent: target != file,
+                    });
+                }
+                // A dangling symlink is present. Watching its name would
+                // miss creation of its destination elsewhere.
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && parent.file_name().is_some()
+                        && parent
+                            .symlink_metadata()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    target = parent;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
 struct ActiveWatch {
     lease: Option<Lease>,
     excludes_watched: bool,
     _watcher: RecommendedWatcher,
     dirs: HashSet<PathBuf>,
-    excludes: Option<PathBuf>,
+    excludes: Option<IgnoreWatch>,
     pending: Arc<PendingPaths>,
 }
 
@@ -327,19 +369,7 @@ fn configure(root: &Path, tree: &mut Worktree, events: &Arc<WatchWake>) {
     let listed = list_dirs(root, tree);
     let complete = listed.is_some();
     let dirs = listed.unwrap_or_else(|| HashSet::from([root.to_owned()]));
-    // Keep the filename intact across atomic replacements. Filesystem
-    // notifications use the physical spelling of the parent directory.
-    let mut missing_parent = false;
-    let excludes = excludes_file(&tree.repo).and_then(|path| {
-        let parent = path
-            .parent()?
-            .canonicalize()
-            .inspect_err(|err| {
-                missing_parent = err.kind() == std::io::ErrorKind::NotFound;
-            })
-            .ok()?;
-        Some(parent.join(path.file_name()?))
-    });
+    let excludes = IgnoreWatch::resolve(&tree.repo);
     if tree
         .watch
         .as_ref()
@@ -349,18 +379,18 @@ fn configure(root: &Path, tree: &mut Worktree, events: &Arc<WatchWake>) {
         return;
     }
     let Some(watch) = &mut tree.watch else { return };
-    if missing_parent {
-        watch.lease = Lease::start(&tree.enrollment, Side::MissingIgnoreParent);
-    } else if complete
+    let Some(rules) = &watch.excludes else { return };
+    let covered = complete
         && watch.dirs == dirs
         && watch.excludes_watched
-        && let Some(file) = &watch.excludes
-        && !file.is_symlink()
-        && file.parent().is_some_and(local_filesystem)
+        && !rules.target.is_symlink()
+        && rules.target.parent().is_some_and(local_filesystem)
         && local_filesystem(root)
         && local_filesystem(tree.repo.path())
-        && local_filesystem(tree.repo.commondir())
-    {
+        && local_filesystem(tree.repo.commondir());
+    if rules.missing_parent {
+        watch.lease = Lease::start(&tree.enrollment, Side::MissingIgnoreParent { covered });
+    } else if covered {
         watch.lease = Lease::start(&tree.enrollment, Side::Worktree);
     }
 }
@@ -382,7 +412,7 @@ fn replace_watch(
     tree: &mut Worktree,
     dirs: &HashSet<PathBuf>,
     complete: bool,
-    excludes: Option<PathBuf>,
+    excludes: Option<IgnoreWatch>,
     events: &Arc<WatchWake>,
 ) -> bool {
     // Drop the previous set before starting another so reconfiguration
@@ -401,9 +431,9 @@ fn replace_watch(
     // watch raises no event, so compare again now that the watch is running.
     // Queue the repair instead of looping so that constant directory churn in
     // one worktree cannot hold up the others.
-    if !tree.recursive
-        && list_dirs(root, tree).as_ref() != complete.then_some(dirs)
-        && let Some(watch) = &tree.watch
+    let stale = !tree.recursive && list_dirs(root, tree).as_ref() != complete.then_some(dirs);
+    if let Some(watch) = &tree.watch
+        && (stale || watch.excludes != IgnoreWatch::resolve(&tree.repo))
     {
         let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
         events.record(&watch.pending, rescan);
@@ -416,18 +446,35 @@ fn open_watch(
     root: &Path,
     tree: &Worktree,
     dirs: HashSet<PathBuf>,
-    excludes: Option<PathBuf>,
+    excludes: Option<IgnoreWatch>,
     events: &Arc<WatchWake>,
 ) -> Option<ActiveWatch> {
     let pending = Arc::new(PendingPaths::default());
     let incoming = pending.clone();
     let events = events.clone();
     let git = root.join(".git");
+    let workdir = root.to_owned();
+    let target = excludes.as_ref().map(|rules| rules.target.clone());
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
         let mut event =
             event.unwrap_or_else(|_| Event::new(EventKind::Other).set_flag(Flag::Rescan));
-        // Keep recursive metadata noise out of the bounded worktree batch.
-        event.paths.retain(|path| !path.starts_with(&git));
+        // A renamed or removed watch root needs a new backend, even
+        // when the directory is immediately restored at the same path.
+        if let Some(parent) = target.as_deref().and_then(Path::parent)
+            && matches!(
+                event.kind,
+                EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+            )
+            && event.paths.iter().any(|path| path == parent)
+        {
+            event = event.set_flag(Flag::Rescan);
+        }
+        // Ignore unrelated siblings in a potentially busy ancestor such
+        // as HOME before they can overflow the bounded worktree batch.
+        event.paths.retain(|path| {
+            (path.starts_with(&workdir) && !path.starts_with(&git))
+                || target.as_ref().is_some_and(|name| path.starts_with(name))
+        });
         events.record(&incoming, event);
     })
     .ok()?;
@@ -445,8 +492,8 @@ fn open_watch(
     // Watch the parent so renaming a replacement into place keeps working.
     // Failure to watch external rules must not drop the worktree watches.
     let excludes_watched = excludes
-        .as_deref()
-        .and_then(Path::parent)
+        .as_ref()
+        .and_then(|rules| rules.target.parent())
         .is_some_and(|parent| {
             dirs.contains(parent)
                 || (tree.recursive && parent.starts_with(root))
@@ -472,7 +519,11 @@ fn classify(root: &Path, tree: &Worktree, watch: &ActiveWatch, paths: &[PathBuf]
     // Cache only for this batch so changed ignore rules cannot hide later edits.
     let mut ignored = HashSet::new();
     for path in paths {
-        if watch.excludes.as_ref() == Some(path) {
+        if watch
+            .excludes
+            .as_ref()
+            .is_some_and(|rules| path.starts_with(&rules.target))
+        {
             return (true, true);
         }
         let Ok(relative) = path.strip_prefix(root) else {
@@ -634,6 +685,108 @@ mod tests {
     }
 
     #[test]
+    fn ancestor_coverage_requires_a_slot_and_expires_on_replacement_or_loss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("tree");
+        let anchor = base.join("config");
+        std::fs::create_dir(&anchor).unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", "../config/git/ignore")
+            .unwrap();
+        let events = WatchWake::new(mpsc::channel().0);
+        let owner = Arc::default();
+        let mut tree = Worktree {
+            enrollment: Arc::downgrade(&owner),
+            repo,
+            recursive: false,
+            limit: 1,
+            watch: None,
+        };
+        let _metadata = Lease::start(&tree.enrollment, Side::Metadata).unwrap();
+        configure(&root, &mut tree, &events);
+        assert!(owner.lock().unwrap().missing_ignore_parent);
+        assert!(!owner.lock().unwrap().complete());
+
+        tree.watch = None;
+        tree.limit = 2;
+        configure(&root, &mut tree, &events);
+        let started = std::time::Instant::now();
+        let waiting = owner.lock().unwrap().before(started).unwrap();
+        assert!(owner.lock().unwrap().missing_ignore_parent);
+        let old = tree.watch.as_ref().unwrap().pending.clone();
+        std::fs::rename(&anchor, base.join("old")).unwrap();
+        std::fs::create_dir(&anchor).unwrap();
+        configure(&root, &mut tree, &events);
+        let current = tree.watch.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&old, &current.pending));
+        assert!(waiting.upgrade().is_none());
+        assert!(owner.lock().unwrap().before(started).is_none());
+
+        let scan = std::time::Instant::now();
+        let waiting = owner.lock().unwrap().before(scan).unwrap();
+        events.record(
+            &current.pending,
+            Event::new(EventKind::Other).set_flag(Flag::Rescan),
+        );
+        let mut trees = BTreeMap::from([(root.clone(), tree)]);
+        let mut edits = Vec::new();
+        events.drain(&mut trees, |path| edits.push(path.to_owned()));
+        assert_eq!(edits, [root]);
+        assert!(waiting.upgrade().is_none());
+        assert!(owner.lock().unwrap().before(scan).is_none());
+        assert!(owner.lock().unwrap().complete());
+        drop(trees);
+        assert!(!owner.lock().unwrap().complete());
+        assert!(!owner.lock().unwrap().missing_ignore_parent);
+    }
+
+    #[test]
+    fn ignore_directory_created_during_registration_requires_a_new_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("tree");
+        let repo = git2::Repository::init(&root).unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", "../config/git/ignore")
+            .unwrap();
+        let events = WatchWake::new(mpsc::channel().0);
+        let owner = Arc::default();
+        let mut tree = Worktree {
+            enrollment: Arc::downgrade(&owner),
+            repo,
+            recursive: cfg!(target_os = "macos"),
+            limit: 2,
+            watch: None,
+        };
+        let dirs = list_dirs(&root, &mut tree).unwrap();
+        let planned = IgnoreWatch::resolve(&tree.repo).unwrap();
+        assert_eq!(planned.target, base.join("config"));
+        std::fs::create_dir_all(base.join("config/git")).unwrap();
+        assert!(!replace_watch(
+            &root,
+            &mut tree,
+            &dirs,
+            true,
+            Some(planned),
+            &events
+        ));
+        let watch = tree.watch.as_ref().unwrap();
+        assert!(watch.lease.is_none());
+        assert!(watch.pending.take().is_none());
+        configure(&root, &mut tree, &events);
+        let rules = tree.watch.as_ref().unwrap().excludes.as_ref().unwrap();
+        assert_eq!(rules.target, base.join("config/git/ignore"));
+        assert!(!rules.missing_parent);
+        std::fs::rename(base.join("config"), base.join("retired")).unwrap();
+        std::os::unix::fs::symlink("dangling", base.join("config")).unwrap();
+        assert!(IgnoreWatch::resolve(&tree.repo).is_none());
+    }
+
+    #[test]
     fn large_tree_gets_nested_coverage_when_capacity_permits() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -695,8 +848,9 @@ mod tests {
             watch: None,
         };
         let listed = list_dirs(root, &mut tree).unwrap();
+        let rules = IgnoreWatch::resolve(&tree.repo);
         change();
-        replace_watch(root, &mut tree, &listed, true, None, &events);
+        replace_watch(root, &mut tree, &listed, true, rules, &events);
 
         assert!(matches!(rx.try_recv(), Ok(Message::Changed)));
         let retired = tree.watch.as_ref().unwrap().pending.clone();

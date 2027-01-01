@@ -698,6 +698,14 @@ and ignore-file plans, and worker teardown. Kani checks the strict time
 comparisons, invalidation barriers and the fallback decision. The
 `GitCache` age bound describes the ordinary, uncovered case.
 
+`WatchReplacement` also models a missing Git ignore directory, its creation,
+and replacement at the same path. `PlanIgnore` records the directory identity
+before registration. Disabling `CheckIgnorePlan` lets a stale registration
+grant coverage. Disabling `RevokeIgnoreChange` keeps a fallback across a
+directory change. Both violate `AgedFallbackSafe`. The CLI regression checks
+that coverage follows creation and removal. The Zsh PTY regression checks
+that creating the first rules updates an idle prompt.
+
 `LiveCache.tla` also covers replacement of a live worktree's watch set.
 An edit between dropping the old watch and installing the replacement
 cannot queue a callback. TLC checks that the replacement is installed and

@@ -56,8 +56,8 @@ pub(super) struct Lease {
 pub(super) enum Side {
     Metadata,
     Worktree,
-    // This diagnosis lasts only as long as the partial registration.
-    MissingIgnoreParent,
+    // A watch on the first missing component can still cover the rules.
+    MissingIgnoreParent { covered: bool },
 }
 
 impl Lease {
@@ -77,7 +77,10 @@ impl Lease {
         match self.side {
             Side::Metadata => coverage.metadata = since,
             Side::Worktree => coverage.worktree = since,
-            Side::MissingIgnoreParent => coverage.missing_ignore_parent = since.is_some(),
+            Side::MissingIgnoreParent { covered } => {
+                coverage.missing_ignore_parent = since.is_some();
+                coverage.worktree = since.filter(|_| covered);
+            }
         }
         Some(())
     }

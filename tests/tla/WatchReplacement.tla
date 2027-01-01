@@ -1,19 +1,20 @@
 ---- MODULE WatchReplacement ----
 EXTENDS Integers
 CONSTANTS KeepDiscovery, VerifyEpoch, DropSnapshot, MatchEnrollment,
-          RequirePriorCoverage, RevokeWait
+          RequirePriorCoverage, RevokeWait, CheckIgnorePlan, RevokeIgnoreChange
 Sides == {"metadata", "worktree"}
-VARIABLES epoch, watched, scan, cached, native, grants, during, eligible,
+VARIABLES rules, planned, epoch, watched, scan, cached, native, grants, during, eligible,
           waiting, safeScan, safeCache, safeWait
 proof == <<native, grants, during, eligible, waiting, safeScan, safeCache, safeWait>>
-vars == <<epoch, watched, scan, cached, proof>>
+base == <<epoch, watched, scan, cached, proof>>
+vars == <<rules, planned, base>>
 
 NoCoverage ==
     /\ native = {} /\ grants = {}
     /\ during = FALSE /\ eligible = FALSE /\ waiting = FALSE
     /\ safeScan = FALSE /\ safeCache = FALSE /\ safeWait = FALSE
 
-Init == epoch = 0 /\ watched = 0 /\ scan = -1 /\ cached = -1 /\ NoCoverage
+Init == rules = 0 /\ planned = -1 /\ epoch = 0 /\ watched = 0 /\ scan = -1 /\ cached = -1 /\ NoCoverage
 
 DiscoverReplacement ==
     /\ epoch < 2
@@ -30,7 +31,9 @@ DiscoverReplacement ==
 \* after eviction, including when the same pathname has been reused.
 Grant(side, owner) ==
     /\ owner \in 0..epoch
-    /\ native' = IF owner = epoch THEN native \cup {side} ELSE native
+    /\ LET stable == side = "metadata" \/ planned = rules
+       IN /\ stable \/ (~CheckIgnorePlan /\ planned # -1)
+          /\ native' = IF owner = epoch /\ stable THEN native \cup {side} ELSE native
     /\ grants' = IF owner = epoch \/ ~MatchEnrollment THEN grants \cup {side} ELSE grants
     /\ UNCHANGED <<epoch, watched, scan, cached, during, eligible, waiting,
                    safeScan, safeCache, safeWait>>
@@ -68,8 +71,25 @@ Offer ==
     /\ UNCHANGED <<epoch, watched, scan, cached, native, grants, during,
                    eligible, safeScan, safeCache>>
 
-Next == DiscoverReplacement \/ Start \/ Finish \/ Offer
-        \/ \E side \in Sides : Lose(side) \/ (\E owner \in 0..epoch : Grant(side, owner))
+\* 0 watches an ancestor, 1 the newly created parent, and 2 a
+\* replacement directory with the same name but a different identity.
+PlanIgnore ==
+    /\ "worktree" \notin native
+    /\ planned' = rules
+    /\ UNCHANGED <<rules, base>>
+
+ChangeIgnore ==
+    /\ rules < 2
+    /\ rules' = rules + 1 /\ UNCHANGED planned
+    /\ IF "worktree" \notin native THEN UNCHANGED base
+       ELSE IF RevokeIgnoreChange THEN Lose("worktree")
+       ELSE /\ native' = native \ {"worktree"}
+            /\ safeScan' = FALSE /\ safeCache' = FALSE /\ safeWait' = FALSE
+            /\ UNCHANGED <<epoch, watched, scan, cached, grants, during, eligible, waiting>>
+
+Normal == DiscoverReplacement \/ Start \/ Finish \/ Offer
+          \/ \E side \in Sides : Lose(side) \/ (\E owner \in 0..epoch : Grant(side, owner))
+Next == PlanIgnore \/ ChangeIgnore \/ (Normal /\ UNCHANGED <<rules, planned>>)
 Spec == Init /\ [][Next]_vars
 WatchTracksDiscovery == watched = epoch % 2
 NoObsoleteSnapshot == cached \in {-1, epoch}

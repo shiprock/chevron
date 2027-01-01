@@ -4011,7 +4011,7 @@ fn daemon_stats_reports_only_aggregate_watch_counts() {
     assert_eq!(snapshot()["cached_worktrees"], 0);
     for (name, rules, count) in [
         ("private-covered", ".ignore", 1),
-        ("private-uncovered", "absent/ignore", 2),
+        ("private-missing", "../absent/git/ignore", 2),
     ] {
         let root = tmp.path().join(name);
         init_repo(&root);
@@ -4036,7 +4036,7 @@ fn daemon_stats_reports_only_aggregate_watch_counts() {
         5,
         || {
             let stats = snapshot();
-            stats["covered_worktrees"] == 1 && stats["missing_ignore_parents"] == 1
+            stats["covered_worktrees"] == 2 && stats["missing_ignore_parents"] == 1
         },
     );
     let stats = snapshot();
@@ -4048,9 +4048,20 @@ fn daemon_stats_reports_only_aggregate_watch_counts() {
         .args(["daemon", "stats"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Fully watched          1"))
+        .stdout(predicate::str::contains("Fully watched          2"))
         .stdout(predicate::str::contains("private-").not());
     assert_eq!(snapshot(), stats);
+    let parent = tmp.path().join("absent/git");
+    std::fs::create_dir_all(&parent).unwrap();
+    wait_until("watch to reach the new ignore directory", 5, || {
+        let stats = snapshot();
+        stats["covered_worktrees"] == 2 && stats["missing_ignore_parents"] == 0
+    });
+    std::fs::rename(&parent, tmp.path().join("retired")).unwrap();
+    wait_until("watch to return to the existing ancestor", 5, || {
+        let stats = snapshot();
+        stats["covered_worktrees"] == 2 && stats["missing_ignore_parents"] == 1
+    });
 }
 
 #[test]

@@ -66,6 +66,8 @@ WatchReplacement DropSnapshot INVARIANT NoObsoleteSnapshot
 WatchReplacement MatchEnrollment INVARIANT AgedFallbackSafe
 WatchReplacement RequirePriorCoverage INVARIANT AgedFallbackSafe
 WatchReplacement RevokeWait INVARIANT AgedFallbackSafe
+WatchReplacement CheckIgnorePlan INVARIANT AgedFallbackSafe
+WatchReplacement RevokeIgnoreChange INVARIANT AgedFallbackSafe
 StalledRefresh ShareRequests INVARIANT UniqueRefresh
 StalledRefresh HonorBudget PROPERTY CallerEventuallyGetsReply
 RefreshRecovery ReportUnwind INVARIANT NoLostPermit

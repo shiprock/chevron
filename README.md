@@ -151,9 +151,9 @@ V2 daemon that advertises `stats`. Neither starts a daemon, triggers a scan,
 or reports repository paths or command history.
 
 The first section shows current cache occupancy, watch capacity and how many
-cached worktrees have both worktree and Git metadata watches. A missing
-parent directory for Git's global ignore file can prevent full coverage
-even when watch slots are available.
+cached worktrees have both worktree and Git metadata watches. A worktree
+can be fully watched even if the directory for Git's global ignore file is
+missing. Chevron can watch for its creation from an existing ancestor.
 
 The second section counts prompt lookups since daemon startup involving
 otherwise usable snapshots at least 30 seconds old. Chevron can offer those
@@ -296,9 +296,13 @@ the daemon budgets an eighth of the per-user inotify watch limit (up to
 32,768 directories) and a quarter of the instance limit. Git metadata gets
 a separate share. Worktrees divide the remaining directory budget, skipping
 ignored directories unless they contain tracked files. A tree that exceeds
-its share falls back to its root. An external Git ignore file can use an
-extra watch on its parent. Missing watches leave the usual prompt freshness
-and fallback deadlines in force.
+its share falls back to its root. An external Git ignore file can use one
+extra watch on its parent. If the parent is missing, Chevron watches the
+nearest existing directory for the first missing path component. For example,
+when `~/.config` exists but `~/.config/git` does not, Chevron watches
+`~/.config` for `git`. Creating or replacing the directory invalidates the
+old coverage and moves the watch. If the watch cannot fit, the usual
+freshness and fallback deadlines apply.
 
 Cached counts never outlive a Git metadata change. Each prompt stats the
 Git files its counts derive from (HEAD, the index, operation markers, config,

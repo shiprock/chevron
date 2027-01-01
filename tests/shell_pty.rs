@@ -4793,10 +4793,9 @@ fn regression_live_external_ignore_and_tracked_descendant() {
     let fx = LiveFixture::spawn_mode("export CHEVRON_HISTORY=0\n", true);
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("work");
-    let rules = tmp.path().join("ignore");
+    let rules = tmp.path().join("config/git/ignore");
     std::fs::create_dir_all(dir.join("build")).unwrap();
     git_in(&dir, &["init", "-q", "-b", "base"]);
-    std::fs::write(&rules, "hidden\n").unwrap();
     git_in(
         &dir,
         &["config", "core.excludesFile", rules.to_str().unwrap()],
@@ -4818,6 +4817,16 @@ fn regression_live_external_ignore_and_tracked_descendant() {
         ],
     );
     let (term, _) = fx.peer(&dir, "cwd");
+    term.wait_for("no ignore directory yet", |s| {
+        last_nonempty(s).contains(" 1+ ")
+    });
+    term.wait_settled(state::BROADCAST_MIN_INTERVAL * 5);
+    std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
+    std::fs::write(&rules, "hidden\n").unwrap();
+    term.wait_for("first external ignore rules", |s| {
+        last_nonempty(s).contains("base") && !last_nonempty(s).contains(" 1+ ")
+    });
+    term.wait_settled(state::BROADCAST_MIN_INTERVAL * 5);
     // Verify a root edit and its reversal before testing narrower watches.
     std::fs::write(dir.join("new"), "new").unwrap();
     term.wait_for("root edit", |s| last_nonempty(s).contains(" 1+ "));
