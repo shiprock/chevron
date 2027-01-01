@@ -3,7 +3,7 @@
 **Chevron 0.12.1** uses [V2 JSON Lines](../src/daemon/proto/v2.rs) for all
 daemon requests and subscription traffic. Normal work requires matching
 release and schema versions. [V1](../src/daemon/proto.rs), used by 0.11.0,
-is limited to diagnostics and shutdown.
+is limited to version checks and shutdown.
 The shell helper's stdout and [history spool](../src/daemon/spool.rs)
 retain their existing formats. Sequenced live updates, stronger freshness
 guarantees and probe caching remain proposals under `beads_plx-rzh`.
@@ -118,7 +118,7 @@ directions alternate unless specified.
 
 ```text
 HELLO 2
-{"op":"HELLO","request_id":"01HW4ZAA000000000000000001","proto":2,"binary":"0.12.1","build":"example","schema":"2","instance":"01HW4ZAA000000000000000000","caps":["history","subscribe","shutdown"]}
+{"op":"HELLO","request_id":"01HW4ZAA000000000000000001","proto":2,"binary":"0.12.1","build":"example","schema":"2","instance":"01HW4ZAA000000000000000000","caps":["history","subscribe","stats","shutdown"]}
 ```
 
 The response above is illustrative. The daemon chooses exactly the requested
@@ -141,7 +141,7 @@ when a compatible peer becomes available. Use `chevron daemon version` or
 |---|---|---|
 | V1 | Current | Accept the V1 handshake for `VERSION`, `QUIT` and `SHUTDOWN`. Refuse work. |
 | Current | V2 | Require matching release and schema for work. Allow `VERSION`, `QUIT` and supported `SHUTDOWN` during upgrades. |
-| Current | V1 | Retry only diagnostics or explicit shutdown after the exact rejection below. |
+| Current | V1 | Retry only version checks or explicit shutdown after the exact rejection below. |
 | Any | No common version | Close and use the operation's safe fallback. |
 
 Here is the recovery handshake against 0.11.0. The daemon closes
@@ -197,6 +197,33 @@ and every subsequent request is one UTF-8 JSON object followed by LF.
 - The client recomputes its remaining budget on partial transfers. The
   server admits at most 128 connections and bounds each request read and
   reply write to five seconds. Idle subscriptions wait between frames.
+
+### Cache statistics
+
+`STATS` requires the optional `stats` capability and matching binary and
+schema versions. There is no V1 retry. The CLI's `daemon stats --json`
+prints the numeric fields without the protocol envelope.
+
+```text
+{"op":"STATS","client":{"binary":"0.12.1","schema":"2"}}
+{"op":"STATS","request_id":"01HW4ZAA000000000000000004","cached_worktrees":2,"covered_worktrees":1,"missing_ignore_parents":1,"cache_capacity":85,"worktree_watch_capacity":85,"aged_offered":1,"aged_uncovered":1,"aged_late":0,"branch_uncovered":1,"branch_late":0}
+```
+
+`cached_worktrees` counts entries against `cache_capacity`.
+`worktree_watch_capacity` is the worktree watcher pool limit. Among cached
+entries, `covered_worktrees` counts those with both native watch grants.
+`missing_ignore_parents` counts those whose watch registration found the
+Git excludes file's parent directory missing. Reading stats does no filesystem
+probe and leaves cache recency unchanged.
+
+The remaining counters reset on daemon startup. Each prompt lookup with a
+matching, uninvalidated snapshot at least 30 seconds old increments one of
+three counters. `aged_offered` counts snapshots offered as a fallback, even
+if a fresh scan wins. `aged_uncovered` counts missing grants and `aged_late`
+counts grant pairs that did not both predate the scan. `branch_uncovered`
+and `branch_late` count the subset of those misses where the listener
+selected a branch-only reply. A successful refresh or a separate invalidation
+during the wait does not count as a coverage-related branch fallback.
 
 ### Service logs
 

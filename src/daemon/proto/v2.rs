@@ -123,6 +123,7 @@ pub(crate) fn encode(value: &impl Serialize) -> Option<String> {
 #[serde(tag = "op", rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum Call {
     Version,
+    Stats,
     Status {
         #[serde(with = "path")]
         path: Vec<u8>,
@@ -267,7 +268,7 @@ pub(crate) struct Greeting {
 impl Greeting {
     pub(crate) fn new(can_shutdown: bool) -> Self {
         static INSTANCE: OnceLock<String> = OnceLock::new();
-        let mut caps = vec!["history".into(), "subscribe".into()];
+        let mut caps = vec!["history".into(), "subscribe".into(), "stats".into()];
         if can_shutdown {
             caps.push("shutdown".into());
         }
@@ -287,6 +288,7 @@ impl Greeting {
             && valid_id(&self.instance)
             && (call.recovery() || self.version.compatible())
             && match call {
+                Call::Stats => self.caps.iter().any(|s| s == "stats"),
                 Call::Shutdown => self.caps.iter().any(|s| s == "shutdown"),
                 Call::Subscribe(_) => self.caps.iter().any(|s| s == "subscribe"),
                 Call::CmdStart(_) | Call::CmdEnd(_) => self.caps.iter().any(|s| s == "history"),
@@ -309,6 +311,7 @@ pub(crate) struct Reply {
 pub(crate) enum Answer {
     Hello(Greeting),
     Version(Greeting),
+    Stats(crate::daemon::state::CacheStats),
     Git(Git),
     Subscribed,
     Ack {
@@ -593,8 +596,18 @@ mod tests {
         let mut greeting = Greeting::new(false);
         let subscribe = Call::Subscribe(SubscribeSpec::default());
         assert!(greeting.supports(&subscribe));
+        assert!(greeting.supports(&Call::Stats));
+        assert!(matches!(
+            Call::parse("{\"op\":\"STATS\"}\n"),
+            Err("incompatible")
+        ));
+        assert!(matches!(
+            Call::parse(&format!("{}\n", Call::Stats.encode().unwrap())),
+            Ok(Call::Stats)
+        ));
         assert!(!greeting.supports(&Call::Shutdown));
         greeting.caps.clear();
+        assert!(!greeting.supports(&Call::Stats));
         assert!(!greeting.supports(&subscribe));
         assert!(Answer::Subscribed.response(&Call::Shutdown).is_none());
         assert!(Answer::Ack { id: None }.response(&subscribe).is_none());

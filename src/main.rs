@@ -168,9 +168,10 @@ fn dispatch() -> i32 {
             }
             Some("stop") => return chevron::daemon::lifecycle::stop(),
             Some("status") => return chevron::daemon::lifecycle::status(),
+            Some("stats") => return chevron::daemon::client::print_stats(&args[3..]),
             Some("version") => return chevron::daemon::client::print_version(),
             _ => {
-                eprintln!("Usage: chevron daemon <serve|start|stop|status|version>");
+                eprintln!("Usage: chevron daemon <serve|start|stop|status|stats|version>");
                 return 1;
             }
         },

@@ -19,6 +19,7 @@ use super::watch_limits::{Enrollment, Lease, Limits, Side, local_filesystem};
 type CachedRoots = Vec<(PathBuf, Enrollment)>;
 
 pub(super) struct WorktreeWatches {
+    pub(super) capacity: usize,
     desired: Arc<Mutex<Option<CachedRoots>>>,
     tx: Sender<Message>,
     _worker: super::lifecycle::Worker,
@@ -114,13 +115,14 @@ impl WorktreeWatches {
         let desired = Arc::new(Mutex::new(None));
         let pending = desired.clone();
         let stop = tx.clone();
+        let limits = Limits::current();
         let worker = super::lifecycle::Worker::spawn(
             "chevrond-worktree-watches",
             move || {
                 let _ = stop.send(Message::Stop);
             },
             move || {
-                let mut pool = Pool::new(Limits::current());
+                let mut pool = Pool::new(limits);
                 while let Ok(message) = rx.recv() {
                     match message {
                         Message::Add(id, cwd) => {
@@ -175,6 +177,7 @@ impl WorktreeWatches {
         )
         .ok()?;
         Some(Self {
+            capacity: limits.instances,
             desired,
             tx,
             _worker: worker,
@@ -326,8 +329,17 @@ fn configure(root: &Path, tree: &mut Worktree, events: &Arc<WatchWake>) {
     let dirs = listed.unwrap_or_else(|| HashSet::from([root.to_owned()]));
     // Keep the filename intact across atomic replacements. Filesystem
     // notifications use the physical spelling of the parent directory.
-    let excludes = excludes_file(&tree.repo)
-        .and_then(|path| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)));
+    let mut missing_parent = false;
+    let excludes = excludes_file(&tree.repo).and_then(|path| {
+        let parent = path
+            .parent()?
+            .canonicalize()
+            .inspect_err(|err| {
+                missing_parent = err.kind() == std::io::ErrorKind::NotFound;
+            })
+            .ok()?;
+        Some(parent.join(path.file_name()?))
+    });
     if tree
         .watch
         .as_ref()
@@ -336,8 +348,10 @@ fn configure(root: &Path, tree: &mut Worktree, events: &Arc<WatchWake>) {
     {
         return;
     }
-    if complete
-        && let Some(watch) = &mut tree.watch
+    let Some(watch) = &mut tree.watch else { return };
+    if missing_parent {
+        watch.lease = Lease::start(&tree.enrollment, Side::MissingIgnoreParent);
+    } else if complete
         && watch.dirs == dirs
         && watch.excludes_watched
         && let Some(file) = &watch.excludes

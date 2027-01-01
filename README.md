@@ -143,6 +143,25 @@ follows symlinks with file/depth/size limits and never executes shell code.
 A reference in a module is reported as configuration evidence; custom loaders
 and conditional execution cannot be verified statically.
 
+### Daemon cache statistics
+
+Run `chevron daemon stats` for a summary or `chevron daemon stats --json`
+for [numeric fields](docs/protocol.md#cache-statistics). Both query a running
+V2 daemon that advertises `stats`. Neither starts a daemon, triggers a scan,
+or reports repository paths or command history.
+
+The first section shows current cache occupancy, watch capacity and how many
+cached worktrees have both worktree and Git metadata watches. A missing
+parent directory for Git's global ignore file can prevent full coverage
+even when watch slots are available.
+
+The second section counts prompt lookups since daemon startup involving
+otherwise usable snapshots at least 30 seconds old. Chevron can offer those
+counts while refreshing if both watches have been active since before the
+scan. If coverage is incomplete or began too late, the branch-only figure
+shows how often the prompt had to go without counts. A refresh that finishes
+in time avoids that outcome.
+
 ### Daemon request logs
 
 `chevron daemon version` reports the CLI's preferred protocol and the version
@@ -156,7 +175,7 @@ it reports a mismatch, run `chevron daemon stop` and then `chevron daemon start`
 using the installed CLI. Chevron never replaces the daemon automatically.
 Until the versions match, prompts can show the local branch, standalone Git
 can run inline, and history uses the existing spool when enabled. V1 remains
-available only for diagnostics and explicit shutdown.
+available only for version checks and explicit shutdown.
 
 For opt-in diagnostics set `CHEVRON_LOG_DIR` **in the daemon environment**
 to an existing absolute directory you own with mode 0700. For example, on

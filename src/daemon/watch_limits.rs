@@ -14,6 +14,7 @@ pub(super) type Enrollment = Weak<Mutex<Coverage>>;
 pub(super) struct Coverage {
     metadata: Option<Instant>,
     worktree: Option<Instant>,
+    pub missing_ignore_parent: bool,
     waiting: Option<Arc<()>>,
 }
 
@@ -26,6 +27,10 @@ pub(super) fn covered_before<T: Copy + Ord>(
 }
 
 impl Coverage {
+    pub fn complete(&self) -> bool {
+        self.metadata.is_some() && self.worktree.is_some()
+    }
+
     pub fn before(&mut self, scan: Instant) -> Option<Weak<()>> {
         if !covered_before(self.metadata, self.worktree, scan) {
             return None;
@@ -51,6 +56,8 @@ pub(super) struct Lease {
 pub(super) enum Side {
     Metadata,
     Worktree,
+    // This diagnosis lasts only as long as the partial registration.
+    MissingIgnoreParent,
 }
 
 impl Lease {
@@ -70,6 +77,7 @@ impl Lease {
         match self.side {
             Side::Metadata => coverage.metadata = since,
             Side::Worktree => coverage.worktree = since,
+            Side::MissingIgnoreParent => coverage.missing_ignore_parent = since.is_some(),
         }
         Some(())
     }

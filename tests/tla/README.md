@@ -8,12 +8,14 @@ to, and the assumptions that bound the checks.
 
 [WireProtocol.tla](WireProtocol.tla) checks a single negotiation with a
 two-tick budget and up to two V2 exchanges. Normal work requires compatible
-clients and servers. Only diagnostics and shutdown may reconnect over V1
-after an explicit version rejection. A missing capability ends negotiation. A successful
-subscription ends control traffic on that stream. The second socket shares
-the deadline. Two V2 replies
-have distinct request IDs and the corresponding service records carry the
-same IDs. The six mutations in `counterexamples.txt` remove one guard each.
+clients and servers. Only version queries and shutdown may reconnect over V1
+after an explicit version rejection. A missing capability ends negotiation.
+The stats operation requires a compatible V2 peer advertising `stats`.
+Disabling `CheckStatsCapability` admits a stats request without this grant.
+A successful subscription ends control traffic on that stream. The second
+socket shares the deadline. Two V2 replies have distinct request IDs and
+the corresponding service records carry the same IDs. The seven mutations
+in `counterexamples.txt` remove one guard each.
 
 The model represents successful logging with abstract IDs. It does not model
 ULID randomness, log delivery, socket framing or parser behavior. The

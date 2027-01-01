@@ -76,7 +76,7 @@ impl Workers {
                 tx: self.tx.clone(),
             })
             .unwrap();
-        let (status, wait) = response.recv_timeout(TEST_WAIT).unwrap();
+        let PromptReply { status, wait, .. } = response.recv_timeout(TEST_WAIT).unwrap();
         assert!(wait.is_none(), "unexpected scan waiter for {workdir:?}");
         status
     }

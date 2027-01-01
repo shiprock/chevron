@@ -17,7 +17,7 @@
 use crate::process::{Deadline, Supervisor};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -527,7 +527,36 @@ pub struct PromptWait {
     pub generation: std::sync::Weak<()>,
 }
 
+/// Aggregate counts only. No repository names or history leave the actor.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheStats {
+    pub cached_worktrees: usize,
+    pub covered_worktrees: usize,
+    pub missing_ignore_parents: usize,
+    pub cache_capacity: usize,
+    pub worktree_watch_capacity: usize,
+    pub aged_offered: u64,
+    pub aged_uncovered: u64,
+    pub aged_late: u64,
+    pub branch_uncovered: u64,
+    pub branch_late: u64,
+}
+
+#[derive(Default)]
+struct CoverageMiss {
+    lookups: u64,
+    // Only the listener knows whether a scan beat its deadline.
+    branches: Arc<AtomicU64>,
+}
+
+pub struct PromptReply {
+    pub status: Response,
+    pub wait: Option<PromptWait>,
+    pub branch_counter: Option<Arc<AtomicU64>>,
+}
+
 pub enum StateMsg {
+    Stats(Sender<CacheStats>),
     /// A single ranked startup batch. It has no place in the prompt FIFO.
     Prewarm(Vec<WarmRepo>),
     /// Look up a fresh entry. `reply` receives `Some(status)` only when the
@@ -555,7 +584,7 @@ pub enum StateMsg {
         command_end_us: Option<u64>,
         /// The answer, and until when the caller may wait on
         /// `snapshot_ready` for an eligible scan.
-        reply: Sender<(Response, Option<PromptWait>)>,
+        reply: Sender<PromptReply>,
         snapshot_ready: Sender<RepoStatus>,
         /// The latest the caller accepts an answer.
         deadline: Instant,
@@ -641,6 +670,9 @@ impl From<LifecycleEvent> for StateMsg {
 
 /// Internal state owned by the actor loop.
 struct State {
+    aged_offered: u64,
+    uncovered: CoverageMiss,
+    late: CoverageMiss,
     cache: HashMap<PathBuf, CacheEntry>,
     refreshing: HashSet<PathBuf>,
     refresh_queue: VecDeque<GitRefresh>,
@@ -714,6 +746,9 @@ impl State {
 
     fn with_scan(watcher: Option<MetadataWatches>, db: Connection, scan: GitScan) -> Self {
         Self {
+            aged_offered: 0,
+            uncovered: CoverageMiss::default(),
+            late: CoverageMiss::default(),
             cache: HashMap::new(),
             refreshing: HashSet::new(),
             refresh_queue: VecDeque::new(),
@@ -743,6 +778,29 @@ impl State {
             scan_started: HashMap::new(),
             refresh_jobs: Jobs::default(),
         }
+    }
+
+    fn stats(&self) -> CacheStats {
+        let mut stats = CacheStats {
+            cached_worktrees: self.cache.len(),
+            cache_capacity: self.watch_limit,
+            worktree_watch_capacity: self
+                .worktree_watches
+                .as_ref()
+                .map_or(0, |worker| worker.capacity),
+            aged_offered: self.aged_offered,
+            aged_uncovered: self.uncovered.lookups,
+            aged_late: self.late.lookups,
+            branch_uncovered: self.uncovered.branches.load(Ordering::Relaxed),
+            branch_late: self.late.branches.load(Ordering::Relaxed),
+            ..CacheStats::default()
+        };
+        for root in self.cache.keys() {
+            let coverage = self.watches[root].coverage();
+            stats.covered_worktrees += usize::from(coverage.complete());
+            stats.missing_ignore_parents += usize::from(coverage.missing_ignore_parent);
+        }
+        stats
     }
 
     fn get(&mut self, workdir: &Path, git_dir: &Path, ttl: Duration) -> Option<RepoStatus> {
@@ -812,7 +870,9 @@ impl State {
         ttl: Duration,
         now: Instant,
     ) -> Response {
-        self.prompt_reply_at(workdir, git_dir, head, ttl, now).0
+        self.prompt_reply_at(workdir, git_dir, head, ttl, now)
+            .0
+            .status
     }
 
     fn prompt_reply_at(
@@ -822,25 +882,46 @@ impl State {
         head: (&str, bool),
         ttl: Duration,
         now: Instant,
-    ) -> (Response, Option<std::sync::Weak<()>>) {
+    ) -> (PromptReply, Option<std::sync::Weak<()>>) {
         let Some(entry) = self.cache.get(workdir).filter(|entry| {
             entry.git_dir == git_dir
                 && (entry.status.branch.as_str(), entry.status.detached) == head
         }) else {
-            return (Response::Refreshing(None), None);
+            return (
+                PromptReply {
+                    status: Response::Refreshing(None),
+                    wait: None,
+                    branch_counter: None,
+                },
+                None,
+            );
         };
         self.last_query.insert(workdir.to_path_buf(), now);
         let age = now.duration_since(entry.computed_at);
         let invalidated = self.was_invalidated(workdir, entry);
         // Younger fallbacks survive worktree edits. Older ones must keep
         // both native registrations through the listener's entire wait.
-        let coverage = if age >= MAX_STALE_AGE && !invalidated {
-            self.watches
-                .get(workdir)
-                .and_then(|watch| watch.coverage().before(entry.computed_at))
-        } else {
-            None
-        };
+        let mut coverage = None;
+        let mut branch_counter = None;
+        if age >= MAX_STALE_AGE
+            && age >= ttl
+            && !invalidated
+            && !self.snapshot_invalidated(workdir, entry)
+        {
+            let mut watches = self.watches[workdir].coverage();
+            coverage = watches.before(entry.computed_at);
+            if coverage.is_some() {
+                self.aged_offered += 1;
+            } else {
+                let miss = if watches.complete() {
+                    &mut self.late
+                } else {
+                    &mut self.uncovered
+                };
+                miss.lookups += 1;
+                branch_counter = Some(Arc::clone(&miss.branches));
+            }
+        }
         let reply = cached_prompt(
             &entry.status,
             age,
@@ -849,7 +930,14 @@ impl State {
             coverage.is_some(),
             || self.snapshot_invalidated(workdir, entry),
         );
-        (reply, coverage)
+        (
+            PromptReply {
+                status: reply,
+                wait: None,
+                branch_counter,
+            },
+            coverage,
+        )
     }
 
     /// Answer a prompt from the cache and queue a refresh when the answer is
@@ -904,16 +992,16 @@ impl State {
             let last = advance_barrier(self.last_invalidated.get(&workdir).copied(), cutoff);
             self.last_invalidated.insert(workdir.clone(), last);
         }
-        let (mut status, coverage) =
+        let (mut answer, coverage) =
             self.prompt_reply_at(&workdir, &git_dir, (&branch, detached), ttl, requested);
-        if command_end_us.is_some() && matches!(status, Response::Recent(_)) {
-            status = Response::Refreshing(None);
+        if command_end_us.is_some() && matches!(answer.status, Response::Recent(_)) {
+            answer.status = Response::Refreshing(None);
         }
-        let needs_counts = status == Response::Refreshing(None);
-        let refresh = needs_counts || matches!(status, Response::Recent(_));
+        let needs_counts = answer.status == Response::Refreshing(None);
+        let refresh = needs_counts || matches!(answer.status, Response::Recent(_));
         if refresh && !self.can_queue(&workdir) {
             // No work was admitted, so retain neither a waiter nor a redraw.
-            let _ = reply.send((status, None));
+            let _ = reply.send(answer);
             return;
         }
         // Skip history lookups for callers whose scan budget has expired.
@@ -943,7 +1031,7 @@ impl State {
             join_stamp: joined.map(|_| stamp),
             reply: snapshot_ready,
         });
-        let wait = wait_until.map(|deadline| {
+        answer.wait = wait_until.map(|deadline| {
             self.observe_git_dir(&git_dir, &workdir, requested, &common_dir);
             PromptWait {
                 cutoff,
@@ -952,7 +1040,7 @@ impl State {
                     .unwrap_or_else(|| Arc::downgrade(&self.watches[&workdir].generation)),
             }
         });
-        let _ = reply.send((status, wait));
+        let _ = reply.send(answer);
         if refresh {
             self.queue_refresh(
                 GitRefresh {
@@ -2056,6 +2144,9 @@ fn run_inner(rx: Receiver<StateMsg>, ttl: Duration, mut state: State) {
             } => {
                 state.observe_stamp(&workdir, &stamp, Instant::now());
                 state.query_status(stamp.common_dir(&git_dir), &workdir, &git_dir, ttl, &reply);
+            }
+            StateMsg::Stats(reply) => {
+                let _ = reply.send(state.stats());
             }
             StateMsg::Prewarm(repos) => state.prewarm(repos),
             msg @ StateMsg::GetPromptStatus { .. } => state.request_prompt_status(msg, ttl),
@@ -3178,25 +3269,34 @@ mod tests {
             ));
         };
         install(&mut state, before);
-        assert_eq!(reply(&mut state, before).0, Response::Refreshing(None));
+        assert_eq!(
+            reply(&mut state, before).0.status,
+            Response::Refreshing(None)
+        );
         let tree = Lease::start(&enrollment, Side::Worktree).unwrap();
-        assert_eq!(reply(&mut state, before).0, Response::Refreshing(None));
+        assert_eq!(
+            reply(&mut state, before).0.status,
+            Response::Refreshing(None)
+        );
         let scan = Instant::now();
         install(&mut state, scan);
         let (response, waiting) = reply(&mut state, scan);
-        assert_eq!(response, Response::Recent(status.clone()));
+        assert_eq!(response.status, Response::Recent(status.clone()));
         let waiting = waiting.unwrap();
         assert!(waiting.upgrade().is_some());
         drop(tree);
         assert!(waiting.upgrade().is_none());
         let _again = Lease::start(&enrollment, Side::Worktree).unwrap();
-        assert_eq!(reply(&mut state, scan).0, Response::Refreshing(None));
+        assert_eq!(reply(&mut state, scan).0.status, Response::Refreshing(None));
         let updated = Instant::now();
         install(&mut state, updated);
         let waiting = reply(&mut state, updated).1.unwrap();
         state.worktree_edited(root.clone(), updated);
         assert!(waiting.upgrade().is_none());
-        assert_eq!(reply(&mut state, updated).0, Response::Refreshing(None));
+        assert_eq!(
+            reply(&mut state, updated).0.status,
+            Response::Refreshing(None)
+        );
         assert_eq!(
             state.prompt_status_at(&root, &git, ("main", false), TTL, updated + TTL),
             Response::Recent(status.clone())
@@ -3205,7 +3305,61 @@ mod tests {
         let after = Instant::now();
         install(&mut state, after);
         assert!(Lease::start(&enrollment, Side::Worktree).is_none());
-        assert_eq!(reply(&mut state, after).0, Response::Refreshing(None));
+        assert_eq!(
+            reply(&mut state, after).0.status,
+            Response::Refreshing(None)
+        );
+    }
+
+    #[test]
+    fn stats_distinguish_missing_and_late_watches_without_counting_invalidations() {
+        let mut state = State::new(None, open_memory_db().unwrap());
+        let root = Path::new("/stats");
+        let git = root.join(".git");
+        let start = Instant::now();
+        assert!(state.insert(root, &git, fixture("main"), start));
+        let token = Arc::downgrade(&state.watches[root].coverage);
+        let _metadata = Lease::start(&token, Side::Metadata).unwrap();
+        let ask = |state: &mut State, at, head| {
+            state.prompt_reply_at(root, &git, (head, false), TTL, at).0
+        };
+        let aged = start + MAX_STALE_AGE;
+        assert!(
+            ask(&mut state, start + TTL, "main")
+                .branch_counter
+                .is_none()
+        );
+        assert!(ask(&mut state, aged, "other").branch_counter.is_none());
+        let uncovered = ask(&mut state, aged, "main").branch_counter.unwrap();
+        let _tree = Lease::start(&token, Side::Worktree).unwrap();
+        let late = ask(&mut state, aged, "main").branch_counter.unwrap();
+        assert_eq!(state.stats().covered_worktrees, 1);
+        assert_eq!(state.stats().branch_uncovered, 0);
+        uncovered.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(state.stats().branch_uncovered, 1);
+        assert_eq!(state.stats().branch_late, 0);
+        late.fetch_add(1, Ordering::Relaxed);
+        let next = Instant::now();
+        assert!(state.insert(root, &git, fixture("main"), next));
+        let later = next + MAX_STALE_AGE;
+        assert!(matches!(
+            ask(&mut state, later, "main").status,
+            Response::Recent(_)
+        ));
+        state.worktree_edited(root.to_owned(), next);
+        assert!(ask(&mut state, later, "main").branch_counter.is_none());
+        state.invalidate_worktree(root.to_owned(), next);
+        assert!(ask(&mut state, later, "main").branch_counter.is_none());
+        let snapshot = state.stats();
+        assert_eq!(snapshot.aged_offered, 1);
+        assert_eq!(snapshot.aged_uncovered, 1);
+        assert_eq!(snapshot.aged_late, 1);
+        assert_eq!(snapshot.branch_late, 1);
+        assert_eq!(state.stats(), snapshot);
+        state.evict_lru();
+        assert_eq!(state.stats().cached_worktrees, 0);
+        assert_eq!(state.stats().covered_worktrees, 0);
+        assert_eq!(state.stats().aged_offered, 1);
     }
 
     #[test]
@@ -3349,7 +3503,10 @@ mod tests {
             },
             TTL,
         );
-        assert_eq!(response.try_recv().unwrap().0, Response::Refreshing(None));
+        assert_eq!(
+            response.try_recv().unwrap().status,
+            Response::Refreshing(None)
+        );
         while events.try_recv().is_ok() {}
         state.pending_broadcasts.clear();
         state.last_broadcast.clear();
@@ -3623,7 +3780,7 @@ mod tests {
                 },
                 Duration::from_mins(1),
             );
-            let (status, wait) = response.try_recv().unwrap();
+            let PromptReply { status, wait, .. } = response.try_recv().unwrap();
             (status, wait.map(|wait| wait.deadline))
         };
         let (fresh, wait) = ask(&mut state, "main", false);
@@ -3849,7 +4006,8 @@ mod tests {
                 tx: tx.clone(),
             })
             .unwrap();
-            let (status, wait) = response.recv_timeout(git_scan::SCAN_TIMEOUT).unwrap();
+            let PromptReply { status, wait, .. } =
+                response.recv_timeout(git_scan::SCAN_TIMEOUT).unwrap();
             assert!(wait.is_none());
             status
         };

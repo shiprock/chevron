@@ -50,7 +50,7 @@ fn query_timeout() -> Duration {
     timeout_override_ms().map_or(QUERY_TIMEOUT, Duration::from_millis)
 }
 
-/// Exchange budget for `chevron daemon version`. A diagnostic someone
+/// Exchange budget for daemon version and stats. A diagnostic someone
 /// runs by hand is not on the keystroke path: with the prompt's 10 ms
 /// budget, a daemon that was merely slow to be scheduled on a busy
 /// machine was reported as "not running".
@@ -272,7 +272,7 @@ fn transact(
     deadline: Option<Instant>,
     reconnect: impl FnOnce() -> io::Result<UnixStream>,
 ) -> io::Result<(proto::Response, LiveReader)> {
-    use proto::v2::{self, Answer, Call};
+    use proto::v2::Call;
     let deadline = deadline.or_else(|| Instant::now().checked_add(timeout));
     let mut reader = request_reader(conn, timeout, deadline);
     let mut call = Call::from_request(request).ok_or(io::ErrorKind::InvalidInput)?;
@@ -286,8 +286,7 @@ fn transact(
             .ok()
             .and_then(|s| command_end_us(&s));
     }
-    let hello = exchange_frame(&mut reader, "HELLO 2", v2::LIMIT)?;
-    if hello == "ERR unsupported%20version\n" {
+    let Some(answer) = exchange_v2(&mut reader, &call)? else {
         if !call.recovery() {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -299,6 +298,21 @@ fn transact(
             return Err(io::ErrorKind::Unsupported.into());
         }
         return Ok((reply, LiveReader { reader }));
+    };
+    let reply = answer.response(&call).ok_or(io::ErrorKind::InvalidData)?;
+    Ok((reply, LiveReader { reader }))
+}
+
+// None is reserved for an explicit rejection of HELLO 2. Only the
+// recovery operations in transact can reconnect in this case.
+fn exchange_v2(
+    reader: &mut BufReader<RequestSocket>,
+    call: &proto::v2::Call,
+) -> io::Result<Option<proto::v2::Answer>> {
+    use proto::v2::{self, Answer};
+    let hello = exchange_frame(reader, "HELLO 2", v2::LIMIT)?;
+    if hello == "ERR unsupported%20version\n" {
+        return Ok(None);
     }
     if hello.starts_with("HELLO ") {
         return Err(io::ErrorKind::Unsupported.into());
@@ -306,17 +320,16 @@ fn transact(
     let Some(Answer::Hello(greeting)) = Answer::parse(&hello) else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    if !greeting.supports(&call) {
+    if !greeting.supports(call) {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let encoded = call.encode().ok_or(io::ErrorKind::InvalidInput)?;
-    let line = exchange_frame(&mut reader, &encoded, v2::LIMIT)?;
+    let line = exchange_frame(reader, &encoded, v2::LIMIT)?;
     let answer = Answer::parse(&line).ok_or(io::ErrorKind::InvalidData)?;
     if matches!(&answer, Answer::Version(version) if version.version != greeting.version) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let reply = answer.response(&call).ok_or(io::ErrorKind::InvalidData)?;
-    Ok((reply, LiveReader { reader }))
+    Ok(Some(answer))
 }
 
 fn handshake(
@@ -492,6 +505,76 @@ fn write_line(mut writer: impl Write, line: &str) -> io::Result<()> {
     buf.push_str(line);
     buf.push('\n');
     writer.write_all(buf.as_bytes())
+}
+
+fn read_stats(conn: UnixStream) -> io::Result<super::state::CacheStats> {
+    use proto::v2::{Answer, Call};
+
+    let timeout = diagnostic_timeout();
+    let mut reader = request_reader(conn, timeout, Instant::now().checked_add(timeout));
+    match exchange_v2(&mut reader, &Call::Stats)? {
+        Some(Answer::Stats(stats)) => Ok(stats),
+        None => Err(io::ErrorKind::Unsupported.into()),
+        Some(Answer::Err { .. }) => Err(io::Error::other("daemon statistics unavailable")),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// Print aggregate cache diagnostics without starting or restarting a daemon.
+#[must_use]
+pub fn print_stats(args: &[String]) -> i32 {
+    let json = match args {
+        [] => false,
+        [flag] if flag == "--json" => true,
+        _ => {
+            eprintln!("Usage: chevron daemon stats [--json]");
+            return 2;
+        }
+    };
+    let stats = match connect().and_then(read_stats) {
+        Ok(stats) => stats,
+        Err(err) => {
+            match err.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                    eprintln!("chevron daemon stats: daemon is not running");
+                }
+                io::ErrorKind::Unsupported => eprintln!(
+                    "chevron daemon stats: incompatible daemon or missing stats capability. {RESTART_ADVICE}"
+                ),
+                // Directory checks can include a private path in the error.
+                kind => eprintln!("chevron daemon stats: {kind}"),
+            }
+            return 1;
+        }
+    };
+    if json {
+        crate::cli_print!("{}\n", serde_json::json!(stats));
+    } else {
+        crate::cli_print!(
+            "Worktrees
+  Cached                 {} / {}
+  Fully watched          {}
+  Worktree watch slots   {}
+  Missing ignore parent  {}
+
+Snapshots aged 30s or more since daemon start
+  Counts offered         {}
+  No full coverage       {} ({} branch-only)
+  Coverage began late    {} ({} branch-only)
+",
+            stats.cached_worktrees,
+            stats.cache_capacity,
+            stats.covered_worktrees,
+            stats.worktree_watch_capacity,
+            stats.missing_ignore_parents,
+            stats.aged_offered,
+            stats.aged_uncovered,
+            stats.branch_uncovered,
+            stats.aged_late,
+            stats.branch_late,
+        );
+    }
+    0
 }
 
 /// Ask the running daemon for its binary / proto / schema versions.
@@ -786,6 +869,33 @@ mod tests {
                 daemon.read_to_string(&mut frames).unwrap();
                 assert_eq!(frames, "HELLO 2\n");
             }
+        }
+    }
+
+    #[test]
+    fn stats_require_a_matching_v2_peer_with_the_capability() {
+        use proto::v2::{self, Answer, Greeting, Reply};
+        let mut hello = serde_json::json!(Reply {
+            request_id: v2::new_id(),
+            body: Answer::Hello(Greeting::new(false)),
+        });
+        let mut missing = hello.clone();
+        missing["caps"] = serde_json::json!(["subscribe", "history"]);
+        hello["binary"] = serde_json::json!("other");
+        for greeting in [
+            missing.to_string(),
+            hello.to_string(),
+            "ERR unsupported%20version".into(),
+        ] {
+            let (client, mut daemon) = UnixStream::pair().unwrap();
+            writeln!(daemon, "{greeting}").unwrap();
+            assert_eq!(
+                read_stats(client).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            let mut frames = String::new();
+            daemon.read_to_string(&mut frames).unwrap();
+            assert_eq!(frames, "HELLO 2\n");
         }
     }
 

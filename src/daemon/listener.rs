@@ -25,8 +25,9 @@ use crate::process::Deadline;
 
 use super::proto::{self, EventPayload, Request, Response, v2::Notification};
 use super::state::{
-    HistoryWrite, Intake, LifecycleEvent, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber,
+    HistoryWrite, Intake, LifecycleEvent, PromptReply, SUBSCRIBER_CHANNEL_CAP, StateMsg, Subscriber,
 };
+#[cfg(test)]
 use crate::segments::git::RepoStatus;
 
 /// Includes live subscriber relays and incomplete handshakes. Reject
@@ -283,6 +284,19 @@ fn write_frame(conn: &UnixStream, bytes: &[u8]) -> std::io::Result<()> {
     RequestSocket::new(conn, CONN_TIMEOUT, Some(Instant::now() + CONN_TIMEOUT)).write_all(bytes)
 }
 
+fn cache_stats(state: &Sender<StateMsg>) -> proto::v2::Answer {
+    use proto::v2::Answer;
+
+    let (reply, response) = mpsc::channel();
+    if state.send(StateMsg::Stats(reply)).is_ok()
+        && let Ok(stats) = response.recv_timeout(Duration::from_secs(1))
+    {
+        Answer::Stats(stats)
+    } else {
+        Answer::error("unavailable")
+    }
+}
+
 fn serve_json(
     conn: &UnixStream,
     mut reader: BufReader<RequestSocket<&UnixStream>>,
@@ -320,6 +334,7 @@ fn serve_json(
                 Err(code) => ("INVALID", Answer::error(code)),
                 Ok(Call::Unknown) => ("UNKNOWN", Answer::error("unsupported")),
                 Ok(Call::Version) => ("VERSION", Answer::Version(Greeting::new(can_shutdown))),
+                Ok(Call::Stats) => ("STATS", cache_stats(state_tx)),
                 Ok(Call::Status { path }) => (
                     "STATUS",
                     Answer::status(handle_status(
@@ -543,9 +558,8 @@ fn prompt_status_since(
     };
     // Report a countless answer after a wait so the next install repaints
     // it. Without a wait the actor already counted it.
-    let fell_back = |workdir: PathBuf, branch: RepoStatus, asked| {
+    let report = |workdir: PathBuf, asked| {
         let _ = state_tx.send(StateMsg::PromptFellBack { workdir, asked });
-        Response::Branch(branch)
     };
     let (reply, response) = mpsc::channel();
     let (snapshot_ready, snapshot) = mpsc::channel();
@@ -563,8 +577,11 @@ fn prompt_status_since(
             tx: state_tx.clone(),
         })
         .is_ok()
-        && let Ok((status, wait_until)) =
-            response.recv_timeout(lookup_deadline.saturating_duration_since(Instant::now()))
+        && let Ok(PromptReply {
+            status,
+            wait: wait_until,
+            branch_counter,
+        }) = response.recv_timeout(lookup_deadline.saturating_duration_since(Instant::now()))
         && Instant::now() < lookup_deadline
     {
         // Wait for a scan covering this prompt, as long as the
@@ -575,8 +592,14 @@ fn prompt_status_since(
             Response::Recent(snapshot) => Some(snapshot),
             status => return status,
         };
+        let without_counts = |branch| {
+            if let Some(counter) = branch_counter {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            Response::Branch(branch)
+        };
         let Some(wait) = wait_until else {
-            return cached.map_or(Response::Branch(branch), Response::Recent);
+            return cached.map_or_else(|| without_counts(branch), Response::Recent);
         };
         let until = wait.deadline.min(deadline);
         if let Ok(status) = snapshot.recv_timeout(until.saturating_duration_since(Instant::now()))
@@ -589,15 +612,19 @@ fn prompt_status_since(
         // A revoked branch is unsafe. Only retry with time still left.
         if wait.generation.strong_count() == 0 {
             let fresh = git_scan::discover(cwd, budget).ok().flatten();
-            let _ = state_tx.send(StateMsg::PromptFellBack {
-                workdir,
-                asked: wait.cutoff,
-            });
+            report(workdir, wait.cutoff);
             return fresh.map_or(Response::Status(None), |repo| Response::Branch(repo.branch));
         }
-        return cached.map_or_else(|| fell_back(workdir, branch, wait.cutoff), Response::Recent);
+        return cached.map_or_else(
+            || {
+                report(workdir, wait.cutoff);
+                without_counts(branch)
+            },
+            Response::Recent,
+        );
     }
-    fell_back(workdir, branch, asked)
+    report(workdir, asked);
+    Response::Branch(branch)
 }
 
 /// Schedule the initial worktree scan without holding up daemon startup.
@@ -1116,6 +1143,8 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let completed = full.clone();
+            let branches = Arc::new(AtomicU64::new(0));
+            let counter = branches.clone();
             let actor = std::thread::spawn(move || {
                 let StateMsg::GetPromptStatus {
                     reply,
@@ -1132,7 +1161,11 @@ mod tests {
                     deadline,
                     generation: Arc::downgrade(&generation),
                 };
-                let _ = reply.send((Response::Refreshing(None), Some(wait)));
+                let _ = reply.send(PromptReply {
+                    status: Response::Refreshing(None),
+                    wait: Some(wait),
+                    branch_counter: Some(counter),
+                });
                 if scan_ready {
                     let _ = snapshot_ready.send(completed);
                 }
@@ -1149,6 +1182,7 @@ mod tests {
             let result = handle_prompt_status(tmp.path(), &tx, wait, false);
             release_tx.send(()).unwrap();
             let rx = actor.join().unwrap();
+            assert_eq!(branches.load(Ordering::Relaxed), u64::from(!scan_ready));
             // Only a prompt shown without counts after its wait owes a repaint.
             let reports: Vec<_> = rx.try_iter().collect();
             if scan_ready {
@@ -1195,7 +1229,11 @@ mod tests {
                     deadline,
                     generation: Arc::downgrade(&generation),
                 };
-                let _ = reply.send((Response::Recent(served), Some(wait)));
+                let _ = reply.send(PromptReply {
+                    status: Response::Recent(served),
+                    wait: Some(wait),
+                    branch_counter: None,
+                });
                 if scan_ready {
                     let _ = snapshot_ready.send(completed);
                 }
@@ -1292,7 +1330,15 @@ mod tests {
             panic!("expected the request to remain queued for background warming");
         };
         assert!(Instant::now() >= deadline);
-        assert!(reply.send((Response::Refreshing(None), None)).is_err());
+        assert!(
+            reply
+                .send(PromptReply {
+                    status: Response::Refreshing(None),
+                    wait: None,
+                    branch_counter: None
+                })
+                .is_err()
+        );
     }
 
     #[test]

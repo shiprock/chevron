@@ -3956,6 +3956,104 @@ fn incompatible_client_cannot_dispatch_work_on_a_real_daemon() {
 }
 
 #[test]
+fn daemon_stats_does_not_start_a_daemon() {
+    let dir = TempDir::new().unwrap();
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    cmd()
+        .args(["daemon", "stats", "--json"])
+        .env_remove("CHEVRON_NO_DAEMON")
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("not running"));
+    assert!(!dir.path().join("chevrond.sock").exists());
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    cmd()
+        .args(["daemon", "stats", "--json"])
+        .env_remove("CHEVRON_NO_DAEMON")
+        .env("CHEVRON_SOCKET_DIR", dir.path())
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains(dir.path().display().to_string()).not());
+    cmd()
+        .args(["daemon", "stats", "--unknown"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn daemon_stats_reports_only_aggregate_watch_counts() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = DaemonGuard::start();
+    let snapshot = || {
+        let out = daemon
+            .cmd()
+            .args(["daemon", "stats", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stats: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let fields = stats.as_object().unwrap();
+        assert_eq!(fields.len(), 10);
+        assert!(fields.values().all(serde_json::Value::is_u64));
+        stats
+    };
+    assert_eq!(snapshot()["cached_worktrees"], 0);
+    for (name, rules, count) in [
+        ("private-covered", ".ignore", 1),
+        ("private-uncovered", "absent/ignore", 2),
+    ] {
+        let root = tmp.path().join(name);
+        init_repo(&root);
+        Repository::open(&root)
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_str("core.excludesFile", rules)
+            .unwrap();
+        wait_until("daemon to cache the worktree", 5, || {
+            daemon
+                .cmd()
+                .arg("git")
+                .current_dir(&root)
+                .assert()
+                .success();
+            snapshot()["cached_worktrees"] == count
+        });
+    }
+    wait_until(
+        "native watch coverage and ignore-parent diagnostics",
+        5,
+        || {
+            let stats = snapshot();
+            stats["covered_worktrees"] == 1 && stats["missing_ignore_parents"] == 1
+        },
+    );
+    let stats = snapshot();
+    assert_eq!(stats["aged_offered"], 0);
+    assert_eq!(stats["branch_uncovered"], 0);
+    assert_eq!(stats["branch_late"], 0);
+    daemon
+        .cmd()
+        .args(["daemon", "stats"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Fully watched          1"))
+        .stdout(predicate::str::contains("private-").not());
+    assert_eq!(snapshot(), stats);
+}
+
+#[test]
 fn daemon_version_against_live_daemon_reports_matching_versions() {
     // Against a daemon spawned by the same binary, all three
     // version dimensions (binary, proto, schema) should agree —
