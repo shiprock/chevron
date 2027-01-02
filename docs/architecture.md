@@ -19,9 +19,10 @@ degraded mode.
 
 ## 2. Process model: a resident client per shell
 
-Status: decided 2026-09-17. The measurement slice confirms the spawn cost before the
-composition slice builds it; fork consolidation is the recorded fallback only if
-measurement shows spawns are cheap.
+The [foreground measurements](cache-design.md#foreground-measurements)
+support the 2026-09-17 decision to use a resident client. On the test Mac,
+starting `chevron version` alone cost 11.63 ms at the median without added
+load. A `VERSION` exchange on an open socket took 0.019 ms.
 
 With default settings inside tmux, the zsh integration spawns these external
 processes per command today:
@@ -32,15 +33,13 @@ processes per command today:
 | stty around the two cursor-row queries | 6 |
 | tmux: read priority title, set title | 2 |
 
-Each spawn costs more than the socket round trips the cache design tunes. The
-proposed model is one resident client per shell, started at init, holding a control
-and a relay connection to the daemon and a pipe to the shell. Per-prompt spawns drop
-to zero; the client owns the terminal query and raw-mode dance through libc instead
-of six stty spawns; cancellation is a message rather than reaping a process; config
-is read once and reloaded on change. This replaces the process-substitution transport
-in the cache design, so it must be decided before the composition slice. The
-measurement slice adds raw launch time of `stty -g` and `chevron version` as the
-floor the alternatives are compared against.
+The proposed client starts once per shell and holds a control connection
+and a relay connection to the daemon. A pipe connects it to the shell.
+The client reads config once and reloads it on change. The shell cancels
+work by sending a message. Measure the full pipe and snapshot exchange
+against the proposed 16 ms foreground budget. Moving terminal queries and
+raw mode into the client through libc would remove six more spawns in a
+later step.
 
 The client's environment is captured when it starts, so the shell sends the cycle's
 working directory and the current values of the declared context variables with each

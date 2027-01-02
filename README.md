@@ -505,6 +505,25 @@ The fixture disables shell history, live repaint, and transient prompts to
 isolate foreground rendering. Compare these timings alongside the function
 benchmarks in `cargo bench --bench segments`.
 
+To isolate foreground composition, build a **separate benchmark binary**.
+Keep the normal release build above for startup, init and daemon timings.
+
+```bash
+RUSTFLAGS="--cfg chevron_bench" cargo build --release --locked --target-dir target/foreground
+python3 scripts/bench-prompt.py --foreground target/foreground/release/chevron \
+  --runs 200 --json target/foreground/quiet.json
+python3 scripts/bench-prompt.py --foreground target/foreground/release/chevron \
+  --runs 200 --load-workers 4 --json target/foreground/loaded.json
+```
+
+The benchmark binary substitutes a local Git snapshot for discovery and
+scanning. It emits timings on a second line, so keep it off your shell's
+`PATH`. The harness checks the actual Zsh prompt on cache hits and misses.
+It times the first prompt of a new shell and repeated prompts after
+`false` in an existing shell. `--load-workers` adds that many busy CPU
+processes for the run. See the [foreground measurements](docs/cache-design.md#foreground-measurements)
+for the timing boundaries, test machines and proposed budget.
+
 ### Stress and soak
 
 ```bash

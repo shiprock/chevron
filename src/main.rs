@@ -81,12 +81,20 @@ fn dispatch() -> i32 {
             let exit_status = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
             let duration_ms = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
             let job_count = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
+            #[cfg(chevron_bench)]
+            let start = std::time::Instant::now();
             let mut ctx = segments::prompt::PromptContext::gather(
                 max_dir_size,
                 exit_status,
                 duration_ms,
                 job_count,
             );
+            #[cfg(chevron_bench)]
+            let (cache_start, render_start) = {
+                let cache_start = std::time::Instant::now();
+                segments::prompt::read_benchmark_snapshot(&mut ctx);
+                (cache_start, std::time::Instant::now())
+            };
             let raw = segments::prompt::render(&mut ctx);
             let shell = env::var("CHEVRON_SHELL").unwrap_or_default();
             // Only the prompt line gets escape wrapping; tmux title is plain.
@@ -95,6 +103,13 @@ fn dispatch() -> i32 {
             } else {
                 color::wrap_for_shell(&shell, &raw)
             };
+            #[cfg(chevron_bench)]
+            let printed = format!(
+                "{printed}\nbench {} {} {}",
+                cache_start.duration_since(start).as_nanos(),
+                render_start.duration_since(cache_start).as_nanos(),
+                render_start.elapsed().as_nanos(),
+            );
             chevron::cli_print!("{printed}");
         }
         Some("tmux-title") => {

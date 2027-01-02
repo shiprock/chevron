@@ -65,6 +65,21 @@ impl PromptContext {
     }
 }
 
+// Only scripts/bench-prompt.py uses this build. The fixture stands in for
+// the proposed SNAPSHOT request. A miss must never start a Git scan.
+#[cfg(chevron_bench)]
+pub fn read_benchmark_snapshot(ctx: &mut PromptContext) {
+    let Some(root) = crate::cache::root() else {
+        return;
+    };
+    ctx.repo_status = crate::cache::TextCache { limit: 4096 }
+        .read(
+            &root.join("snapshot.json"),
+            Some(std::time::Duration::from_hours(1)),
+        )
+        .and_then(|text| serde_json::from_str(&text).ok());
+}
+
 #[must_use]
 pub fn render(ctx: &mut PromptContext) -> String {
     let segments = registry::build_segments(&ctx.config);
@@ -72,6 +87,22 @@ pub fn render(ctx: &mut PromptContext) -> String {
     let mut from_bg: Option<u8> = None;
 
     for seg in &segments {
+        #[cfg(chevron_bench)]
+        match seg.name() {
+            "git" => {
+                let (text, bg) = git::render_segment(ctx.repo_status.as_ref(), from_bg);
+                out.push_str(&color::printable_styled(&text));
+                from_bg = bg;
+                continue;
+            }
+            "path" if !crate::segments::path::resolve_repo_relative(&ctx.config) => {}
+            "venv" | "username" | "hostname" | "nix_shell" | "aws" | "status" | "cmd_duration"
+            | "jobs" | "character" => {}
+            _ => {
+                eprintln!("unsupported benchmark segment {}", seg.name());
+                return String::new();
+            }
+        }
         // Catch panics per-segment so a bug in one segment doesn't drop the
         // entire prompt. The panicked segment renders as empty (pass-through
         // `from_bg`) and the rest of the chain continues. PromptContext

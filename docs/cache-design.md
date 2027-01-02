@@ -181,15 +181,11 @@ alone and follow the [execution matrix](cache-rollout.md#who-executes-a-command)
 when a feature is unavailable. A resident client never falls back to an inline
 foreground Git scan.
 
-Before implementing this split, benchmark a release-build probe-free render including
-process launch, config loading, cache-only reads, formatting and shell installation.
-Record p50/p95/p99 for cold and warm runs, representative configs and cache misses,
-on macOS and Linux, including a loaded machine. Establish the foreground budget from
-these results and interactive evidence. A neutral placeholder is only the over-budget
-or failed-composition fallback, not the normal new-cycle path. A supervised render
-must enforce the budget even if config/cache I/O stalls. If the measurements cannot
-support this design, revisit the split before shipping routine placeholder behavior.
-The synchronous integration retains bounded rendering until the split is ready.
+The [foreground measurements](#foreground-measurements) set a 16 ms target
+for the resident path. Use a neutral placeholder only on failure or deadline
+expiry. The supervisor must enforce the deadline even if config or cache I/O
+stalls. Validate the complete resident path in a PTY before enabling it.
+The synchronous integration keeps its current behavior until then.
 
 Within the same cycle, the last accepted prompt can remain visible during refresh.
 An event that arrives while work is running records one pending refresh. Subsequent
@@ -667,11 +663,112 @@ I/O outside these budgets. There is no whole-render time guarantee.
 reaps and FIFO recovery. Rust tests hold the spawn lock, delay cleanup
 past a caller deadline and saturate the worktree queue.
 
+## Foreground measurements
+
+**Keep the resident client plan and try a 16 ms foreground deadline.**
+Start the clock when the shell requests the current frame and stop it when
+the shell installs that frame. The budget is roughly one frame at 60 Hz
+and leaves room for scheduling and transport. Across these
+runs the p99 for the four measured composition stages combined peaked at
+3.64 ms. A connected control exchange reached 2.03 ms at p99 in the loaded
+Linux run and 9.08 ms in a preliminary run. These are separate samples.
+The proposed pipe and daemon `SNAPSHOT` call still need end-to-end validation.
+
+Applying that deadline to the current one-process-per-render design would
+risk frequent placeholders on macOS. Even without probes, 57 of 800 warm
+foreground calls reached 16 ms without added load and 312 of 800 under
+load. On the Linux VM the corresponding counts were 0 and 1. Keep today's
+synchronous path unchanged. Measure the resident client against the same
+fixtures before enabling deadline fallback. Include first paint, missed
+deadlines and visible placeholder frequency.
+
+### Setup
+
+[Reproduce with the release PTY harness](../README.md#prompt-benchmarks).
+Measured 2027-01-01 on the same 18-core ARM64 Mac, using macOS 27.3.1
+(Zsh 5.9.3, Rust 1.95.0) and a Docker Desktop Debian 13 ARM64 VM
+(Zsh 5.9, Rust 1.98.1, 18 virtual CPUs). Each platform ran separately
+with zero or 18 busy CPU workers. The tables show **p50 / p95 / p99 in
+milliseconds**, nearest rank over 200 samples per cell. The harness skips
+eight warm-up rounds for repeated calls. Host activity varies between
+scenarios, so small differences between hits and misses may reflect scheduling.
+
+The default profile has no config file. The custom TOML explicitly orders
+eleven segments and sets up virtualenv, Nix and AWS context. Both profiles
+disable repo-relative discovery, history, transient prompts, live redraw
+and tmux. A hit reads a fresh, owner-checked local JSON fixture into
+`RepoStatus`. A miss finds no file and omits counts. The benchmark binary
+uses the Git formatter directly, never runs a command segment and verifies
+neither eligibility nor freshness of real Git data. The harness checks
+the rendered path, profile, branch and modified count on every sample.
+
+### Process and socket costs
+
+The subprocess columns time launch through output collection and exit
+from Python, with a PTY for `stty`. The daemon column times a V2 `VERSION`
+exchange after the handshake on a reused local socket. It includes JSON
+decoding. The harness stops that daemon before timing composition.
+
+| Host | stty -g | chevron version | Connected VERSION |
+| --- | --- | --- | --- |
+| macOS | 9.090 / 12.792 / 23.416 | 11.629 / 18.902 / 25.352 | 0.019 / 0.038 / 0.090 |
+| macOS + load | 11.395 / 27.453 / 46.419 | 12.430 / 31.984 / 48.644 | 0.014 / 0.020 / 0.025 |
+| Linux VM | 0.196 / 1.427 / 1.505 | 0.325 / 0.429 / 0.620 | 0.023 / 0.027 / 0.036 |
+| Linux VM + load | 2.003 / 4.084 / 4.425 | 2.545 / 6.138 / 7.401 | 0.008 / 1.993 / 2.032 |
+
+### Prompt latency
+
+First prompt runs from PTY and Zsh startup through the prompt-ready marker
+after sourcing pre-generated init. Cold means a new shell with normal OS
+file caches. Warm prompt runs from Enter on `false` through that same marker
+in an existing shell. Both start a new Chevron process. Warm foreground
+times only the command substitution through `PROMPT` assignment in Zsh.
+The last column counts warm foreground calls reaching the proposed deadline.
+
+| Host | Profile | First prompt | Warm prompt | Warm foreground | ≥16 ms / 200 |
+| --- | --- | --- | --- | --- | --- |
+| macOS | default miss | 36.080 / 44.423 / 53.602 | 13.167 / 16.743 / 18.610 | 12.682 / 16.191 / 18.005 | 11 |
+| macOS | default hit | 36.628 / 43.248 / 47.718 | 12.528 / 16.930 / 21.397 | 11.556 / 15.767 / 20.224 | 9 |
+| macOS | custom miss | 35.769 / 41.464 / 45.690 | 14.109 / 18.667 / 31.499 | 13.305 / 17.826 / 30.515 | 27 |
+| macOS | custom hit | 37.988 / 44.244 / 46.992 | 14.178 / 17.369 / 19.991 | 12.876 / 15.962 / 18.390 | 10 |
+| macOS + load | default miss | 42.172 / 84.696 / 125.885 | 15.291 / 56.692 / 75.052 | 14.710 / 47.574 / 60.873 | 60 |
+| macOS + load | default hit | 42.833 / 65.430 / 98.209 | 16.684 / 34.032 / 62.435 | 15.585 / 29.121 / 51.202 | 73 |
+| macOS + load | custom miss | 44.122 / 71.252 / 130.446 | 16.476 / 55.585 / 74.538 | 15.649 / 46.652 / 62.931 | 87 |
+| macOS + load | custom hit | 45.714 / 66.303 / 98.527 | 17.343 / 64.097 / 77.684 | 15.769 / 51.074 / 66.596 | 92 |
+| Linux VM | default miss | 3.588 / 4.548 / 4.990 | 1.165 / 1.447 / 1.849 | 0.565 / 0.710 / 0.932 | 0 |
+| Linux VM | default hit | 4.474 / 5.134 / 5.364 | 2.208 / 2.905 / 3.176 | 0.623 / 1.017 / 1.123 | 0 |
+| Linux VM | custom miss | 3.968 / 4.534 / 4.692 | 1.664 / 1.937 / 2.369 | 0.615 / 0.771 / 1.244 | 0 |
+| Linux VM | custom hit | 5.152 / 5.904 / 6.879 | 3.151 / 3.708 / 4.376 | 0.757 / 1.091 / 1.284 | 0 |
+| Linux VM + load | default miss | 5.965 / 11.010 / 16.003 | 5.973 / 9.992 / 11.986 | 1.954 / 5.301 / 7.273 | 0 |
+| Linux VM + load | default hit | 6.603 / 12.574 / 17.979 | 3.992 / 7.981 / 10.967 | 0.823 / 1.999 / 3.993 | 0 |
+| Linux VM + load | custom miss | 7.674 / 15.949 / 19.001 | 4.247 / 11.012 / 13.987 | 0.950 / 5.930 / 6.995 | 0 |
+| Linux VM + load | custom hit | 8.214 / 19.994 / 23.040 | 4.975 / 10.979 / 15.889 | 0.904 / 4.988 / 6.984 | 1 |
+
+### Composition stages on a custom cache hit
+
+Rust times context gathering including config loading, the cache read and
+decode, then rendering including shell escaping. Zsh times prompt wrapping
+and assignment with `EPOCHREALTIME`. Combined sums those four durations
+per sample before computing percentiles. It excludes process startup,
+transport and final terminal output. The JSON includes the same breakdown
+for all profiles and both cache states.
+
+| Host | Cycle | Context + config | Cache | Format | Install | Combined |
+| --- | --- | --- | --- | --- | --- | --- |
+| macOS | cold | 0.145 / 0.194 / 0.272 | 0.034 / 0.043 / 0.053 | 0.061 / 0.074 / 0.092 | 0.066 / 0.078 / 0.101 | 0.309 / 0.376 / 0.495 |
+| macOS | warm | 0.129 / 0.198 / 0.240 | 0.029 / 0.041 / 0.063 | 0.058 / 0.072 / 0.111 | 0.058 / 0.090 / 0.151 | 0.275 / 0.403 / 0.508 |
+| macOS + load | cold | 0.185 / 0.246 / 0.305 | 0.041 / 0.055 / 0.118 | 0.077 / 0.099 / 0.120 | 0.087 / 0.120 / 0.176 | 0.395 / 0.503 / 0.920 |
+| macOS + load | warm | 0.177 / 0.238 / 0.503 | 0.039 / 0.052 / 0.078 | 0.075 / 0.090 / 0.129 | 0.084 / 0.096 / 0.110 | 0.377 / 0.496 / 1.412 |
+| Linux VM | cold | 0.055 / 0.071 / 0.083 | 0.009 / 0.012 / 0.014 | 0.033 / 0.041 / 0.051 | 0.041 / 0.057 / 0.068 | 0.140 / 0.183 / 0.230 |
+| Linux VM | warm | 0.056 / 0.072 / 0.090 | 0.009 / 0.012 / 0.019 | 0.033 / 0.040 / 0.043 | 0.044 / 0.076 / 0.116 | 0.142 / 0.204 / 0.221 |
+| Linux VM + load | cold | 0.070 / 0.104 / 1.769 | 0.012 / 0.017 / 0.029 | 0.041 / 0.047 / 0.052 | 0.047 / 0.070 / 0.078 | 0.174 / 0.248 / 3.639 |
+| Linux VM + load | warm | 0.067 / 0.091 / 0.124 | 0.012 / 0.016 / 0.026 | 0.040 / 0.048 / 0.054 | 0.050 / 0.071 / 0.128 | 0.171 / 0.220 / 0.353 |
+
 ## Deadlines, observability and rollout gates
 
 Use one end-to-end render deadline and pass remaining budget to each probe. A set
-of individually bounded segments can otherwise exceed the total budget. Exact
-foreground/async budgets require measurement; an initial async target is 250 ms,
+of individually bounded segments can otherwise exceed the total budget. The
+initial resident foreground target is 16 ms and the async target is 250 ms,
 with no I/O wait inside a ZLE callback. The existing custom-command default is 100 ms
 and weather's provider fetch limit is 3 seconds; namespace work must fit its caller's
 budget. A subprocess deadline includes stdout draining, output limits, process-group
@@ -694,12 +791,11 @@ naming the finding and pointing at doctor, once per shell start; `CHEVRON_NOTICE
 silences the line and doctor keeps the detail. Per-prompt behavior stays silent: an
 unsafe result renders the affected segment as unknown.
 
-Measurement reuses what the repository has. The hyperfine script in `scripts/bench.sh`
-already times whole subcommands including process launch; extend it to export JSON and
-report distributions for the probe-free render, and keep the criterion benches for
-in-process costs. Property tests with the existing `proptest` dependency cover the
-frame decoder, the protocol decoder and key canonicalization, so malformed input is
-explored rather than sampled.
+The [PTY benchmark](../README.md#prompt-benchmarks) exports JSON distributions
+for the probe-free render. Keep the Criterion benches for in-process costs
+and `scripts/bench.sh` for whole subcommands. Property tests with the existing
+`proptest` dependency cover the frame decoder, the protocol decoder and key
+canonicalization.
 
 Implementation ships in independently gated Beads slices:
 
@@ -707,7 +803,7 @@ Implementation ships in independently gated Beads slices:
 |---|---|
 | Immediate kill switch — ships first and alone (implemented in #26, merged 2026-09-21) | Stop precmd cache-file reads and binary writes; emit a no-op instant snippet; safely unlink the known legacy entry on first execution. Prove poisoned bytes are not rendered/executed, deletion is narrow/idempotent, and existing Zsh regressions pass. No storage framework or v2 presentation work in this change. User-visible consequence for release notes: `CHEVRON_ASYNC=1` renders synchronously on every cycle until the composition slice lands; live-event refreshes keep working because they never used the cache file. |
 | Socket trust boundary — ships second, also alone | Peer-credential checks in client and daemon; the dual-version handshake with explicit fallback from [protocol.md](protocol.md); runtime root created and validated with the shared primitive; POSIX record lock on a lifetime descriptor; `SHUTDOWN` and `VERSION` replace the pidfile, with `F_GETLK` as the hung-daemon fallback; history database, spool and log move to the state root with a one-time verified copy. Gate: negative peer tests through an injected credential source plus a two-user manual check on macOS and Linux; a hostile pidfile and a precreated directory are both proven inert; history survives a simulated logout. |
-| Measurement prerequisite | Benchmark probe-free composition end to end as above and select its budget before implementing the v2 split. Record distributions and configurations, not a single best-case timing. Also time raw process launch of `stty -g` and `chevron version` against a daemon round trip to confirm the resident-client decision; if spawns prove cheap, fork consolidation is the recorded fallback. |
+| Measurement prerequisite | [Measured on macOS and Linux](#foreground-measurements) in `beads_plx-fv7`. Keep the resident-client plan. Retest with the real transport and snapshot before rollout. |
 | Shell harness prerequisite | Add Bash and Fish PTY fixtures with hermetic startup, screen assertions, input/interrupt/resize support and Linux/macOS CI execution. Bash must exercise promptvars on/off; Fish must exercise startup and Enter/cancel behavior. This gates corresponding shell behavior changes and cross-shell acceptance claims. |
 | Session ownership and sync composition | Depends on measurements, relevant PTY harnesses and the `SNAPSHOT` request; implement the resident client with its pipe transport, lifecycle and bounded restart, the init-minted session identity, current-context foreground composition, slow-probe refresh, bounded framing, generation-aware event handling and over-budget fallback. Moving the terminal query dance into the client is a separate slice gated on the PTY harness. Preserve lifecycle and literal-rendering regressions. |
 | Daemon-owned probe caches and legacy retirement | Add `SNAPSHOT`, `LEASE` and `PUT`; move weather, location, health and command caches into daemon namespaces with their policies, caps and no-daemon behavior; make `weather` depend on `daemon`; stop reading the legacy disk caches and add doctor cleanup; command TTL and scope compatibility tests. |
@@ -768,8 +864,8 @@ sleep schedules. Unit tests establish storage/actor invariants; executable shell
 PTY tests establish terminal behavior on Linux/macOS, Bash with promptvars on/off,
 and Zsh with PROMPT_SUBST on/off. Fish needs display and startup coverage too.
 
-Release decisions still needing measurement are the probe-free composition budget,
-over-budget fallback UX, whole-render deadline, in-memory caps, the recompute backoff
+Release decisions still needing measurement are the resident client's observed
+deadline miss rate, over-budget fallback UX, whole-render deadline, in-memory caps, the recompute backoff
 factor and budget, broadcast jitter, and whether a typed exit snapshot of weather and
 health entries is needed. Measurement precedes v2 presentation implementation.
 Security, key identity, nonblocking UI behavior, and rejection of obsolete results

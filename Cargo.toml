@@ -70,7 +70,7 @@ name = "segments"
 harness = false
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(chevron_bench)'] }
 # Forbid implicit unsafe inside `unsafe fn` bodies — every unsafe op
 # still needs an explicit `unsafe { ... }` block with a SAFETY comment.
 unsafe_op_in_unsafe_fn = "deny"

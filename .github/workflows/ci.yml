@@ -213,10 +213,15 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked
+          RUSTFLAGS="--cfg chevron_bench" cargo build --release --locked --target-dir target/foreground
           {
             echo '### Release prompt latency'
             echo '```'
             python3 scripts/bench-prompt.py
+            echo '```'
+            echo '### Probe-free foreground latency'
+            echo '```'
+            python3 scripts/bench-prompt.py --foreground target/foreground/release/chevron
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
